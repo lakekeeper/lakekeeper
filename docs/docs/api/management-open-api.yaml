@@ -17691,8 +17691,13 @@ components:
           description: Kind of the finding, e.g. `manifest-length-mismatch`
         severity:
           $ref: '#/components/schemas/TableHealthFindingSeverity'
+        severity-basis:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TableHealthSeverityBasis'
+              description: Why the finding has this severity. `null` if the kind always has the same severity.
         thresholds:
-          description: The values the decision used
+          description: The values that decide whether there is a finding
     TableHealthFindingSeverity:
       type: string
       description: Severity of a finding.
@@ -17724,6 +17729,36 @@ components:
             How long one evaluation may run, in seconds. An evaluation that takes longer fails with the
             reason `time-limit`. Default: 900
           minimum: 0
+    TableHealthSeverityBasis:
+      type: object
+      description: The number that decides the severity of a finding, and its limits.
+      required:
+        - metric
+        - value
+        - warning
+        - critical
+      properties:
+        critical:
+          type: integer
+          format: int64
+          description: The finding is `critical` from this value on
+        metric:
+          type: string
+          description: |-
+            What `value` counts. Later versions can add others.
+            - `excess-data-files`: how many fewer files the small data files would be after a compaction
+            - `small-data-files`: data files below the min file size
+            - `excess-manifests`: how many fewer manifests the small ones would be after a rewrite
+            - `max-equality-delete-files-per-partition`: equality-delete files that apply to the
+              partition with the most of them
+            - `snapshots-past-retention`: snapshots that snapshot expiry would remove
+        value:
+          type: integer
+          format: int64
+        warning:
+          type: integer
+          format: int64
+          description: The finding is a `warning` from this value on
     TableHealthSoftDeletedTotals:
       type: object
       description: The part of the health totals of a warehouse that comes from soft-deleted tables.

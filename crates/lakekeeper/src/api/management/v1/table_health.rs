@@ -171,6 +171,26 @@ pub struct ListTableHealthResponse {
     pub next_page_token: Option<String>,
 }
 
+/// The number that decides the severity of a finding, and its limits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct TableHealthSeverityBasis {
+    /// What `value` counts. Later versions can add others.
+    /// - `excess-data-files`: how many fewer files the small data files would be after a compaction
+    /// - `small-data-files`: data files below the min file size
+    /// - `excess-manifests`: how many fewer manifests the small ones would be after a rewrite
+    /// - `max-equality-delete-files-per-partition`: equality-delete files that apply to the
+    ///   partition with the most of them
+    /// - `snapshots-past-retention`: snapshots that snapshot expiry would remove
+    pub metric: String,
+    pub value: i64,
+    /// The finding is a `warning` from this value on
+    pub warning: i64,
+    /// The finding is `critical` from this value on
+    pub critical: i64,
+}
+
 /// A problem health found in a table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
@@ -179,10 +199,13 @@ pub struct TableHealthFinding {
     /// Kind of the finding, e.g. `manifest-length-mismatch`
     pub kind: String,
     pub severity: TableHealthFindingSeverity,
+    /// Why the finding has this severity. `null` if the kind always has the same severity.
+    #[serde(default)]
+    pub severity_basis: Option<TableHealthSeverityBasis>,
     /// Kind-specific data that shows the problem
     #[serde(default)]
     pub evidence: serde_json::Value,
-    /// The values the decision used
+    /// The values that decide whether there is a finding
     #[serde(default)]
     pub thresholds: serde_json::Value,
 }

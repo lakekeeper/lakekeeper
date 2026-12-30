@@ -30,7 +30,7 @@ use crate::{
 /// Don't raise it for performance, refactoring, logging or values computed at read time. After a
 /// raise, a table is evaluated again after its next commit or in an evaluation of its warehouse.
 /// It is a plain number so that servers of the same release agree on it.
-pub const EVALUATION_VERSION: i32 = 1;
+pub const EVALUATION_VERSION: i32 = 2;
 
 /// Table property that turns health on or off for one table, whatever the warehouse switch says.
 pub const PROPERTY_HEALTH_ENABLED: &str = "lakekeeper.health.enabled";
@@ -112,15 +112,57 @@ pub enum Severity {
     Critical,
 }
 
+/// What a [`SeverityBasis`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SeverityMetric {
+    /// How many fewer files the small data files would be after a compaction.
+    ExcessDataFiles,
+    /// Data files below the min file size.
+    SmallDataFiles,
+    /// How many fewer manifests the small ones would be after a rewrite.
+    ExcessManifests,
+    /// Equality-delete files that apply to the partition with the most of them.
+    MaxEqualityDeleteFilesPerPartition,
+    /// Snapshots that snapshot expiry would remove.
+    SnapshotsPastRetention,
+}
+
+/// The number that decides the severity of a finding, and from which number on the finding is a
+/// `warning` or `critical`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SeverityBasis {
+    pub metric: SeverityMetric,
+    pub value: u64,
+    pub warning: u64,
+    pub critical: u64,
+}
+
+impl SeverityBasis {
+    #[must_use]
+    pub fn severity(&self) -> Severity {
+        if self.value >= self.critical {
+            Severity::Critical
+        } else if self.value >= self.warning {
+            Severity::Warning
+        } else {
+            Severity::Info
+        }
+    }
+}
+
 /// A problem found in the metadata of a table. It does not stop the evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Finding {
     pub kind: FindingKind,
     pub severity: Severity,
+    /// `None` if the kind always has the same severity.
+    pub severity_basis: Option<SeverityBasis>,
     /// Kind-specific data that shows the problem.
     pub evidence: serde_json::Value,
-    /// The values the decision used.
+    /// The values that decide whether there is a finding.
     pub thresholds: serde_json::Value,
 }
 

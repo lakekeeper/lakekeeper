@@ -4,10 +4,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use iceberg::spec::{DataContentType, Snapshot, Struct, TableMetadata};
 use lakekeeper_maintenance_rules::{
-    DEFAULT_MIN_INPUT_FILES, DELETE_FILE_THRESHOLD, MAX_SORTED_SINGLE_FILE_BYTES,
+    DEFAULT_MIN_INPUT_FILES, MAX_SORTED_SINGLE_FILE_BYTES,
     compaction::{
-        adds_delete_files, default_max_file_size_bytes, default_min_file_size_bytes,
-        is_rewrite_candidate, is_viable_by_size, since_last_rewrite,
+        default_max_file_size_bytes, default_min_file_size_bytes, is_rewrite_candidate,
+        is_viable_by_size,
     },
     expire_snapshots::{
         RetentionPolicy, is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot,
@@ -20,10 +20,50 @@ use lakekeeper_maintenance_rules::{
 use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
 use serde_json::json;
 
-use super::{Finding, FindingKind, Severity};
+use super::{Finding, FindingKind, Severity, SeverityBasis, SeverityMetric};
 
 /// Examples a finding lists.
 const MAX_EXAMPLES: usize = 5;
+
+/// The numbers from which on a finding is a `warning` and `critical`.
+#[derive(Debug, Clone, Copy)]
+struct SeverityLimits {
+    warning: u64,
+    critical: u64,
+}
+
+impl SeverityLimits {
+    fn basis(self, metric: SeverityMetric, value: u64) -> SeverityBasis {
+        SeverityBasis {
+            metric,
+            value,
+            warning: self.warning,
+            critical: self.critical,
+        }
+    }
+}
+
+/// Limits for too many small data files: how many a rewrite would remove, or how many there are
+/// where that is unknown. A full scan opens each of them.
+const SMALL_FILES_SEVERITY_LIMITS: SeverityLimits = SeverityLimits {
+    warning: 1_000,
+    critical: 10_000,
+};
+/// Limits for too many small manifests: how many a rewrite would remove. Java's
+/// merging appends keep a table below 100 small manifests.
+const MANIFEST_FRAGMENTATION_SEVERITY_LIMITS: SeverityLimits = SeverityLimits {
+    warning: 100,
+    critical: 5_000,
+};
+/// Limits for too many equality-delete files that apply to one partition. A reader
+/// applies each of them to all older data files of the partition, so the cost of a read grows with
+/// the square of the commits.
+const EQUALITY_DELETES_SEVERITY_LIMITS: SeverityLimits = SeverityLimits {
+    warning: 100,
+    critical: 1_000,
+};
+/// The number of snapshots past retention from which on the finding is `critical`.
+const SNAPSHOTS_PAST_RETENTION_CRITICAL_LIMIT: u32 = 5_000;
 
 /// The totals of a snapshot summary, each with the keys of what a commit adds to and removes from
 /// it.
@@ -181,6 +221,7 @@ fn snapshot_summary_finding(
     Some(Finding {
         kind: FindingKind::InconsistentSnapshotSummary,
         severity: Severity::Info,
+        severity_basis: None,
         evidence: json!({
             "snapshot-id": snapshot.snapshot_id(),
             "engine-name": writer("engine-name"),
@@ -237,6 +278,7 @@ pub(super) fn manifest_length_mismatch(mut mismatches: Vec<LengthMismatch>) -> O
     Some(Finding {
         kind: FindingKind::ManifestLengthMismatch,
         severity: Severity::Warning,
+        severity_basis: None,
         evidence: json!({
             "count": mismatches.len(),
             "examples": examples,
@@ -247,7 +289,8 @@ pub(super) fn manifest_length_mismatch(mut mismatches: Vec<LengthMismatch>) -> O
 
 /// [`FindingKind::ManifestFragmentation`] if a manifest rewrite at `target` bytes would pack the
 /// `small` manifests (path and bytes) into fewer. The evidence names their number and bytes, the
-/// fewest manifests they pack into, and the first [`MAX_EXAMPLES`] by path.
+/// fewest manifests they pack into, and the first [`MAX_EXAMPLES`] by path. The severity follows
+/// how many fewer these are ([`MANIFEST_FRAGMENTATION_SEVERITY_LIMITS`]).
 pub(super) fn manifest_fragmentation(
     mut small: Vec<(String, u64)>,
     target: u64,
@@ -259,6 +302,10 @@ pub(super) fn manifest_fragmentation(
     if !has_work(small.len(), total_len, target, MIN_INPUT_MANIFESTS) {
         return None;
     }
+    let manifests_after_rewrite = manifest_target_count(total_len, target);
+    let excess_manifests = to_u64(small.len().saturating_sub(manifests_after_rewrite));
+    let severity_basis = MANIFEST_FRAGMENTATION_SEVERITY_LIMITS
+        .basis(SeverityMetric::ExcessManifests, excess_manifests);
     small.sort_unstable();
     let examples: Vec<_> = small
         .iter()
@@ -267,11 +314,12 @@ pub(super) fn manifest_fragmentation(
         .collect();
     Some(Finding {
         kind: FindingKind::ManifestFragmentation,
-        severity: Severity::Info,
+        severity: severity_basis.severity(),
+        severity_basis: Some(severity_basis),
         evidence: json!({
             "count": small.len(),
             "bytes": bytes,
-            "manifests-after-rewrite": manifest_target_count(total_len, target),
+            "manifests-after-rewrite": manifests_after_rewrite,
             "examples": examples,
         }),
         thresholds: json!({
@@ -279,6 +327,10 @@ pub(super) fn manifest_fragmentation(
             "min-manifests": MIN_INPUT_MANIFESTS,
         }),
     })
+}
+
+fn to_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 /// Longest property value the evidence repeats, so that a huge value can't push the stored result
@@ -310,6 +362,7 @@ pub(super) fn table_properties_not_understood(
     Some(Finding {
         kind: FindingKind::TablePropertiesNotUnderstood,
         severity: Severity::Warning,
+        severity_basis: None,
         evidence: json!({
             "count": warnings.len(),
             "examples": examples,
@@ -325,7 +378,8 @@ pub(super) fn table_properties_not_understood(
 ///
 /// The evidence names the number of such snapshots and the oldest [`MAX_EXAMPLES`], and the
 /// number of such refs and the first [`MAX_EXAMPLES`] by name. A `warning` from the number of
-/// snapshots on at which an expiry is due.
+/// snapshots on at which an expiry is due, `critical` from
+/// [`SNAPSHOTS_PAST_RETENTION_CRITICAL_LIMIT`] on, or from the `warning` number if that is higher.
 pub(super) fn snapshots_past_retention(
     metadata: &TableMetadata,
     targets: &TableHealthTargets,
@@ -358,14 +412,20 @@ pub(super) fn snapshots_past_retention(
     refs.sort_unstable();
     let warning_count = table_min_snapshots_to_expire(properties, &mut Vec::new())
         .unwrap_or(targets.min_snapshots_to_expire);
-    let severity = if snapshots.len() >= warning_count as usize {
-        Severity::Warning
-    } else {
-        Severity::Info
-    };
+    let severity_basis = SeverityLimits {
+        warning: warning_count.into(),
+        critical: warning_count
+            .max(SNAPSHOTS_PAST_RETENTION_CRITICAL_LIMIT)
+            .into(),
+    }
+    .basis(
+        SeverityMetric::SnapshotsPastRetention,
+        to_u64(snapshots.len()),
+    );
     Some(Finding {
         kind: FindingKind::SnapshotsPastRetention,
-        severity,
+        severity: severity_basis.severity(),
+        severity_basis: Some(severity_basis),
         evidence: json!({
             "count": snapshots.len(),
             "examples": snapshots
@@ -385,18 +445,21 @@ pub(super) fn snapshots_past_retention(
             "max-snapshot-age-ms": policy.max_snapshot_age_ms,
             "max-ref-age-ms": policy.max_ref_age_ms,
             "min-snapshots-to-keep": policy.min_snapshots_to_keep,
-            "warning-count": warning_count,
         }),
     })
 }
 
 /// The alive equality-delete files of the current snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EqualityDeleteFiles {
     count: u64,
     /// `None` once a file lacks its record count.
     records: Option<i64>,
     bytes: i64,
+    /// The files of an unpartitioned spec, which apply to every partition.
+    unpartitioned: u64,
+    /// The number of other files by partition: spec id and partition value, `None` where unknown.
+    by_partition: HashMap<(Option<i32>, Option<Struct>), u64>,
 }
 
 impl Default for EqualityDeleteFiles {
@@ -405,14 +468,31 @@ impl Default for EqualityDeleteFiles {
             count: 0,
             records: Some(0),
             bytes: 0,
+            unpartitioned: 0,
+            by_partition: HashMap::new(),
         }
     }
 }
 
 impl EqualityDeleteFiles {
-    /// Count an alive equality-delete entry whose file has `bytes` bytes.
-    pub(super) fn add(&mut self, entry: &ManifestEntryStats<'_>, bytes: i64) {
+    /// Count an alive equality-delete entry of `spec_id` whose file has `bytes` bytes.
+    /// `is_unpartitioned` tells whether the spec is.
+    pub(super) fn add(
+        &mut self,
+        entry: &ManifestEntryStats<'_>,
+        bytes: i64,
+        spec_id: Option<i32>,
+        is_unpartitioned: bool,
+    ) {
         self.count += 1;
+        if is_unpartitioned {
+            self.unpartitioned += 1;
+        } else {
+            *self
+                .by_partition
+                .entry((spec_id, entry.partition.cloned()))
+                .or_default() += 1;
+        }
         add(
             &mut self.records,
             entry.record_count.filter(|count| *count >= 0),
@@ -424,39 +504,39 @@ impl EqualityDeleteFiles {
         self.count += other.count;
         add(&mut self.records, other.records);
         self.bytes = self.bytes.saturating_add(other.bytes);
+        self.unpartitioned += other.unpartitioned;
+        for (partition, files) in other.by_partition {
+            *self.by_partition.entry(partition).or_default() += files;
+        }
+    }
+
+    /// The most files that apply to one partition.
+    fn max_per_partition(&self) -> u64 {
+        self.unpartitioned + self.by_partition.values().max().copied().unwrap_or(0)
     }
 }
 
 /// [`FindingKind::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
-/// The evidence names their number, records and bytes, and the commits since the last rewrite that added delete files other than deletion vectors
-/// ([`adds_delete_files`]). A `warning` from [`DELETE_FILE_THRESHOLD`] such commits on, the
-/// delete-commit trigger of compaction: a data file collects about one delete file per commit,
-/// and compaction rewrites a file with that many.
-pub(super) fn equality_deletes(
-    metadata: &TableMetadata,
-    files: &EqualityDeleteFiles,
-) -> Option<Finding> {
+/// The evidence names their number, records and bytes. The severity follows the most files that
+/// apply to one partition ([`EQUALITY_DELETES_SEVERITY_LIMITS`]).
+pub(super) fn equality_deletes(files: &EqualityDeleteFiles) -> Option<Finding> {
     if files.count == 0 {
         return None;
     }
-    let commits = since_last_rewrite(metadata)
-        .filter(|snapshot| adds_delete_files(snapshot))
-        .count();
-    let severity = if commits >= DELETE_FILE_THRESHOLD as usize {
-        Severity::Warning
-    } else {
-        Severity::Info
-    };
+    let severity_basis = EQUALITY_DELETES_SEVERITY_LIMITS.basis(
+        SeverityMetric::MaxEqualityDeleteFilesPerPartition,
+        files.max_per_partition(),
+    );
     Some(Finding {
         kind: FindingKind::EqualityDeletes,
-        severity,
+        severity: severity_basis.severity(),
+        severity_basis: Some(severity_basis),
         evidence: json!({
             "count": files.count,
             "records": files.records,
             "bytes": files.bytes,
-            "delete-commits": commits,
         }),
-        thresholds: json!({"delete-file-threshold": DELETE_FILE_THRESHOLD}),
+        thresholds: json!({}),
     })
 }
 
@@ -481,6 +561,11 @@ impl FileSizes {
     /// Whether compaction selects a file of `bytes` for its size ([`is_rewrite_candidate`]).
     pub(super) fn is_candidate(self, bytes: i64) -> bool {
         u64::try_from(bytes).is_ok_and(|bytes| is_rewrite_candidate(bytes, self.min, self.max))
+    }
+
+    /// Whether a candidate of `bytes` is below the min file size, not above the max file size.
+    fn is_small(self, bytes: i64) -> bool {
+        u64::try_from(bytes).is_ok_and(|bytes| bytes < self.min)
     }
 
     /// Whether compaction rewrites a rewrite group of `files` candidates of `bytes` in total
@@ -511,6 +596,8 @@ impl FileSizes {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct FilesToRepartition {
     count: u64,
+    /// Those below the min file size.
+    small: u64,
     bytes: i64,
     spec_ids: BTreeSet<i32>,
 }
@@ -519,24 +606,28 @@ impl FilesToRepartition {
     /// Count a candidate of `bytes` and of `spec_id`, unless it is above
     /// [`MAX_SORTED_SINGLE_FILE_BYTES`]: compaction sorts every file it re-partitions, so it
     /// skips such a file.
-    pub(super) fn add(&mut self, bytes: i64, spec_id: Option<i32>) {
+    pub(super) fn add(&mut self, bytes: i64, spec_id: Option<i32>, sizes: FileSizes) {
         if u64::try_from(bytes).is_ok_and(|bytes| bytes > MAX_SORTED_SINGLE_FILE_BYTES) {
             return;
         }
         self.count += 1;
+        self.small += u64::from(sizes.is_small(bytes));
         self.bytes = self.bytes.saturating_add(bytes);
         self.spec_ids.extend(spec_id);
     }
 
     pub(super) fn merge(&mut self, other: Self) {
         self.count += other.count;
+        self.small += other.small;
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.spec_ids.extend(other.spec_ids);
     }
 }
 
 /// [`FindingKind::FilesToRepartition`] if compaction rewrites the rewrite group of `files` at
-/// `sizes`. The evidence names their number, bytes and spec ids.
+/// `sizes`. The evidence names their number, bytes and spec ids. The severity follows the number of
+/// small files ([`SMALL_FILES_SEVERITY_LIMITS`]): the metadata does not tell into how many
+/// partitions a rewrite spreads the rows, so how many files it would remove is unknown.
 pub(super) fn files_to_repartition(
     files: &FilesToRepartition,
     sizes: FileSizes,
@@ -546,9 +637,12 @@ pub(super) fn files_to_repartition(
     }
     let mut thresholds = sizes.thresholds();
     thresholds["max-sorted-file-size-bytes"] = json!(MAX_SORTED_SINGLE_FILE_BYTES);
+    let severity_basis =
+        SMALL_FILES_SEVERITY_LIMITS.basis(SeverityMetric::SmallDataFiles, files.small);
     Some(Finding {
         kind: FindingKind::FilesToRepartition,
-        severity: Severity::Info,
+        severity: severity_basis.severity(),
+        severity_basis: Some(severity_basis),
         evidence: json!({
             "count": files.count,
             "bytes": files.bytes,
@@ -560,28 +654,56 @@ pub(super) fn files_to_repartition(
 
 /// The candidate data files of the current snapshot ([`FileSizes::is_candidate`]) in the rewrite
 /// groups of [`lakekeeper_maintenance_rules::compaction::Grouping::ByPartition`] and `Single`:
-/// their number and bytes by partition value.
+/// by partition value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct FilesToCompact(HashMap<Struct, (u64, i64)>);
+pub(super) struct FilesToCompact(HashMap<Struct, CandidateFiles>);
+
+/// The candidate data files of one rewrite group.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CandidateFiles {
+    count: u64,
+    bytes: i64,
+    /// Those below the min file size, and their bytes.
+    small: u64,
+    small_bytes: i64,
+}
+
+impl CandidateFiles {
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.small += other.small;
+        self.small_bytes = self.small_bytes.saturating_add(other.small_bytes);
+    }
+
+    /// How many fewer files the small ones are once packed into files of `target` bytes.
+    fn excess_files(self, target: u64) -> u64 {
+        let bytes = u64::try_from(self.small_bytes).unwrap_or(0);
+        self.small.saturating_sub(bytes.div_ceil(target).max(1))
+    }
+}
 
 impl FilesToCompact {
     /// Count a candidate of `bytes` in the rewrite group of `partition`.
-    pub(super) fn add(&mut self, partition: &Struct, bytes: i64) {
+    pub(super) fn add(&mut self, partition: &Struct, bytes: i64, sizes: FileSizes) {
+        let is_small = sizes.is_small(bytes);
+        let file = CandidateFiles {
+            count: 1,
+            bytes,
+            small: u64::from(is_small),
+            small_bytes: if is_small { bytes } else { 0 },
+        };
         // Clones the partition value only for the first file of a group.
-        if !self.0.contains_key(partition) {
-            self.0.insert(partition.clone(), (0, 0));
-        }
-        if let Some((files, total)) = self.0.get_mut(partition) {
-            *files += 1;
-            *total = total.saturating_add(bytes);
+        if let Some(files) = self.0.get_mut(partition) {
+            files.merge(file);
+        } else {
+            self.0.insert(partition.clone(), file);
         }
     }
 
     pub(super) fn merge(&mut self, other: Self) {
-        for (partition, (files, bytes)) in other.0 {
-            let (total_files, total_bytes) = self.0.entry(partition).or_default();
-            *total_files += files;
-            *total_bytes = total_bytes.saturating_add(bytes);
+        for (partition, files) in other.0 {
+            self.0.entry(partition).or_default().merge(files);
         }
     }
 }
@@ -589,25 +711,32 @@ impl FilesToCompact {
 /// [`FindingKind::FilesToCompact`] if compaction rewrites at least one rewrite group of `files`
 /// at `sizes`. The evidence names the number of such groups, their files and bytes, and the files
 /// and bytes of the [`MAX_EXAMPLES`] with the most bytes. It leaves out partition values: they
-/// are table data, and health needs only `describe`.
+/// are table data, and health needs only `describe`. The severity follows how many small files the
+/// rewrite would remove ([`SMALL_FILES_SEVERITY_LIMITS`]).
 pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Option<Finding> {
     let mut groups: Vec<_> = files
         .0
         .values()
-        .filter(|(count, bytes)| sizes.is_viable(*count, *bytes))
-        .map(|(count, bytes)| (*bytes, *count))
+        .filter(|files| sizes.is_viable(files.count, files.bytes))
         .collect();
     if groups.is_empty() {
         return None;
     }
-    let files_count: u64 = groups.iter().map(|(_, count)| count).sum();
+    let files_count: u64 = groups.iter().map(|files| files.count).sum();
+    let excess_files: u64 = groups
+        .iter()
+        .map(|files| files.excess_files(sizes.target))
+        .sum();
     let bytes = groups
         .iter()
-        .fold(0_i64, |sum, (bytes, _)| sum.saturating_add(*bytes));
-    groups.sort_unstable_by(|a, b| b.cmp(a));
+        .fold(0_i64, |sum, files| sum.saturating_add(files.bytes));
+    groups.sort_unstable_by_key(|files| std::cmp::Reverse((files.bytes, files.count)));
+    let severity_basis =
+        SMALL_FILES_SEVERITY_LIMITS.basis(SeverityMetric::ExcessDataFiles, excess_files);
     Some(Finding {
         kind: FindingKind::FilesToCompact,
-        severity: Severity::Info,
+        severity: severity_basis.severity(),
+        severity_basis: Some(severity_basis),
         evidence: json!({
             "groups": groups.len(),
             "files": files_count,
@@ -615,7 +744,7 @@ pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Opti
             "examples": groups
                 .into_iter()
                 .take(MAX_EXAMPLES)
-                .map(|(bytes, count)| json!({"files": count, "bytes": bytes}))
+                .map(|files| json!({"files": files.count, "bytes": files.bytes}))
                 .collect::<Vec<_>>(),
         }),
         thresholds: sizes.thresholds(),
@@ -642,6 +771,7 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::TablePropertiesNotUnderstood,
                 severity: Severity::Warning,
+                severity_basis: None,
                 evidence: json!({
                     "count": 1,
                     "examples": [{
@@ -755,6 +885,7 @@ mod tests {
             Finding {
                 kind: FindingKind::ManifestLengthMismatch,
                 severity: Severity::Warning,
+                severity_basis: None,
                 evidence: json!({
                     "count": 7,
                     "examples": (0..5)
@@ -777,6 +908,12 @@ mod tests {
             Finding {
                 kind: FindingKind::ManifestFragmentation,
                 severity: Severity::Info,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::ExcessManifests,
+                    value: 6,
+                    warning: 100,
+                    critical: 5_000
+                }),
                 evidence: json!({
                     "count": 7,
                     "bytes": 7000,
@@ -791,6 +928,21 @@ mod tests {
                 }),
             }
         );
+    }
+
+    /// All pack into one manifest, so all but one are excess.
+    #[test]
+    fn the_excess_manifests_set_the_severity() {
+        let severity = |count: usize| {
+            manifest_fragmentation(vec![("m".to_string(), 1); count], 8000)
+                .unwrap()
+                .severity
+        };
+
+        assert_eq!(severity(100), Severity::Info);
+        assert_eq!(severity(101), Severity::Warning);
+        assert_eq!(severity(5000), Severity::Warning);
+        assert_eq!(severity(5001), Severity::Critical);
     }
 
     #[test]
@@ -930,6 +1082,7 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::InconsistentSnapshotSummary,
                 severity: Severity::Info,
+                severity_basis: None,
                 evidence: json!({
                     "snapshot-id": 1,
                     "engine-name": "duckdb",
@@ -1080,6 +1233,12 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::SnapshotsPastRetention,
                 severity: Severity::Info,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::SnapshotsPastRetention,
+                    value: 2,
+                    warning: 20,
+                    critical: 5_000
+                }),
                 evidence: json!({
                     "count": 2,
                     "examples": [
@@ -1093,7 +1252,6 @@ mod tests {
                     "max-snapshot-age-ms": 5 * DAY_MS,
                     "max-ref-age-ms": i64::MAX,
                     "min-snapshots-to-keep": 1,
-                    "warning-count": 20,
                 }),
             })
         );
@@ -1214,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_snapshots_past_retention_are_a_warning() {
+    fn the_snapshots_past_retention_set_the_severity() {
         let chain = |old: i64| {
             let mut chain = vec![(old + 1, Some(old), 0)];
             chain.extend(
@@ -1225,9 +1383,10 @@ mod tests {
             chain
         };
 
-        let severity = |old| {
+        let severity = |old, warning: &str| {
+            let property = "lakekeeper.history.expire.min-snapshots-to-expire";
             snapshots_past_retention(
-                &retention_metadata(&[], &chain(old), json!({})),
+                &retention_metadata(&[(property, warning)], &chain(old), json!({})),
                 &TableHealthTargets::default(),
                 NOW_MS,
             )
@@ -1235,8 +1394,13 @@ mod tests {
             .severity
         };
 
-        assert_eq!(severity(19), Severity::Info);
-        assert_eq!(severity(20), Severity::Warning);
+        assert_eq!(severity(19, "20"), Severity::Info);
+        assert_eq!(severity(20, "20"), Severity::Warning);
+        assert_eq!(severity(4999, "20"), Severity::Warning);
+        assert_eq!(severity(5000, "20"), Severity::Critical);
+        // An expiry is due only from 5001 on, so 5000 are not critical.
+        assert_eq!(severity(5000, "5001"), Severity::Info);
+        assert_eq!(severity(5001, "5001"), Severity::Critical);
     }
 
     #[test]
@@ -1278,6 +1442,12 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::SnapshotsPastRetention,
                 severity: Severity::Info,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::SnapshotsPastRetention,
+                    value: 2,
+                    warning: 20,
+                    critical: 5_000
+                }),
                 evidence: json!({
                     "count": 2,
                     "examples": [
@@ -1291,7 +1461,6 @@ mod tests {
                     "max-snapshot-age-ms": 5 * DAY_MS,
                     "max-ref-age-ms": 2 * DAY_MS,
                     "min-snapshots-to-keep": 1,
-                    "warning-count": 20,
                 }),
             })
         );
@@ -1327,7 +1496,6 @@ mod tests {
                 "max-snapshot-age-ms": 2 * DAY_MS,
                 "max-ref-age-ms": 3 * DAY_MS,
                 "min-snapshots-to-keep": 1,
-                "warning-count": 2,
             })
         );
     }
@@ -1352,73 +1520,34 @@ mod tests {
                 NOW_MS,
             )
             .unwrap();
-            (
-                finding.severity,
-                finding.thresholds["warning-count"].clone(),
-            )
+            (finding.severity, finding.severity_basis.unwrap().warning)
         };
 
-        assert_eq!(result(None, Some(2)), (Severity::Warning, json!(2)));
-        assert_eq!(result(None, Some(3)), (Severity::Info, json!(3)));
-        assert_eq!(result(Some("2"), Some(3)), (Severity::Warning, json!(2)));
-        assert_eq!(result(Some("3"), Some(2)), (Severity::Info, json!(3)));
-        assert_eq!(result(Some("0"), None), (Severity::Warning, json!(0)));
-        assert_eq!(result(Some("x"), Some(2)), (Severity::Warning, json!(2)));
-        assert_eq!(result(Some("x"), None), (Severity::Info, json!(20)));
+        assert_eq!(result(None, Some(2)), (Severity::Warning, 2));
+        assert_eq!(result(None, Some(3)), (Severity::Info, 3));
+        assert_eq!(result(Some("2"), Some(3)), (Severity::Warning, 2));
+        assert_eq!(result(Some("3"), Some(2)), (Severity::Info, 3));
+        assert_eq!(result(Some("0"), None), (Severity::Warning, 0));
+        assert_eq!(result(Some("x"), Some(2)), (Severity::Warning, 2));
+        assert_eq!(result(Some("x"), None), (Severity::Info, 20));
     }
 
-    /// A snapshot's id, parent, operation and summary.
-    type Commit<'a> = (i64, Option<i64>, &'a str, &'a [(&'a str, &'a str)]);
-
-    /// A table whose `main` is the first of `commits`.
-    fn commits_metadata(commits: &[Commit<'_>]) -> TableMetadata {
-        serde_json::from_value(json!({
-            "format-version": 2,
-            "table-uuid": "fb072c92-a02b-11e9-ae9c-1bb7bc9eca94",
-            "location": "memory://t",
-            "last-sequence-number": commits.iter().map(|(id, ..)| *id).max(),
-            "last-updated-ms": NOW_MS,
-            "last-column-id": 0,
-            "current-schema-id": 0,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-            "default-spec-id": 0,
-            "partition-specs": [{"spec-id": 0, "fields": []}],
-            "last-partition-id": 999,
-            "default-sort-order-id": 0,
-            "sort-orders": [{"order-id": 0, "fields": []}],
-            "current-snapshot-id": commits[0].0,
-            "snapshots": commits.iter().map(|(id, parent, operation, summary)| {
-                let mut summary: serde_json::Map<_, _> = summary
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), json!(value)))
-                    .collect();
-                summary.insert("operation".to_string(), json!(operation));
-                json!({
-                    "snapshot-id": id,
-                    "parent-snapshot-id": parent,
-                    "sequence-number": id,
-                    "timestamp-ms": NOW_MS,
-                    "manifest-list": format!("memory://t/snap-{id}.avro"),
-                    "summary": summary,
-                    "schema-id": 0,
-                })
-            }).collect::<Vec<_>>(),
-            "refs": {"main": {"snapshot-id": commits[0].0, "type": "branch"}},
-        }))
-        .unwrap()
-    }
-
-    const ADDS_DELETES: &[(&str, &str)] = &[("added-delete-files", "1")];
-
-    fn equality_delete_files(paths: &[&str]) -> EqualityDeleteFiles {
+    /// `count` equality-delete files of spec `spec_id` in `partition`.
+    fn equality_delete_files(
+        count: usize,
+        spec_id: i32,
+        partition: &Struct,
+    ) -> EqualityDeleteFiles {
         let mut files = EqualityDeleteFiles::default();
-        for path in paths {
+        for _ in 0..count {
             files.add(
                 &ManifestEntryStats {
-                    file_path: path,
+                    partition: Some(partition),
                     ..entry(DataContentType::EqualityDeletes, Some(10))
                 },
                 100,
+                Some(spec_id),
+                partition.fields().is_empty(),
             );
         }
         files
@@ -1426,75 +1555,74 @@ mod tests {
 
     #[test]
     fn no_equality_delete_files_are_no_finding() {
-        let metadata = commits_metadata(&[(1, None, "append", ADDS_DELETES)]);
-
-        assert_eq!(
-            equality_deletes(&metadata, &EqualityDeleteFiles::default()),
-            None
-        );
+        assert_eq!(equality_deletes(&EqualityDeleteFiles::default()), None);
     }
 
-    /// Only 6 counts: the `replace` 5 doesn't, 3 added only a deletion vector, and 2 is before
-    /// the rewrite 4.
+    /// Day 1 has 2 files of spec 0 and 1 of spec 2, day 2 has 1, and the 3 files of the
+    /// unpartitioned spec 1 apply to every partition.
     #[test]
-    fn equality_delete_files_are_a_finding_with_the_commits_since_the_last_rewrite() {
-        let metadata = commits_metadata(&[
-            (6, Some(5), "overwrite", ADDS_DELETES),
-            (5, Some(4), "replace", ADDS_DELETES),
-            (4, Some(3), "replace", &[("deleted-data-files", "3")]),
-            (
-                3,
-                Some(2),
-                "delete",
-                &[("added-delete-files", "1"), ("added-dvs", "1")],
-            ),
-            (2, None, "append", ADDS_DELETES),
-        ]);
+    fn equality_delete_files_are_a_finding_with_the_most_per_partition() {
+        let mut files = equality_delete_files(1, 0, &day(1));
+        for other in [
+            equality_delete_files(1, 0, &day(1)),
+            equality_delete_files(1, 2, &day(1)),
+            equality_delete_files(1, 0, &day(2)),
+            equality_delete_files(3, 1, &Struct::empty()),
+        ] {
+            files.merge(other);
+        }
 
         assert_eq!(
-            equality_deletes(&metadata, &equality_delete_files(&["b", "a"])),
+            equality_deletes(&files),
             Some(Finding {
                 kind: FindingKind::EqualityDeletes,
                 severity: Severity::Info,
-                evidence: json!({
-                    "count": 2,
-                    "records": 20,
-                    "bytes": 200,
-                    "delete-commits": 1,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
+                    value: 5,
+                    warning: 100,
+                    critical: 1_000
                 }),
-                thresholds: json!({"delete-file-threshold": 3}),
+                evidence: json!({
+                    "count": 7,
+                    "records": 70,
+                    "bytes": 700,
+                }),
+                thresholds: json!({}),
             })
         );
     }
 
     #[test]
-    fn three_delete_commits_since_the_last_rewrite_are_a_warning() {
-        let metadata = commits_metadata(&[
-            (4, Some(3), "append", ADDS_DELETES),
-            (3, Some(2), "overwrite", ADDS_DELETES),
-            (2, Some(1), "delete", ADDS_DELETES),
-            (1, None, "append", &[]),
-        ]);
+    fn the_equality_delete_files_of_one_partition_set_the_severity() {
+        let severity = |count| {
+            let mut files = equality_delete_files(count, 0, &day(1));
+            files.merge(equality_delete_files(99, 0, &day(2)));
+            equality_deletes(&files).unwrap().severity
+        };
 
-        let finding = equality_deletes(&metadata, &equality_delete_files(&["a"])).unwrap();
-
-        assert_eq!(finding.severity, Severity::Warning);
-        assert_eq!(finding.evidence["delete-commits"], 3);
+        assert_eq!(severity(99), Severity::Info);
+        assert_eq!(severity(100), Severity::Warning);
+        assert_eq!(severity(999), Severity::Warning);
+        assert_eq!(severity(1000), Severity::Critical);
     }
 
     #[test]
-    fn merged_files_add_up_and_a_missing_record_count_is_null() {
-        let mut files = equality_delete_files(&["f", "d", "b"]);
-        let mut other = equality_delete_files(&["e", "c", "a", "g"]);
-        other.add(&entry(DataContentType::EqualityDeletes, None), 100);
+    fn a_missing_record_count_stays_null_when_files_are_merged() {
+        let mut files = equality_delete_files(2, 0, &day(1));
+        let mut other = EqualityDeleteFiles::default();
+        other.add(
+            &entry(DataContentType::EqualityDeletes, None),
+            100,
+            None,
+            false,
+        );
         files.merge(other);
 
-        let metadata = commits_metadata(&[(1, None, "append", &[])]);
-        let finding = equality_deletes(&metadata, &files).unwrap();
+        let finding = equality_deletes(&files).unwrap();
 
-        assert_eq!(finding.evidence["count"], 8);
+        assert_eq!(finding.evidence["count"], 3);
         assert_eq!(finding.evidence["records"], serde_json::Value::Null);
-        assert_eq!(finding.evidence["bytes"], 800);
     }
 
     /// At a target of 100: min file size 75, max file size 180.
@@ -1504,19 +1632,20 @@ mod tests {
     fn files_to_repartition_are_a_finding_once_their_group_is_viable() {
         let sizes = FileSizes::of(SIZES);
         let mut files = FilesToRepartition::default();
-        files.add(10, Some(2));
+        files.add(10, Some(2), sizes);
         assert_eq!(files_to_repartition(&files, sizes), None, "a single file");
 
         let too_large = i64::try_from(MAX_SORTED_SINGLE_FILE_BYTES).unwrap() + 1;
-        files.add(too_large, Some(2));
+        files.add(too_large, Some(2), sizes);
         for _ in 0..2 {
-            files.add(10, Some(2));
+            files.add(10, Some(2), sizes);
         }
         let mut other = FilesToRepartition::default();
         for _ in 0..3 {
-            other.add(20, None);
+            other.add(20, None, sizes);
         }
-        other.add(20, Some(0));
+        other.add(20, Some(0), sizes);
+        other.add(181, Some(0), sizes);
         files.merge(other);
 
         assert_eq!(
@@ -1524,9 +1653,15 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::FilesToRepartition,
                 severity: Severity::Info,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::SmallDataFiles,
+                    value: 7,
+                    warning: 1_000,
+                    critical: 10_000
+                }),
                 evidence: json!({
-                    "count": 7,
-                    "bytes": 110,
+                    "count": 8,
+                    "bytes": 291,
                     "spec-ids": [0, 2],
                 }),
                 thresholds: json!({
@@ -1550,21 +1685,21 @@ mod tests {
         let mut files = FilesToCompact::default();
         // Not viable: 4 small files, a single one, and one at the max file size.
         for _ in 0..4 {
-            files.add(&day(1), 10);
+            files.add(&day(1), 10, sizes);
         }
-        files.add(&day(2), 10);
-        files.add(&day(3), 180);
+        files.add(&day(2), 10, sizes);
+        files.add(&day(3), 180, sizes);
         assert_eq!(files_to_compact(&files, sizes), None);
 
         // Day 1 gets its fifth file from another manifest. The rest are viable by bytes.
         let mut other = FilesToCompact::default();
-        other.add(&day(1), 10);
+        other.add(&day(1), 10, sizes);
         for d in 4..=8 {
-            other.add(&day(d), 60);
-            other.add(&day(d), 60);
+            other.add(&day(d), 60, sizes);
+            other.add(&day(d), 60, sizes);
         }
-        other.add(&day(9), 181);
-        other.add(&Struct::from_iter([None]), 200);
+        other.add(&day(9), 181, sizes);
+        other.add(&Struct::from_iter([None]), 200, sizes);
         files.merge(other);
 
         assert_eq!(
@@ -1572,9 +1707,16 @@ mod tests {
             Some(Finding {
                 kind: FindingKind::FilesToCompact,
                 severity: Severity::Info,
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::ExcessDataFiles,
+                    value: 4,
+                    warning: 1_000,
+                    critical: 10_000
+                }),
                 evidence: json!({
                     "groups": 8,
                     "files": 17,
+                    // 4 of the 5 of day 1; the 2 of days 4 to 8 fill 2 files.
                     "bytes": 50 + 5 * 120 + 181 + 200,
                     "examples": [
                         {"files": 1, "bytes": 200},
@@ -1592,5 +1734,46 @@ mod tests {
                 }),
             })
         );
+    }
+
+    /// All small files of a partition but one are excess. The file above the max file size does not
+    /// offset them.
+    #[test]
+    fn the_excess_files_set_the_severity_of_files_to_compact() {
+        let sizes = FileSizes::of(SIZES);
+        let severity = |small: usize| {
+            let mut files = FilesToCompact::default();
+            for _ in 0..small {
+                files.add(&day(1), 0, sizes);
+            }
+            for _ in 0..501 {
+                files.add(&day(2), 0, sizes);
+            }
+            files.add(&day(1), 1_000_000, sizes);
+            files_to_compact(&files, sizes).unwrap().severity
+        };
+
+        assert_eq!(severity(500), Severity::Info);
+        assert_eq!(severity(501), Severity::Warning);
+        assert_eq!(severity(9_500), Severity::Warning);
+        assert_eq!(severity(9_501), Severity::Critical);
+    }
+
+    #[test]
+    fn the_small_files_set_the_severity_of_files_to_repartition() {
+        let sizes = FileSizes::of(SIZES);
+        let severity = |small: usize| {
+            let mut files = FilesToRepartition::default();
+            for _ in 0..small {
+                files.add(74, Some(2), sizes);
+            }
+            files.add(181, Some(2), sizes);
+            files_to_repartition(&files, sizes).unwrap().severity
+        };
+
+        assert_eq!(severity(999), Severity::Info);
+        assert_eq!(severity(1_000), Severity::Warning);
+        assert_eq!(severity(9_999), Severity::Warning);
+        assert_eq!(severity(10_000), Severity::Critical);
     }
 }
