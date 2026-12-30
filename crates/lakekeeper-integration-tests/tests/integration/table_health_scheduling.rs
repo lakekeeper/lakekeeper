@@ -29,6 +29,7 @@ use lakekeeper::{
         },
         management::v1::{
             ApiServer,
+            table_health::TableHealthService as _,
             task_queue::{QueueConfig, ScheduleTaskRequest, SetTaskQueueConfigRequest},
             tasks::{ListTasksRequest, Service as _, WarehouseTaskEntityFilter},
             warehouse::{Service as _, TabularDeleteProfile},
@@ -38,7 +39,7 @@ use lakekeeper::{
     service::{
         ArcProjectId, CatalogStore, CatalogTaskOps as _, GenericTableId, NamedEntity as _, State,
         TableId, Transaction, ViewId, WarehouseId,
-        authz::AllowAllAuthorizer,
+        authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
         table_health::{EVALUATION_VERSION, PROPERTY_HEALTH_ENABLED},
         tasks::{
             QueueRegistration, QueueScope, ScheduleTaskMetadata, TaskConfig, TaskData, TaskEntity,
@@ -1296,27 +1297,17 @@ async fn schedule_warehouse_evaluations_now(setup: &Setup) -> Uuid {
     task_id
 }
 
-/// A `schedule-evaluations` task schedules an evaluation of the tables without a result of the
-/// current evaluation version, spread over an hour, with the task as their parent. A table whose
-/// evaluation already waits keeps that task and its time.
+/// A `schedule-evaluations` task schedules an evaluation of each table where health is on,
+/// whatever its stored result, spread over an hour, with the task as their parent.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_schedule_evaluations_schedules_the_tables_to_evaluate(pool: PgPool) {
     let setup = setup(pool.clone()).await;
     let new = create_table(&setup, "new").await;
-    let old = create_table(&setup, "old").await;
-    let current = create_table(&setup, "current").await;
-    let waiting = create_table(&setup, "waiting").await;
+    let evaluated = create_table(&setup, "evaluated").await;
     create_table_with_properties(&setup, "off", &[(PROPERTY_HEALTH_ENABLED, "false")]).await;
     create_table_keeping_tasks(&setup, "staged", &[], true).await;
     let not_before = Utc::now().trunc_subsecs(6) + chrono::TimeDelta::hours(5);
-    insert_health_row(&pool, &setup, old, not_before).await;
-    insert_health_row(&pool, &setup, current, not_before).await;
-    sqlx::query("UPDATE health_iceberg_table SET evaluation_version = 0 WHERE table_id = $1")
-        .bind(*old)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let waiting_task = schedule_evaluation_at(&setup, waiting, "waiting", Some(not_before)).await;
+    insert_health_row(&pool, &setup, evaluated, not_before).await;
 
     let task_id = schedule_warehouse_evaluations_now(&setup).await;
     let [(_, _, payload)] = schedule_evaluations_tasks(&pool).await.try_into().unwrap();
@@ -1330,23 +1321,10 @@ async fn test_schedule_evaluations_schedules_the_tables_to_evaluate(pool: PgPool
     let after = Utc::now();
     assert_eq!(
         task_message(&pool, task_id).await.as_deref(),
-        Some("Scheduled 2 evaluations.")
+        Some("Evaluations are scheduled or running for 2 tables.")
     );
-    let (kept, scheduled): (Vec<_>, Vec<_>) = evaluation_tasks(&pool)
-        .await
-        .into_iter()
-        .partition(|task| task.table_id == *waiting);
-    assert_eq!(
-        kept,
-        vec![EvaluationTask {
-            task_id: waiting_task,
-            table_id: *waiting,
-            parent_task_id: None,
-            payload: serde_json::json!({ "kind": "evaluate-table", "reason": "manual" }),
-            scheduled_for: not_before,
-        }]
-    );
-    let mut expected = vec![*new, *old];
+    let scheduled = evaluation_tasks(&pool).await;
+    let mut expected = vec![*new, *evaluated];
     expected.sort();
     assert_eq!(
         scheduled
@@ -1367,6 +1345,74 @@ async fn test_schedule_evaluations_schedules_the_tables_to_evaluate(pool: PgPool
     assert_eq!(schedule_evaluations_tasks(&pool).await, vec![]);
 }
 
+/// A `schedule-evaluations` task moves a waiting evaluation due later into its spread, a waiting
+/// retry of a failed run too, and leaves one due earlier. Each keeps its task.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_schedule_evaluations_moves_a_later_waiting_evaluation_into_the_spread(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let later = create_table(&setup, "later").await;
+    let retry = create_table(&setup, "retry").await;
+    let earlier = create_table(&setup, "earlier").await;
+    let later_due = Utc::now() + chrono::TimeDelta::hours(5);
+    let later_task = schedule_evaluation_at(&setup, later, "later", Some(later_due)).await;
+    let retry_task = schedule_evaluation_at(&setup, retry, "retry", Some(later_due)).await;
+    // A waiting retry of a failed run.
+    sqlx::query("UPDATE task SET attempt = 1 WHERE task_id = $1")
+        .bind(retry_task)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let earlier_due = Utc::now().trunc_subsecs(6);
+    let earlier_task = schedule_evaluation_at(&setup, earlier, "earlier", Some(earlier_due)).await;
+    let task_id = schedule_warehouse_evaluations_now(&setup).await;
+    // Holding the row keeps the workers from running the evaluation that is due.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE task_id = $1 FOR UPDATE")
+        .bind(earlier_task)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+    let before = Utc::now();
+    run_schedule_evaluations(&setup, task_id).await;
+    let after = Utc::now();
+    hold.commit().await.unwrap();
+    assert_eq!(
+        task_message(&pool, task_id).await.as_deref(),
+        Some("Evaluations are scheduled or running for 3 tables.")
+    );
+    let tasks = evaluation_tasks(&pool).await;
+    let task_of = |table_id: TableId| -> &EvaluationTask {
+        let [task] = tasks
+            .iter()
+            .filter(|task| task.table_id == *table_id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        task
+    };
+    let manual = serde_json::json!({ "kind": "evaluate-table", "reason": "manual" });
+    assert_eq!(
+        task_of(earlier),
+        &EvaluationTask {
+            task_id: earlier_task,
+            table_id: *earlier,
+            parent_task_id: None,
+            payload: manual.clone(),
+            scheduled_for: earlier_due,
+        }
+    );
+    for (table_id, table_task) in [(later, later_task), (retry, retry_task)] {
+        let moved = task_of(table_id);
+        assert_eq!(
+            (moved.task_id, moved.parent_task_id, &moved.payload),
+            (table_task, None, &manual)
+        );
+        assert!(moved.scheduled_for >= before);
+        assert!(moved.scheduled_for <= after + chrono::TimeDelta::hours(1));
+    }
+}
+
 /// Where the warehouse is off, a `schedule-evaluations` task schedules evaluations only of the
 /// tables whose property is true.
 #[lakekeeper_storage_postgres::db_test]
@@ -1380,7 +1426,7 @@ async fn test_schedule_evaluations_follows_the_switches(pool: PgPool) {
     run_schedule_evaluations(&setup, task_id).await;
     assert_eq!(
         task_message(&pool, task_id).await.as_deref(),
-        Some("Scheduled 1 evaluation.")
+        Some("An evaluation is scheduled or running for 1 table.")
     );
     assert_eq!(
         evaluation_tasks(&pool)
@@ -1392,8 +1438,8 @@ async fn test_schedule_evaluations_follows_the_switches(pool: PgPool) {
     );
 }
 
-/// A `schedule-evaluations` task reads the tables page by page: a warehouse with more tables than one page holds gets
-/// an evaluation of each.
+/// A `schedule-evaluations` task reads the tables page by page: a warehouse with more tables than
+/// one page holds gets an evaluation of each.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_schedule_evaluations_reads_every_page(pool: PgPool) {
     let setup = setup(pool.clone()).await;
@@ -1424,7 +1470,7 @@ async fn test_schedule_evaluations_reads_every_page(pool: PgPool) {
     run_schedule_evaluations(&setup, task_id).await;
     assert_eq!(
         task_message(&pool, task_id).await.as_deref(),
-        Some("Scheduled 1001 evaluations.")
+        Some("Evaluations are scheduled or running for 1001 tables.")
     );
     let scheduled = evaluation_tasks(&pool).await;
     assert_eq!(
@@ -1462,6 +1508,121 @@ async fn test_turning_health_on_enqueues_schedule_evaluations(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(due, created_at);
+}
+
+/// Start an evaluation of the setup's warehouse through the route. Returns the task id.
+async fn evaluate_warehouse(setup: &Setup) -> Uuid {
+    *ApiServer::schedule_table_health_evaluations(
+        setup.warehouse_id,
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap()
+    .task_id
+}
+
+/// Evaluating the warehouse schedules a `schedule-evaluations` task, due at once, and returns it.
+/// Running it schedules an evaluation of a table that has a result of the current evaluation
+/// version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_evaluating_the_warehouse_evaluates_an_evaluated_table(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    let not_before = Utc::now().trunc_subsecs(6) + chrono::TimeDelta::hours(5);
+    insert_health_row(&pool, &setup, table_id, not_before).await;
+
+    let task_id = evaluate_warehouse(&setup).await;
+    let [(scheduled_id, due, payload)] =
+        schedule_evaluations_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        (scheduled_id, payload),
+        (
+            task_id,
+            serde_json::json!({ "kind": "schedule-evaluations" })
+        )
+    );
+    let created_at =
+        sqlx::query_scalar::<_, DateTime<Utc>>("SELECT created_at FROM task WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(due, created_at);
+
+    run_schedule_evaluations(&setup, task_id).await;
+    assert_eq!(
+        evaluation_tasks(&pool)
+            .await
+            .iter()
+            .map(|task| (task.table_id, task.parent_task_id))
+            .collect::<Vec<_>>(),
+        vec![(*table_id, Some(task_id))]
+    );
+}
+
+/// Evaluating the warehouse again while its `schedule-evaluations` task waits returns that task
+/// and schedules no other.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_evaluating_the_warehouse_again_returns_the_waiting_task(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let first = evaluate_warehouse(&setup).await;
+
+    assert_eq!(evaluate_warehouse(&setup).await, first);
+    assert_eq!(
+        schedule_evaluations_tasks(&pool)
+            .await
+            .into_iter()
+            .map(|(task_id, _, _)| task_id)
+            .collect::<Vec<_>>(),
+        vec![first]
+    );
+}
+
+/// A caller who may not control all tasks of the warehouse cannot evaluate it, and nothing is
+/// scheduled.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_evaluating_the_warehouse_needs_control_of_all_its_tasks(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse) = setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    authz.block_action("warehouse:ControlAllTasks");
+
+    let err = ApiServer::schedule_table_health_evaluations(
+        warehouse.warehouse_id,
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str(), err.error.message),
+        (
+            403,
+            "WarehouseActionForbidden",
+            format!(
+                "Warehouse action `control_all_tasks` forbidden on warehouse `{}`",
+                warehouse.warehouse_id
+            )
+        )
+    );
+    assert_eq!(schedule_evaluations_tasks(&pool).await, vec![]);
+}
+
+/// Health is on for a new warehouse, so saving the config with health on schedules no
+/// `schedule-evaluations` task.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_saving_the_config_while_health_is_on_schedules_nothing(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    set_health_config(&setup, serde_json::json!({ "enable-table-health": true })).await;
+    assert_eq!(schedule_evaluations_tasks(&pool).await, vec![]);
 }
 
 static TARGETS_QUEUE_A: LazyLock<TaskQueueName> = LazyLock::new(|| "test_targets_a".into());

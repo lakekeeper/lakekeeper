@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ApiServer,
+    task_queue::ScheduleTaskResponse,
     tasks::{ListTasksRequest, TaskStatus, WarehouseTaskEntityFilter},
 };
 use crate::{
@@ -27,12 +28,20 @@ use crate::{
             AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
             CatalogTableAction, CatalogWarehouseAction,
         },
-        events::{APIEventContext, context::authz_to_error_no_audit},
+        events::{
+            APIEventContext,
+            context::{WarehouseActionScheduleTableHealthEvaluations, authz_to_error_no_audit},
+        },
         requested_objects::{
             WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_table_by_id,
             resolve_warehouse_by_id,
         },
-        tasks::{TaskFilter, TaskId, TaskInfo, table_health_queue::QUEUE_NAME},
+        tasks::{
+            EnqueueOutcome, TaskFilter, TaskId, TaskInfo,
+            table_health_queue::{
+                QUEUE_NAME, schedule_evaluations::schedule_warehouse_evaluations,
+            },
+        },
     },
 };
 
@@ -517,6 +526,60 @@ where
 
         // ------------------- Business Logic -------------------
         C::get_warehouse_health_totals(warehouse_id, context.v1_state.catalog).await
+    }
+
+    /// Schedule a `schedule-evaluations` task on the warehouse, due at once. If the warehouse
+    /// already has one waiting or running, returns that task.
+    async fn schedule_table_health_evaluations(
+        warehouse_id: WarehouseId,
+        context: ApiContext<State<A, C, S>>,
+        request_metadata: RequestMetadata,
+    ) -> Result<ScheduleTaskResponse> {
+        // ------------------- AuthZ -------------------
+        let event_ctx = APIEventContext::for_warehouse(
+            Arc::new(request_metadata),
+            context.v1_state.events.clone(),
+            warehouse_id,
+            WarehouseActionScheduleTableHealthEvaluations {},
+        );
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
+                warehouse_id,
+            )
+            .await?;
+            let warehouse = context
+                .v1_state
+                .authz
+                .require_warehouse_actions(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    &[
+                        CatalogWarehouseAction::Use,
+                        CatalogWarehouseAction::ControlAllTasks,
+                    ],
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse)
+        }
+        .await;
+        let (_event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+
+        // ------------------- Business Logic -------------------
+        let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
+        let outcome = schedule_warehouse_evaluations::<C>(
+            warehouse.warehouse().project_id.clone(),
+            warehouse_id,
+            transaction.transaction(),
+        )
+        .await?;
+        transaction.commit().await?;
+        let task_id = match outcome {
+            EnqueueOutcome::Inserted(task_id) | EnqueueOutcome::Existing { task_id, .. } => task_id,
+        };
+        Ok(ScheduleTaskResponse { task_id })
     }
 }
 

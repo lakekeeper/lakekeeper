@@ -195,7 +195,8 @@ pub enum HealthRunReason {
     Maintenance,
     /// A user scheduled it.
     Manual,
-    /// A `schedule-evaluations` task, after health was turned on for the warehouse.
+    /// A `schedule-evaluations` task, after health was turned on for the warehouse or a user
+    /// started an evaluation of the warehouse.
     ScheduleEvaluations,
     /// A reason this server version doesn't know, from a task a newer server wrote.
     #[serde(other)]
@@ -212,7 +213,7 @@ pub enum HealthRunReason {
 pub enum HealthQueuePayload {
     /// Evaluate the task's table.
     EvaluateTable { reason: HealthRunReason },
-    /// Schedule an evaluation of each table of the task's warehouse that needs one, see
+    /// Schedule an evaluation of each table of the task's warehouse where health is on, see
     /// [`schedule_evaluations`].
     ScheduleEvaluations,
 }

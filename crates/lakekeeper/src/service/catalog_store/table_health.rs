@@ -15,7 +15,7 @@ use crate::{
         CatalogStore, TableId, Transaction,
         table_health::{
             EarlierEvaluation, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            TableNeedingEvaluation,
+            TableToEvaluate,
         },
     },
 };
@@ -111,17 +111,15 @@ where
     }
 
     /// A page of the warehouse's Iceberg tables, soft-deleted ones included and staged ones
-    /// left out, that have no stored result or one of a version older than `version`. Ordered by
-    /// table id, starting after `after`.
-    async fn list_tables_needing_evaluation(
+    /// left out. Ordered by table id, starting after `after`. Tables where health is off are
+    /// included; the caller filters them by their `health_property`.
+    async fn list_tables_to_evaluate(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> super::Result<Vec<TableNeedingEvaluation>> {
-        Self::list_tables_needing_evaluation_impl(warehouse_id, version, after, limit, transaction)
-            .await
+    ) -> super::Result<Vec<TableToEvaluate>> {
+        Self::list_tables_to_evaluate_impl(warehouse_id, after, limit, transaction).await
     }
 
     /// Move each table's waiting `table_health` evaluation to its `due` time if it waits

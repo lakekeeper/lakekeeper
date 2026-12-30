@@ -563,6 +563,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
     "authz_succeeded_update_storage_settings",
+    "authz_succeeded_schedule_table_health_evaluations",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -968,6 +969,28 @@ fn fixture_authz_succeeded_update_storage_settings() {
 
     assert_matches_fixture(
         "authz_succeeded_update_storage_settings",
+        &contract_fields(record),
+    );
+}
+
+/// An evaluation of the table health of a warehouse, as the handler builds it.
+#[test]
+fn fixture_authz_succeeded_schedule_table_health_evaluations() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::service::events::context::WarehouseActionScheduleTableHealthEvaluations {}
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_schedule_table_health_evaluations",
         &contract_fields(record),
     );
 }

@@ -18,7 +18,7 @@ use lakekeeper::{
         InvalidPaginationToken, TableId,
         table_health::{
             self, EarlierEvaluation, EvaluationOutcome, HealthCommitState, HealthSwitch, NextRun,
-            Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingEvaluation,
+            Severity, TableHealthWrite, TableHealthWriteOutcome, TableToEvaluate,
         },
         tasks::{TaskId, table_health_queue},
     },
@@ -280,13 +280,12 @@ pub(crate) async fn delete_table_health(
     Ok(())
 }
 
-pub(crate) async fn list_tables_needing_evaluation(
+pub(crate) async fn list_tables_to_evaluate(
     warehouse_id: WarehouseId,
-    version: i32,
     after: Option<TableId>,
     limit: i64,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Vec<TableNeedingEvaluation>> {
+) -> Result<Vec<TableToEvaluate>> {
     // The first page starts at the nil UUID, the smallest id, so it needs no `IS NULL` branch.
     let Some(from) = after.map_or(Some(0), |id| id.as_u128().checked_add(1)) else {
         return Ok(Vec::new());
@@ -298,20 +297,16 @@ pub(crate) async fn list_tables_needing_evaluation(
                t.name,
                p.value AS "health_property?"
         FROM tabular t
-        LEFT JOIN health_iceberg_table h
-               ON h.warehouse_id = t.warehouse_id AND h.table_id = t.tabular_id
         LEFT JOIN table_properties p
-               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $4
+               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $3
         WHERE t.warehouse_id = $1
           AND t.typ = 'table'
           AND t.metadata_location IS NOT NULL
-          AND (h.table_id IS NULL OR h.evaluation_version < $2)
-          AND t.tabular_id >= $3
+          AND t.tabular_id >= $2
         ORDER BY t.tabular_id
-        LIMIT $5
+        LIMIT $4
         "#,
         *warehouse_id,
-        version,
         Uuid::from_u128(from),
         table_health::PROPERTY_HEALTH_ENABLED,
         limit,
@@ -322,7 +317,7 @@ pub(crate) async fn list_tables_needing_evaluation(
 
     Ok(rows
         .into_iter()
-        .map(|row| TableNeedingEvaluation {
+        .map(|row| TableToEvaluate {
             table_id: TableId::from(row.table_id),
             name: row.namespace.into_iter().chain([row.name]).collect(),
             health_property: row.health_property,
@@ -721,8 +716,7 @@ mod tests {
 
     use super::{
         RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
-        list_tables_needing_evaluation, rank_by_severity, table_maintained_since,
-        write_table_health,
+        list_tables_to_evaluate, rank_by_severity, table_maintained_since, write_table_health,
     };
     use crate::{
         CatalogState,
@@ -1079,18 +1073,12 @@ mod tests {
             let pool = pool.clone();
             async move {
                 let mut transaction = pool.begin().await.unwrap();
-                list_tables_needing_evaluation(
-                    warehouse_id,
-                    1,
-                    after.map(TableId::from),
-                    1,
-                    &mut transaction,
-                )
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|table| *table.table_id)
-                .collect::<Vec<_>>()
+                list_tables_to_evaluate(warehouse_id, after.map(TableId::from), 1, &mut transaction)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|table| *table.table_id)
+                    .collect::<Vec<_>>()
             }
         };
 

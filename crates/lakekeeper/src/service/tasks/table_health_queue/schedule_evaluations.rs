@@ -1,6 +1,6 @@
 //! The `schedule-evaluations` task: a task of the `table_health` queue on a warehouse that
-//! schedules an evaluation of each of its tables that needs one. Turning health on for a warehouse
-//! schedules such a task at once.
+//! schedules an evaluation of each of its tables where health is on. Turning health on for a
+//! warehouse schedules such a task at once, and a user can start one through the management API.
 
 use super::{HealthQueuePayload, HealthRunReason, RunEnd, TableHealthTask, unexpected_task_scope};
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     api::Result,
     service::{
         ArcProjectId, CatalogStore, CatalogTableHealthOps, Transaction,
-        table_health::{EVALUATION_VERSION, HealthSwitch, TableNeedingEvaluation, health_switch},
+        table_health::{EarlierEvaluation, HealthSwitch, TableToEvaluate, health_switch},
         tasks::{
             EnqueueOutcome, ScheduleTaskMetadata, TaskCheckState, TaskEntity, TaskId,
             WarehouseTaskEntityId,
@@ -45,9 +45,9 @@ pub async fn schedule_warehouse_evaluations<C: CatalogStore>(
     .await?)
 }
 
-/// Schedule an evaluation of each table of the task's warehouse where health is on that has no
-/// stored result or one of an older evaluation version, spread over [`EVALUATION_SPREAD`]. A
-/// waiting evaluation keeps its time.
+/// Schedule an evaluation of each table of the task's warehouse where health is on, at a random
+/// time within [`EVALUATION_SPREAD`]. A waiting evaluation due later moves to that time, also a
+/// waiting retry of a failed run.
 pub(super) async fn run<C: CatalogStore>(
     catalog_state: C::State,
     task: &TableHealthTask,
@@ -56,32 +56,27 @@ pub(super) async fn run<C: CatalogStore>(
         return Err(unexpected_task_scope(task.data));
     };
     let mut after = None;
-    let mut scheduled = 0;
+    let mut tables_on = 0;
     loop {
         let mut transaction = C::Transaction::begin_write(catalog_state.clone()).await?;
         let warehouse_enabled = C::health_not_before(warehouse_id, &[], transaction.transaction())
             .await?
             .warehouse_enabled;
-        let tables = C::list_tables_needing_evaluation(
-            warehouse_id,
-            EVALUATION_VERSION,
-            after,
-            PAGE_SIZE,
-            transaction.transaction(),
-        )
-        .await?;
+        let tables =
+            C::list_tables_to_evaluate(warehouse_id, after, PAGE_SIZE, transaction.transaction())
+                .await?;
         after = tables.last().map(|table| table.table_id);
-        let tasks = evaluations_of_page(
+        let (tasks, earlier) = evaluations_of_page(
             &task.task_metadata.project_id,
             warehouse_id,
             warehouse_enabled,
             &tables,
             task.task_id(),
         );
-        scheduled +=
-            TableHealthTask::schedule_tasks::<C>(tasks.into_iter(), transaction.transaction())
-                .await?
-                .len();
+        tables_on += earlier.len();
+        TableHealthTask::schedule_tasks::<C>(tasks.into_iter(), transaction.transaction()).await?;
+        C::move_health_evaluations_earlier(warehouse_id, &earlier, transaction.transaction())
+            .await?;
         transaction.commit().await?;
         if i64::try_from(tables.len()).unwrap_or(i64::MAX) < PAGE_SIZE {
             break;
@@ -96,26 +91,28 @@ pub(super) async fn run<C: CatalogStore>(
         }
     }
 
-    let evaluations = if scheduled == 1 {
-        "evaluation"
+    let message = if tables_on == 1 {
+        "An evaluation is scheduled or running for 1 table.".to_string()
     } else {
-        "evaluations"
+        format!("Evaluations are scheduled or running for {tables_on} tables.")
     };
-    let message = format!("Scheduled {scheduled} {evaluations}.");
     task.record_success::<C>(catalog_state, Some(&message))
         .await;
     Ok(RunEnd::Recorded)
 }
 
 /// An evaluation of each table where health is on, due at a random time within
-/// [`EVALUATION_SPREAD`].
+/// [`EVALUATION_SPREAD`], and the same time for a waiting evaluation of the table.
 fn evaluations_of_page(
     project_id: &ArcProjectId,
     warehouse_id: WarehouseId,
     warehouse_enabled: bool,
-    tables: &[TableNeedingEvaluation],
+    tables: &[TableToEvaluate],
     parent_task_id: TaskId,
-) -> Vec<(ScheduleTaskMetadata, HealthQueuePayload)> {
+) -> (
+    Vec<(ScheduleTaskMetadata, HealthQueuePayload)>,
+    Vec<EarlierEvaluation>,
+) {
     let now = chrono::Utc::now();
     tables
         .iter()
@@ -124,11 +121,12 @@ fn evaluations_of_page(
         })
         .map(|table| {
             let spread = fastrand::i64(0..EVALUATION_SPREAD.num_milliseconds());
-            (
+            let due = now + chrono::TimeDelta::milliseconds(spread);
+            let task = (
                 ScheduleTaskMetadata {
                     project_id: project_id.clone(),
                     parent_task_id: Some(parent_task_id),
-                    scheduled_for: Some(now + chrono::TimeDelta::milliseconds(spread)),
+                    scheduled_for: Some(due),
                     entity: TaskEntity::EntityInWarehouse {
                         warehouse_id,
                         entity_id: WarehouseTaskEntityId::Table {
@@ -141,7 +139,13 @@ fn evaluations_of_page(
                 HealthQueuePayload::EvaluateTable {
                     reason: HealthRunReason::ScheduleEvaluations,
                 },
-            )
+            );
+            let earlier = EarlierEvaluation {
+                table_id: table.table_id,
+                due,
+                retry: true,
+            };
+            (task, earlier)
         })
-        .collect()
+        .unzip()
 }

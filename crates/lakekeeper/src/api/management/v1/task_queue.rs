@@ -192,7 +192,7 @@ pub struct ScheduleTaskRequest {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct ScheduleTaskResponse {
-    /// The id of the newly scheduled task.
+    /// The id of the scheduled task.
     #[cfg_attr(feature = "open-api", schema(value_type = uuid::Uuid))]
     pub task_id: TaskId,
 }
