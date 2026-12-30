@@ -13,7 +13,8 @@ use crate::{
         tabular::{
             TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
             commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            ensure_rename_stays_in_namespace, require_create_at_destination,
+            tabular_move_destination,
         },
     },
     service::{
@@ -21,14 +22,10 @@ use crate::{
         CatalogStore, CatalogTabularOps, NamespaceHierarchy, State, TableInfo, TabularId,
         TabularListFlags, Transaction,
         authz::{
-            AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogTableAction, refusal_on,
+            AuthZError, AuthZTableOps, Authorizer, CatalogNamespaceAction, CatalogTableAction,
         },
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext, DecidedAuthorization,
-            context::{EntityType, ResolvedTable},
-        },
+        events::{APIEventContext, DecidedAuthorization, context::ResolvedTable},
         requested_objects::{resolve_namespace_by_name, resolve_table_by_name},
         secrets::SecretStore,
     },
@@ -204,18 +201,17 @@ async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: Secre
     let source = authorizer
         .require_table_action(request_metadata, source?, CatalogTableAction::Rename)
         .await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            CatalogNamespaceAction::CreateTable {
-                name: Some(destination.name.clone()),
-                table_id: Some(source.tabular().table_id()),
-                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
-            },
-        )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+    let destination_namespace = require_create_at_destination(
+        authorizer,
+        request_metadata,
+        destination_namespace?,
+        CatalogNamespaceAction::CreateTable {
+            name: Some(destination.name.clone()),
+            table_id: Some(source.tabular().table_id()),
+            properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+        },
+    )
+    .await?;
 
     let source_namespace = source.namespace().clone();
     let ends = TabularRenameEnds {

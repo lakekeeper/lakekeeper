@@ -1,7 +1,7 @@
 //! A request answers "not found" for the deepest object it names when that object or one above
 //! it is missing, or when the caller may not see it: the answer does not tell which level failed.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::{
@@ -13,8 +13,8 @@ use lakekeeper::{
     api::{
         ApiContext,
         data::v1::generic_tables::{
-            GenericTableParameters, GenericTableService as _, RenameGenericTableRequest,
-            RenameGenericTableTarget,
+            CreateGenericTableRequest, GenericTableParameters, GenericTableService as _,
+            RenameGenericTableRequest, RenameGenericTableTarget,
         },
         iceberg::{
             types::{DropParams, PageToken, Prefix},
@@ -35,8 +35,8 @@ use lakekeeper::{
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        CatalogTabularOps as _, ListNamespacesQuery, NamespaceId, State, TableId, TabularId,
-        TabularListFlags, UserId,
+        CatalogTabularOps as _, GenericTableFormat, ListNamespacesQuery, NamespaceId, State,
+        TableId, TabularId, TabularListFlags, UserId,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
         tasks::{WarehouseTaskEntityId, tabular_expiration_queue::QUEUE_NAME},
@@ -44,7 +44,7 @@ use lakekeeper::{
 };
 use lakekeeper_integration_tests::{
     CapturingAuthzListener, create_generic_table, create_ns, create_table, create_table_request,
-    create_view, memory_io_profile, random_request_metadata, setup,
+    create_view, create_view_request, memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -842,6 +842,49 @@ async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
     assert_eq!(listener.failure_entity_types(), [None, None]);
 }
 
+/// The answer of a refused rename of the table, view or generic table `name` of `ns` to
+/// `renamed` in the namespace `destination`.
+async fn refused_rename(
+    f: &Fixture,
+    kind: EntityType,
+    name: &str,
+    destination: &str,
+) -> ErrorModel {
+    let source = tabular("ns", name);
+    let destination = tabular(destination, "renamed");
+    let ctx = f.ctx.clone();
+    let metadata = random_request_metadata();
+    let prefix = Some(Prefix(f.prefix()));
+    let renamed = match kind {
+        EntityType::Table => {
+            let request = RenameTableRequest {
+                source,
+                destination,
+            };
+            CatalogServer::rename_table(prefix, request, ctx, metadata).await
+        }
+        EntityType::View => {
+            let request = RenameTableRequest {
+                source,
+                destination,
+            };
+            CatalogServer::rename_view(prefix, request, ctx, metadata).await
+        }
+        _ => {
+            let target = |ident: TableIdent| RenameGenericTableTarget {
+                namespace: ident.namespace.inner(),
+                name: ident.name,
+            };
+            let request = RenameGenericTableRequest {
+                source: target(source),
+                destination: target(destination),
+            };
+            CatalogServer::rename_generic_table(prefix, request, ctx, metadata).await
+        }
+    };
+    renamed.unwrap_err().error
+}
+
 /// A rename refused on its destination namespace answers for the namespace, and the record of
 /// the renamed table, view or generic table names the namespace as the entity that failed:
 /// a missing or hidden destination, and a destination that refuses to accept the move.
@@ -857,39 +900,12 @@ async fn a_rename_refused_on_its_destination_names_the_namespace(pool: PgPool) {
         .append(listener.clone() as Arc<dyn EventListener>)
         .await;
     let rename = async |name: &str, destination: &str| {
-        let source = tabular("ns", name);
-        let destination = tabular(destination, "renamed");
-        let ctx = f.ctx.clone();
-        let metadata = random_request_metadata();
-        let prefix = Some(Prefix(f.prefix()));
-        let renamed = match name {
-            "t" => {
-                let request = RenameTableRequest {
-                    source,
-                    destination,
-                };
-                CatalogServer::rename_table(prefix, request, ctx, metadata).await
-            }
-            "v" => {
-                let request = RenameTableRequest {
-                    source,
-                    destination,
-                };
-                CatalogServer::rename_view(prefix, request, ctx, metadata).await
-            }
-            _ => {
-                let target = |ident: TableIdent| RenameGenericTableTarget {
-                    namespace: ident.namespace.inner(),
-                    name: ident.name,
-                };
-                let request = RenameGenericTableRequest {
-                    source: target(source),
-                    destination: target(destination),
-                };
-                CatalogServer::rename_generic_table(prefix, request, ctx, metadata).await
-            }
+        let kind = match name {
+            "t" => EntityType::Table,
+            "v" => EntityType::View,
+            _ => EntityType::GenericTable,
         };
-        let error = renamed.unwrap_err().error;
+        let error = refused_rename(&f, kind, name, destination).await;
         (error.code, error.r#type)
     };
 
@@ -950,6 +966,92 @@ async fn a_rename_refused_on_its_destination_names_the_namespace(pool: PgPool) {
         listener.failure_entity_types(),
         vec![Some(EntityType::Namespace); 9]
     );
+}
+
+/// Creates table `noted_t`, view `noted_v` and generic table `noted_g` in `ns`, each with the
+/// property `secret-note`.
+async fn create_noted_tabulars(f: &Fixture) {
+    let in_ns = || NamespaceParameters {
+        prefix: Some(Prefix(f.prefix())),
+        namespace: NamespaceIdent::new("ns".to_string()),
+    };
+    let properties = HashMap::from([("secret-note".to_string(), "kept in ns".to_string())]);
+    let mut table = create_table_request(Some("noted_t".to_string()), Some(false));
+    table.properties = Some(properties.clone());
+    CatalogServer::create_table(
+        in_ns(),
+        table,
+        DataAccess::not_specified(),
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    let mut view = create_view_request(Some("noted_v"), None);
+    view.properties = properties.clone();
+    CatalogServer::create_view(
+        in_ns(),
+        view,
+        f.ctx.clone(),
+        DataAccess::not_specified(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    CatalogServer::create_generic_table(
+        in_ns(),
+        CreateGenericTableRequest {
+            name: "noted_g".to_string(),
+            format: GenericTableFormat::Unknown("lance".to_string()),
+            base_location: None,
+            doc: None,
+            properties,
+            schema: None,
+            statistics: None,
+        },
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+}
+
+/// A caller who may not create a table, view or generic table at the destination of a move
+/// gets an answer that names the refused action and nothing stored on the moved object.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_refused_move_names_no_stored_property(pool: PgPool) {
+    let f = fixture(pool).await;
+    create_ns(f.ctx.clone(), f.prefix(), "other_ns".to_string()).await;
+    create_noted_tabulars(&f).await;
+
+    for (kind, name, refused, action) in [
+        (EntityType::Table, "noted_t", "CreateTable", "create_table"),
+        (EntityType::View, "noted_v", "CreateView", "create_view"),
+        (
+            EntityType::GenericTable,
+            "noted_g",
+            "CreateGenericTable",
+            "create_generic_table",
+        ),
+    ] {
+        f.ctx
+            .v1_state
+            .authz
+            .block_action(&format!("namespace:{refused}"));
+        assert_eq!(
+            answer(&refused_rename(&f, kind, name, "other_ns").await),
+            (
+                403,
+                "NamespaceActionForbidden".to_string(),
+                format!(
+                    "Namespace action `{action}` forbidden on namespace with name 'other_ns' in warehouse `{}`",
+                    f.warehouse_id
+                ),
+                vec![],
+            ),
+            "{name}"
+        );
+    }
 }
 
 /// Commits the tables `names` of `ns` in one transaction.
