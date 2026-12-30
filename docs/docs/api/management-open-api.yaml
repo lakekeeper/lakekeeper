@@ -10600,7 +10600,7 @@ components:
       required:
         - tables
         - tables-evaluated
-        - tables-evaluation-failed
+        - tables-with-failed-evaluation
         - tables-without-value
         - live-data-bytes
         - live-delete-bytes
@@ -10641,7 +10641,7 @@ components:
         tables-evaluated:
           type: integer
           format: int64
-        tables-evaluation-failed:
+        tables-with-failed-evaluation:
           type: integer
           format: int64
         tables-without-value:

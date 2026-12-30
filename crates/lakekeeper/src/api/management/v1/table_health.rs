@@ -312,7 +312,7 @@ pub struct GetTableHealthTotalsResponse {
     /// Number of Iceberg tables, soft-deleted tables included
     pub tables: i64,
     pub tables_evaluated: i64,
-    pub tables_evaluation_failed: i64,
+    pub tables_with_failed_evaluation: i64,
     /// Tables never evaluated or whose evaluation failed
     pub tables_without_value: i64,
     /// Sum over the evaluated tables

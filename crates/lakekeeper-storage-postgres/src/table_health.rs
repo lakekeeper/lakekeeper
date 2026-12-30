@@ -638,7 +638,7 @@ pub(crate) async fn get_warehouse_health_totals(
         -- A sum of bigints is a numeric: stop it at the largest bigint.
         SELECT count(*) AS "tables!",
                count(*) FILTER (WHERE status = 'evaluated') AS "tables_evaluated!",
-               count(*) FILTER (WHERE status = 'evaluation-failed') AS "tables_evaluation_failed!",
+               count(*) FILTER (WHERE status = 'evaluation-failed') AS "tables_with_failed_evaluation!",
                least(coalesce(sum(live_data_bytes), 0), 9223372036854775807)::bigint
                    AS "live_data_bytes!",
                least(coalesce(sum(live_delete_bytes), 0), 9223372036854775807)::bigint
@@ -675,7 +675,7 @@ pub(crate) async fn get_warehouse_health_totals(
     Ok(GetTableHealthTotalsResponse {
         tables: row.tables,
         tables_evaluated: row.tables_evaluated,
-        tables_evaluation_failed: row.tables_evaluation_failed,
+        tables_with_failed_evaluation: row.tables_with_failed_evaluation,
         tables_without_value: row.tables - row.tables_evaluated,
         live_data_bytes: row.live_data_bytes,
         live_delete_bytes: row.live_delete_bytes,

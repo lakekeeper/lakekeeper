@@ -408,7 +408,7 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
         GetTableHealthTotalsResponse {
             tables: 4,
             tables_evaluated: 2,
-            tables_evaluation_failed: 1,
+            tables_with_failed_evaluation: 1,
             tables_without_value: 2,
             live_data_bytes: 110,
             live_delete_bytes: 20,
