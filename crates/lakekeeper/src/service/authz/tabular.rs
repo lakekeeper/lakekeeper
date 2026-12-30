@@ -24,7 +24,8 @@ use crate::{
             RequireGenericTableActionError, RequireTableActionError, RequireViewActionError,
             TableAction, UserOrRole, ViewAction,
             access_check::{
-                AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
+                AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, AuthorizerQuestion,
+                ObjectKind, are_allowed_actions_on_objects,
             },
             hiding_rules::{
                 ObjectAccessOutcome, ReadsGrants, Refusal, apply_hiding_rules, conclude_require,
@@ -76,17 +77,21 @@ pub(super) trait TabularKind<A: Authorizer, I> {
         requested: Self::Requested,
         action: &Self::Action,
     ) -> Self::RequireError;
-    /// The authorizer's decisions on `actions`, all for `principal`, in order.
+    /// The authorizer's decisions on `questions`, all for `principal`, in order.
     fn ask_authorizer<'a>(
         authorizer: &'a A,
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, Self::Action)>,
+        questions: QuestionsOnTabulars<'a, I, Self::Action>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a>;
 }
+
+/// Questions to the authorizer, each with the tabular it is about and that tabular's namespace.
+pub(super) type QuestionsOnTabulars<'a, I, Action> =
+    Vec<((&'a NamespaceWithParent, &'a I), AuthorizerQuestion<Action>)>;
 
 /// Tables, as a [`TabularKind`].
 pub(super) struct TableKind;
@@ -150,14 +155,14 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::TableAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::TableAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let questions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnTable { info, action }))
+                .map(|((namespace, info), action)| (namespace, ActionOnTable { info, action }))
                 .collect();
             authorizer
                 .are_allowed_table_actions_impl(
@@ -165,7 +170,7 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
                     &principal,
                     warehouse,
                     parent_namespaces,
-                    &actions,
+                    &questions,
                     tags,
                 )
                 .await
@@ -226,14 +231,14 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::ViewAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::ViewAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let questions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnView { info, action }))
+                .map(|((namespace, info), action)| (namespace, ActionOnView { info, action }))
                 .collect();
             authorizer
                 .are_allowed_view_actions_impl(
@@ -241,7 +246,7 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
                     &principal,
                     warehouse,
                     parent_namespaces,
-                    &actions,
+                    &questions,
                     tags,
                 )
                 .await
@@ -302,14 +307,16 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::GenericTableAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::GenericTableAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let questions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnGenericTable { info, action }))
+                .map(|((namespace, info), action)| {
+                    (namespace, ActionOnGenericTable { info, action })
+                })
                 .collect();
             authorizer
                 .are_allowed_generic_table_actions_impl(
@@ -317,7 +324,7 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
                     &principal,
                     warehouse,
                     parent_namespaces,
-                    &actions,
+                    &questions,
                     tags,
                 )
                 .await
@@ -398,17 +405,23 @@ where
                     warehouse_id: Some(K::warehouse_id(info)),
                     data_plane: K::is_data_plane(action),
                 };
-                ((*namespace, *info, action.clone()), facts)
+                (((*namespace, *info), action.clone()), facts)
             })
             .collect();
-        let run_decisions = are_allowed_actions(
+        let kind = ObjectKind {
+            name: K::NAME,
+            id: |(_, info): &(&NamespaceWithParent, &I)| {
+                format!("{}/{}", K::warehouse_id(info), *K::tabular_id(info))
+            },
+        };
+        let run_decisions = are_allowed_actions_on_objects(
             metadata,
             Some(warehouse.warehouse_id),
             principal,
-            K::NAME,
+            kind,
             run,
-            |undecided, principal| {
-                let targets = undecided.iter().flat_map(|(namespace, info, _)| {
+            |questions, principal| {
+                let targets = questions.iter().flat_map(|((namespace, info), _)| {
                     let warehouse_id = K::warehouse_id(info);
                     let tabular_id = K::tabular_id(info);
                     tabular_tag_targets(warehouse_id, *namespace, parent_namespaces, tabular_id)
@@ -421,7 +434,7 @@ where
                     metadata,
                     warehouse,
                     parent_namespaces,
-                    undecided,
+                    questions,
                     principal,
                     tags,
                 )

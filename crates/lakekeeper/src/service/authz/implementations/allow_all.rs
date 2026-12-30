@@ -18,7 +18,7 @@ use crate::{
         authn::UserId,
         authz::{
             ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
-            AuthorizationDecision, Authorizer, AuthzBackendErrorOrBadRequest,
+            AuthorizationDecision, Authorizer, AuthorizerQuestion, AuthzBackendErrorOrBadRequest,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogRoleAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
             CatalogUserAction, CatalogViewAction, CatalogWarehouseAction, EventAction,
@@ -233,7 +233,7 @@ impl Authorizer for AllowAllAuthorizer {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
 
-    async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
+    async fn are_allowed_table_actions_impl(
         &self,
         _metadata: &RequestMetadata,
         _principal: &ActingPrincipal,
@@ -241,14 +241,14 @@ impl Authorizer for AllowAllAuthorizer {
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, AuthorizerQuestion<Self::TableAction>>,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
 
-    async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
+    async fn are_allowed_view_actions_impl(
         &self,
         _metadata: &RequestMetadata,
         _principal: &ActingPrincipal,
@@ -256,16 +256,14 @@ impl Authorizer for AllowAllAuthorizer {
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, AuthorizerQuestion<Self::ViewAction>>,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
 
-    async fn are_allowed_generic_table_actions_impl<
-        A: Into<Self::GenericTableAction> + Send + Clone + Sync,
-    >(
+    async fn are_allowed_generic_table_actions_impl(
         &self,
         _metadata: &RequestMetadata,
         _principal: &ActingPrincipal,
@@ -273,7 +271,11 @@ impl Authorizer for AllowAllAuthorizer {
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<
+                '_,
+                impl AuthZGenericTableInfo,
+                AuthorizerQuestion<Self::GenericTableAction>,
+            >,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {

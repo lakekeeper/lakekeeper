@@ -30,7 +30,7 @@ use crate::{
 };
 
 mod access_check;
-pub use access_check::{ActingPrincipal, DecisionConsistency};
+pub use access_check::{ActingPrincipal, AuthorizerQuestion, DecisionConsistency};
 mod batch_check;
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
@@ -2727,7 +2727,8 @@ pub enum ApiRoleProviders {
 /// If the `for_user` argument to `is_allowed_x_action` methods is `Some`, then the request user
 /// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
 /// Authorizers must return the error `CannotInspectPermissions` if the request user is not authorized to know about the permissions
-/// of `for_user`.
+/// of `for_user`. For tables, views and generic tables Lakekeeper refuses such a request itself: it asks the authorizer
+/// [`AuthorizerQuestion::InspectPermissions`] for each object, in the same call as the actions.
 ///
 /// # Single vs batch checks
 ///
@@ -2928,12 +2929,15 @@ where
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Decides each of `actions` on its table for `principal`, one decision per action, in
+    /// Answers each question of `actions` about its table, one decision per question, in
     /// order. An authorizer may decide them in batches.
     ///
-    /// For a principal other than the caller, the authorizer returns
-    /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
-    /// unless [`ActingPrincipal::is_delegated_execution`] is set.
+    /// An [`AuthorizerQuestion::Action`] is decided for `principal`. An
+    /// [`AuthorizerQuestion::InspectPermissions`] is always decided for the caller. When
+    /// `principal` is another principal than the caller, the list starts with one for each
+    /// table, unless [`ActingPrincipal::is_delegated_execution`] is set. If the answer to one of
+    /// them is no, Lakekeeper reads no answer to an action, so an authorizer that decides them
+    /// first may answer the actions with [`AuthorizationDecision::deny`].
     ///
     /// [`ActingPrincipal::consistency`] says which writes the decisions must see. For
     /// [`DecisionConsistency::ReadYourWrites`], an authorizer whose reads can lag behind its
@@ -2941,8 +2945,8 @@ where
     /// such as [`Self::create_table`].
     ///
     /// # Errors
-    /// `CannotInspectPermissions` as above, or an error of the authorizer.
-    async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
+    /// An error of the authorizer. A refused question is a decision, not an error.
+    async fn are_allowed_table_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2950,14 +2954,14 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, AuthorizerQuestion<Self::TableAction>>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Decides each of `actions` on its view for `principal`, as
+    /// Answers each question of `actions` about its view, as
     /// [`Self::are_allowed_table_actions_impl`] does for tables.
-    async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
+    async fn are_allowed_view_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2965,16 +2969,14 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, AuthorizerQuestion<Self::ViewAction>>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Decides each of `actions` on its generic table for `principal`, as
+    /// Answers each question of `actions` about its generic table, as
     /// [`Self::are_allowed_table_actions_impl`] does for tables.
-    async fn are_allowed_generic_table_actions_impl<
-        A: Into<Self::GenericTableAction> + Send + Clone + Sync,
-    >(
+    async fn are_allowed_generic_table_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2982,7 +2984,11 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<
+                '_,
+                impl AuthZGenericTableInfo,
+                AuthorizerQuestion<Self::GenericTableAction>,
+            >,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
@@ -4734,7 +4740,7 @@ pub mod tests {
         /// The admission roles each assume-role check saw. See
         /// [`Self::assume_role_checks`].
         assume_role_checks: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
-        /// Every table, view and generic-table batch received. See
+        /// The actions of every table, view and generic-table batch received. See
         /// [`Self::tabular_checks`].
         tabular_checks: Arc<std::sync::Mutex<Vec<Vec<RecordedTabularCheck>>>>,
         /// Principals whose tabular checks fail with a backend error. See
@@ -5134,15 +5140,21 @@ pub mod tests {
                 || self.blocked_actions_exact.read().unwrap().contains(action)
         }
 
+        /// Whether the caller may know what another principal may do on objects of `kind`: no
+        /// if `<kind>:ReadGrants` is blocked.
+        fn may_inspect_permissions(&self, kind: &str) -> bool {
+            !self.action_is_blocked(&format!("{kind}:ReadGrants"))
+        }
+
         /// Answering for another principal discloses that principal's access, so the
-        /// [`Authorizer`] trait requires a gate. Blocking `<kind>:ReadGrants` closes it,
-        /// keyed like the action checks.
+        /// [`Authorizer`] trait requires a gate where Lakekeeper does not ask
+        /// [`AuthorizerQuestion::InspectPermissions`].
         fn require_inspect_permissions(
             &self,
             kind: &str,
             for_other_principal: bool,
         ) -> Result<(), IsAllowedActionError> {
-            if for_other_principal && self.action_is_blocked(&format!("{kind}:ReadGrants")) {
+            if for_other_principal && !self.may_inspect_permissions(kind) {
                 return Err(CannotInspectPermissions::new(&kind).into());
             }
             Ok(())
@@ -5518,9 +5530,7 @@ pub mod tests {
             Ok(Self::unless_denied(results, denied))
         }
 
-        async fn are_allowed_table_actions_impl<
-            A: Into<Self::TableAction> + Send + Clone + Sync,
-        >(
+        async fn are_allowed_table_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5528,7 +5538,7 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnTable<'_, impl AuthZTableInfo, A>,
+                ActionOnTable<'_, impl AuthZTableInfo, AuthorizerQuestion<Self::TableAction>>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5537,16 +5547,21 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "table:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.table_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "table:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.table_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
             )?;
@@ -5558,11 +5573,6 @@ pub mod tests {
                     AuthorizationBackendUnavailable::new(InjectedTabularCheckFailure).into(),
                 );
             }
-            // A delegated check runs as the DEFINER owner and needs no inspection.
-            self.require_inspect_permissions(
-                "table",
-                principal.user().is_some() && !principal.is_delegated_execution(),
-            )?;
             // No user means "acting as self" (subject = actor), so per-user hiding for the
             // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5571,7 +5581,9 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    let table_action: CatalogTableAction = action.action.clone().into();
+                    let AuthorizerQuestion::Action(table_action) = &action.action else {
+                        return self.may_inspect_permissions("table");
+                    };
                     if self.action_is_blocked(format!("table:{table_action:?}").as_str())
                         || (matches!(table_action, CatalogTableAction::Commit { .. })
                             && !table_action.is_data_commit()
@@ -5591,6 +5603,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::Table(action.info.table_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
@@ -5603,7 +5618,7 @@ pub mod tests {
             Ok(Self::unless_denied(results, denied))
         }
 
-        async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
+        async fn are_allowed_view_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5611,7 +5626,7 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnView<'_, impl AuthZViewInfo, A>,
+                ActionOnView<'_, impl AuthZViewInfo, AuthorizerQuestion<Self::ViewAction>>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5620,22 +5635,23 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "view:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.view_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "view:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.view_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
-            )?;
-            self.require_inspect_permissions(
-                "view",
-                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5643,9 +5659,10 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    if self.action_is_blocked(
-                        format!("view:{:?}", action.action.clone().into()).as_str(),
-                    ) {
+                    let AuthorizerQuestion::Action(view_action) = &action.action else {
+                        return self.may_inspect_permissions("view");
+                    };
+                    if self.action_is_blocked(format!("view:{view_action:?}").as_str()) {
                         return false;
                     }
                     let view_id = action.info.view_id();
@@ -5657,6 +5674,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::View(action.info.view_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
@@ -5669,9 +5689,7 @@ pub mod tests {
             Ok(Self::unless_denied(results, denied))
         }
 
-        async fn are_allowed_generic_table_actions_impl<
-            A: Into<Self::GenericTableAction> + Send + Clone + Sync,
-        >(
+        async fn are_allowed_generic_table_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5679,7 +5697,11 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
+                ActionOnGenericTable<
+                    '_,
+                    impl AuthZGenericTableInfo,
+                    AuthorizerQuestion<Self::GenericTableAction>,
+                >,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5688,22 +5710,23 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "generic_table:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.generic_table_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "generic_table:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.generic_table_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
-            )?;
-            self.require_inspect_permissions(
-                "generic_table",
-                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5711,8 +5734,10 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    let converted: Self::GenericTableAction = action.action.clone().into();
-                    if self.action_is_blocked(format!("generic_table:{converted:?}").as_str()) {
+                    let AuthorizerQuestion::Action(gt_action) = &action.action else {
+                        return self.may_inspect_permissions("generic_table");
+                    };
+                    if self.action_is_blocked(format!("generic_table:{gt_action:?}").as_str()) {
                         return false;
                     }
                     let gt_id = action.info.generic_table_id();
@@ -5724,6 +5749,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::GenericTable(action.info.generic_table_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
