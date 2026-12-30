@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     sync::Arc,
 };
 
@@ -22,14 +22,18 @@ use iceberg::{
 };
 
 use super::*;
+use crate::{
+    avro_file::{AvroFile, MAX_BLOCK_BYTES, MAX_SCHEMA_BYTES},
+    error::{ParseError, ParseErrorKind},
+};
 
-const LIST_PATH: &str = "memory://t/metadata/snap-1.avro";
-const MANIFEST_PATH: &str = "memory://t/metadata/m0.avro";
+pub(crate) const LIST_PATH: &str = "memory://t/metadata/snap-1.avro";
+pub(crate) const MANIFEST_PATH: &str = "memory://t/metadata/m0.avro";
 
 /// What a visit of a manifest entry yields, owned.
 type Row = (bool, DataContentType, String, Option<String>);
 
-fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadError> {
+pub(crate) fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadError> {
     let mut entries = Vec::new();
     visit_manifest_list(bytes, LIST_PATH, |entry| {
         entries.push(entry);
@@ -38,7 +42,7 @@ fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadError> {
     Ok(entries)
 }
 
-fn visited(bytes: &[u8]) -> Result<Vec<Row>, ReadError> {
+pub(crate) fn visited(bytes: &[u8]) -> Result<Vec<Row>, ReadError> {
     let mut rows = Vec::new();
     visit_manifest(bytes, MANIFEST_PATH, |entry| {
         rows.push((
@@ -84,7 +88,7 @@ fn parse_reason(result: Result<impl std::fmt::Debug, ReadError>) -> String {
     }
 }
 
-fn record(fields: &[(&str, Value)]) -> Value {
+pub(crate) fn record(fields: &[(&str, Value)]) -> Value {
     Value::Record(
         fields
             .iter()
@@ -94,7 +98,7 @@ fn record(fields: &[(&str, Value)]) -> Value {
 }
 
 /// An Avro file of `records` written with `schema`.
-fn avro_file(schema: &str, records: &[&[(&str, Value)]]) -> Vec<u8> {
+pub(crate) fn avro_file(schema: &str, records: &[&[(&str, Value)]]) -> Vec<u8> {
     let schema = AvroSchema::parse_str(schema).unwrap();
     let mut writer = Writer::new(&schema, Vec::new()).unwrap();
     for fields in records {
@@ -108,7 +112,7 @@ fn avro_file(schema: &str, records: &[&[(&str, Value)]]) -> Vec<u8> {
 }
 
 /// `bytes` written again with `codec`, in blocks of about 4096 bytes.
-fn reencoded(bytes: &[u8], codec: Codec) -> Vec<u8> {
+pub(crate) fn reencoded(bytes: &[u8], codec: Codec) -> Vec<u8> {
     let reader = Reader::new(bytes).unwrap();
     let schema = reader.writer_schema().clone();
     let metadata = reader.user_metadata().clone();
@@ -129,7 +133,7 @@ fn reencoded(bytes: &[u8], codec: Codec) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn codecs() -> [Codec; 4] {
+pub(crate) fn codecs() -> [Codec; 4] {
     [
         Codec::Null,
         Codec::Deflate(DeflateSettings::default()),
@@ -140,7 +144,7 @@ fn codecs() -> [Codec; 4] {
 
 /// `bytes` with the schema in its header changed by `rewrite`. The data blocks stay as they are,
 /// so the change must not change how they decode.
-fn with_schema(bytes: &[u8], rewrite: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+pub(crate) fn with_schema(bytes: &[u8], rewrite: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     const MAGIC: &[u8] = b"Obj\x01";
     let body = bytes.strip_prefix(MAGIC).unwrap();
     let metadata_schema = AvroSchema::Map(MapSchema {
@@ -196,7 +200,7 @@ fn for_each_object(
 }
 
 /// Renames the fields called `from` to `to`, keeping their field ids.
-fn rename_fields(schema: &mut serde_json::Value, renames: &[(&str, &str)]) {
+pub(crate) fn rename_fields(schema: &mut serde_json::Value, renames: &[(&str, &str)]) {
     for_each_object(schema, &mut |object| {
         if object.contains_key("field-id")
             && let Some(serde_json::Value::String(name)) = object.get_mut("name")
@@ -209,7 +213,7 @@ fn rename_fields(schema: &mut serde_json::Value, renames: &[(&str, &str)]) {
 
 /// Repeats the definition of each named type where it is referenced, as older iceberg-rust
 /// releases wrote manifests.
-fn define_named_types_repeatedly(schema: &mut serde_json::Value) {
+pub(crate) fn define_named_types_repeatedly(schema: &mut serde_json::Value) {
     fn inline(schema: &mut serde_json::Value, defined: &mut HashMap<String, serde_json::Value>) {
         match schema {
             serde_json::Value::String(name) => {
@@ -245,7 +249,7 @@ fn define_named_types_repeatedly(schema: &mut serde_json::Value) {
 
 /// How the generated manifests are partitioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Partitioning {
+pub(crate) enum Partitioning {
     Unpartitioned,
     /// Day of a timestamp, two fields of one decimal type, a uuid bucket and a string.
     Mixed,
@@ -267,7 +271,7 @@ fn column_type(i: usize) -> PrimitiveType {
 
 const COLUMNS: usize = 12;
 
-fn table_schema() -> Arc<Schema> {
+pub(crate) fn table_schema() -> Arc<Schema> {
     let mut fields: Vec<_> = (0..COLUMNS)
         .map(|i| {
             Arc::new(NestedField::optional(
@@ -293,7 +297,7 @@ fn table_schema() -> Arc<Schema> {
     Arc::new(Schema::builder().with_fields(fields).build().unwrap())
 }
 
-fn partition_spec(schema: &Arc<Schema>, partitioning: Partitioning) -> PartitionSpec {
+pub(crate) fn partition_spec(schema: &Arc<Schema>, partitioning: Partitioning) -> PartitionSpec {
     let builder = PartitionSpec::builder(schema.clone()).with_spec_id(0);
     match partitioning {
         Partitioning::Unpartitioned => builder.build().unwrap(),
@@ -391,7 +395,7 @@ fn data_file(
 }
 
 /// A manifest with `entries` entries, a third each added, existing and deleted.
-async fn manifest(
+pub(crate) async fn manifest(
     file_io: &FileIO,
     version: FormatVersion,
     content: DataContentType,
@@ -433,7 +437,7 @@ async fn manifest(
 }
 
 /// Every format version and content type a manifest can have.
-fn manifest_kinds() -> Vec<(FormatVersion, DataContentType)> {
+pub(crate) fn manifest_kinds() -> Vec<(FormatVersion, DataContentType)> {
     let mut kinds = vec![(FormatVersion::V1, DataContentType::Data)];
     for version in [FormatVersion::V2, FormatVersion::V3] {
         for content in [
@@ -470,7 +474,7 @@ fn manifest_file(path: &str, length: i64, partition_spec_id: i32) -> ManifestFil
     }
 }
 
-async fn manifest_list(file_io: &FileIO, version: FormatVersion) -> Vec<u8> {
+pub(crate) async fn manifest_list(file_io: &FileIO, version: FormatVersion) -> Vec<u8> {
     let path = format!("memory://t/metadata/snap-{version}.avro");
     let output = file_io.new_output(&path).unwrap().writer().await.unwrap();
     let mut list = match version {
@@ -709,7 +713,7 @@ fn a_list_cut_inside_a_block_count_is_a_parse_error() {
     );
 }
 
-const LIST_SCHEMA: &str = r#"{"type": "record", "name": "manifest_file", "fields": [
+pub(crate) const LIST_SCHEMA: &str = r#"{"type": "record", "name": "manifest_file", "fields": [
     {"name": "manifest_path", "type": "string"}
 ]}"#;
 
@@ -726,13 +730,13 @@ fn long(value: i64) -> Vec<u8> {
 }
 
 /// `bytes` as Avro bytes or string: their length, then them.
-fn sized(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn sized(bytes: &[u8]) -> Vec<u8> {
     [long(i64::try_from(bytes.len()).unwrap()), bytes.to_vec()].concat()
 }
 
 /// An Avro file with `schema` and `codec` in its header, and `blocks` of a record count and
 /// bytes as they are.
-fn raw_avro_file(schema: &str, codec: &str, blocks: &[(i64, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn raw_avro_file(schema: &str, codec: &str, blocks: &[(i64, Vec<u8>)]) -> Vec<u8> {
     let marker = [0x80; 16];
     let mut file = b"Obj\x01".to_vec();
     file.extend(long(2));
@@ -750,7 +754,7 @@ fn raw_avro_file(schema: &str, codec: &str, blocks: &[(i64, Vec<u8>)]) -> Vec<u8
     file
 }
 
-fn list_record(i: usize) -> Vec<u8> {
+pub(crate) fn list_record(i: usize) -> Vec<u8> {
     sized(format!("s3://b/m{i}.avro").as_bytes())
 }
 
@@ -820,8 +824,27 @@ fn a_list_in_one_block_of_128_mib_is_read() {
     assert_eq!(read, 32_768);
 }
 
+/// A block whose count is higher than the number of whole records it holds is refused at the
+/// first record it does not hold.
+#[test]
+fn a_block_that_holds_fewer_records_than_its_count_is_a_parse_error() {
+    let bytes = raw_avro_file(LIST_SCHEMA, "null", &[(3, list_record(0))]);
+    let mut paths = Vec::new();
+
+    let result = visit_manifest_list(&bytes, LIST_PATH, |entry| {
+        paths.push(entry.manifest_path);
+        Ok(())
+    });
+
+    assert_eq!(
+        parse_reason(result),
+        "a block holds fewer bytes than its records need"
+    );
+    assert_eq!(paths, ["s3://b/m0.avro"]);
+}
+
 /// A deflate block of one byte more zeros than [`MAX_BLOCK_BYTES`].
-fn deflate_bomb() -> Vec<u8> {
+pub(crate) fn deflate_bomb() -> Vec<u8> {
     let mut encoder =
         flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::copy(
@@ -993,17 +1016,17 @@ async fn reads_a_manifest_that_defines_a_named_type_twice() {
 }
 
 /// `bytes` with its blocks, each a record count and its bytes, changed by `rewrite`.
-fn with_blocks(bytes: &[u8], rewrite: impl FnOnce(&mut Vec<(i64, Vec<u8>)>)) -> Vec<u8> {
+pub(crate) fn with_blocks(bytes: &[u8], rewrite: impl FnOnce(&mut Vec<(i64, Vec<u8>)>)) -> Vec<u8> {
     let file = AvroFile::read(bytes).unwrap();
     let mut blocks = file
-        .blocks()
+        .framed_blocks()
         .map(|block| {
             let (count, block) = block.unwrap();
             (i64::try_from(count).unwrap(), block.to_vec())
         })
         .collect();
     rewrite(&mut blocks);
-    let mut rewritten = bytes[..bytes.len() - file.blocks.len()].to_vec();
+    let mut rewritten = file.header.to_vec();
     for (count, block) in blocks {
         rewritten.extend(long(count));
         rewritten.extend(sized(&block));
@@ -1013,7 +1036,7 @@ fn with_blocks(bytes: &[u8], rewrite: impl FnOnce(&mut Vec<(i64, Vec<u8>)>)) -> 
 }
 
 /// A manifest whose schema apache-avro refuses, as it defines a named type twice.
-async fn manifest_with_refused_schema(codec: Codec) -> Vec<u8> {
+pub(crate) async fn manifest_with_refused_schema(codec: Codec) -> Vec<u8> {
     let bytes = manifest(
         &FileIO::new_with_memory(),
         FormatVersion::V2,
@@ -1151,7 +1174,7 @@ async fn finds_manifest_fields_its_writer_renamed_by_their_field_ids() {
 }
 
 /// A manifest entry schema with the given status field, data file fields and further fields.
-fn entry_schema(status: &str, data_file_fields: &str, data_file_type: &str) -> String {
+pub(crate) fn entry_schema(status: &str, data_file_fields: &str, data_file_type: &str) -> String {
     let data_file =
         format!(r#"{{"type": "record", "name": "r2", "fields": [{data_file_fields}]}}"#);
     let data_file = data_file_type.replace("RECORD", &data_file);
@@ -1164,9 +1187,9 @@ fn entry_schema(status: &str, data_file_fields: &str, data_file_type: &str) -> S
     )
 }
 
-const PATH_FIELD: &str = r#"{"name": "file_path", "type": "string", "field-id": 100}"#;
+pub(crate) const PATH_FIELD: &str = r#"{"name": "file_path", "type": "string", "field-id": 100}"#;
 
-fn entry(status: Option<Value>, data_file: Value) -> Vec<(&'static str, Value)> {
+pub(crate) fn entry(status: Option<Value>, data_file: Value) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         ("snapshot_id", Value::Union(1, Box::new(Value::Long(7)))),
         ("data_file", data_file),
@@ -1461,6 +1484,103 @@ fn a_manifest_cut_inside_a_block_count_is_a_parse_error() {
     assert_eq!(parse_reason(visited(&bytes[..=first_block_end])), CUT_SHORT);
 }
 
+/// The data file that the entries of [`manifest_ending_in_an_optional_string`] name.
+const REFERENCED_PATH: &str = "s3://b/data.parquet";
+
+/// A manifest of two entries in one block. Each ends in the optional `referenced_data_file`,
+/// which holds a path.
+fn manifest_ending_in_an_optional_string() -> Vec<u8> {
+    let schema = entry_schema(
+        "",
+        &format!(
+            r#"{PATH_FIELD},
+               {{"name": "referenced_data_file", "type": ["null", "string"], "field-id": 143}}"#
+        ),
+        "RECORD",
+    );
+    let entry_at = |i| {
+        entry(
+            None,
+            record(&[
+                ("file_path", format!("s3://b/{i}-deletes.parquet").into()),
+                (
+                    "referenced_data_file",
+                    Value::Union(1, Box::new(REFERENCED_PATH.into())),
+                ),
+            ]),
+        )
+    };
+    avro_file(&schema, &[&entry_at(0), &entry_at(1)])
+}
+
+/// [`manifest_ending_in_an_optional_string`] with its last entry cut short: right before
+/// `referenced_data_file`, and inside the path it holds.
+pub(crate) fn manifests_cut_short_in_an_optional_string() -> [Vec<u8>; 2] {
+    // The union index of the path, then its length and its bytes.
+    let field = [vec![2], sized(REFERENCED_PATH.as_bytes())].concat();
+    let cut = |len: usize| {
+        with_blocks(&manifest_ending_in_an_optional_string(), |blocks| {
+            let [(2, block)] = blocks.as_mut_slice() else {
+                panic!("expected one block of two entries");
+            };
+            assert!(block.ends_with(&field));
+            block.truncate(block.len() - len);
+        })
+    };
+    [cut(field.len()), cut(REFERENCED_PATH.len() / 2)]
+}
+
+/// apache-avro reads a boolean, the bytes of a string or a union index as null when its input ends
+/// inside it. A block whose last record is cut short is refused, so that no field of it reads as
+/// missing.
+#[test]
+fn a_block_whose_last_record_is_cut_short_is_a_parse_error() {
+    let row = |i| {
+        (
+            true,
+            DataContentType::Data,
+            format!("s3://b/{i}-deletes.parquet"),
+            Some(REFERENCED_PATH.to_string()),
+        )
+    };
+    assert_eq!(
+        visited(&manifest_ending_in_an_optional_string()).unwrap(),
+        [row(0), row(1)]
+    );
+
+    for bytes in manifests_cut_short_in_an_optional_string() {
+        assert_eq!(
+            parse_reason(visited(&bytes)),
+            "a block holds fewer bytes than its records need"
+        );
+    }
+}
+
+/// A manifest list of format version 1 with the null codec. Its block ends inside the union index
+/// of the last entry's `key_metadata`, at the byte `0xE6`: an index that starts with it is 51 or
+/// more, and the union has two branches.
+pub(crate) async fn list_cut_short_inside_a_union_index() -> Vec<u8> {
+    let bytes = manifest_list(&FileIO::new_with_memory(), FormatVersion::V1).await;
+    with_blocks(&reencoded(&bytes, Codec::Null), |blocks| {
+        let [(2, block)] = blocks.as_mut_slice() else {
+            panic!("expected one block of two entries");
+        };
+        // The union index of a null `key_metadata`.
+        assert_eq!(block.pop(), Some(0));
+        block.push(0xE6);
+    })
+}
+
+/// A block cut short inside a value is refused as cut short also where the part of the value it
+/// holds is invalid.
+#[tokio::test]
+async fn a_block_cut_short_inside_a_union_index_is_a_parse_error() {
+    assert_eq!(
+        parse_reason(list_entries(&list_cut_short_inside_a_union_index().await)),
+        "a block holds fewer bytes than its records need"
+    );
+}
+
 #[tokio::test]
 async fn an_error_of_the_visit_stops_it() {
     let bytes = manifest(
@@ -1515,7 +1635,7 @@ type StatsRow = (
     Option<Struct>,
 );
 
-fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
+pub(crate) fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
     let mut rows = Vec::new();
     visit_manifest_stats(bytes, MANIFEST_PATH, |entry| {
         rows.push((

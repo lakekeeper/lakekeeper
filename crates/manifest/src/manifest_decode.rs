@@ -5,26 +5,23 @@
 //! elsewhere: a field is found by its Iceberg field id, else by its name in the spec, in any
 //! order; unknown fields are skipped; fields the callers can do without may be missing or of
 //! another integer type. Only a missing path fails, as the file it names would look unreferenced.
+//!
+//! The rewriters in [`crate::manifest_rewrite`] find and check the fields of manifest lists and
+//! manifests in the same way, so they accept and refuse the same files.
 
-use std::{borrow::Cow, io::Read, str::FromStr};
-
-use apache_avro::{
-    Codec, Decimal, Schema,
-    reader::datum::GenericDatumReader,
-    schema::{RecordField, UnionSchema},
-    types::Value,
-};
-use iceberg::{
-    avro::parse_writer_schema,
-    spec::{
-        DataContentType, Literal, ManifestContentType, ManifestStatus, PrimitiveLiteral, Struct,
-    },
+use apache_avro::{Decimal, types::Value};
+use iceberg::spec::{
+    DataContentType, Literal, ManifestContentType, ManifestStatus, PrimitiveLiteral, Struct,
 };
 
-use crate::error::{ParseError, ParseErrorKind, ReadError};
+use crate::{
+    avro_file::AvroFile,
+    error::{ParseErrors, ReadError},
+    manifest_layout::{EntryLayout, ListEntry, ListLayout, integer},
+};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The fields of a manifest list entry needed to list a table's files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,111 +109,11 @@ impl<'a> From<ManifestEntryStats<'a>> for ManifestEntryPaths<'a> {
     }
 }
 
-/// A field a reader looks for: its name and field id in the Iceberg spec.
-#[derive(Debug, Clone, Copy)]
-struct SpecField {
-    name: &'static str,
-    id: i64,
-}
-
-const MANIFEST_PATH: SpecField = SpecField {
-    name: "manifest_path",
-    id: 500,
-};
-const MANIFEST_LENGTH: SpecField = SpecField {
-    name: "manifest_length",
-    id: 501,
-};
-const PARTITION_SPEC_ID: SpecField = SpecField {
-    name: "partition_spec_id",
-    id: 502,
-};
-const CONTENT_OF_MANIFEST: SpecField = SpecField {
-    name: "content",
-    id: 517,
-};
-const SEQUENCE_NUMBER: SpecField = SpecField {
-    name: "sequence_number",
-    id: 515,
-};
-const ADDED_SNAPSHOT_ID: SpecField = SpecField {
-    name: "added_snapshot_id",
-    id: 503,
-};
-// Format version 1 names the file counts `added_data_files_count` and so on.
-const ADDED_FILES_COUNT: SpecField = SpecField {
-    name: "added_files_count",
-    id: 504,
-};
-const ADDED_FILES_COUNT_V1: &str = "added_data_files_count";
-const EXISTING_FILES_COUNT: SpecField = SpecField {
-    name: "existing_files_count",
-    id: 505,
-};
-const EXISTING_FILES_COUNT_V1: &str = "existing_data_files_count";
-const DELETED_FILES_COUNT: SpecField = SpecField {
-    name: "deleted_files_count",
-    id: 506,
-};
-const DELETED_FILES_COUNT_V1: &str = "deleted_data_files_count";
-const ADDED_ROWS_COUNT: SpecField = SpecField {
-    name: "added_rows_count",
-    id: 512,
-};
-const EXISTING_ROWS_COUNT: SpecField = SpecField {
-    name: "existing_rows_count",
-    id: 513,
-};
-const DELETED_ROWS_COUNT: SpecField = SpecField {
-    name: "deleted_rows_count",
-    id: 514,
-};
-const STATUS: SpecField = SpecField {
-    name: "status",
-    id: 0,
-};
-const DATA_FILE: SpecField = SpecField {
-    name: "data_file",
-    id: 2,
-};
-const CONTENT: SpecField = SpecField {
-    name: "content",
-    id: 134,
-};
-const FILE_PATH: SpecField = SpecField {
-    name: "file_path",
-    id: 100,
-};
-const PARTITION: SpecField = SpecField {
-    name: "partition",
-    id: 102,
-};
-const REFERENCED_DATA_FILE: SpecField = SpecField {
-    name: "referenced_data_file",
-    id: 143,
-};
-const RECORD_COUNT: SpecField = SpecField {
-    name: "record_count",
-    id: 103,
-};
-const FILE_SIZE_IN_BYTES: SpecField = SpecField {
-    name: "file_size_in_bytes",
-    id: 104,
-};
-const CONTENT_OFFSET: SpecField = SpecField {
-    name: "content_offset",
-    id: 144,
-};
-const CONTENT_SIZE_IN_BYTES: SpecField = SpecField {
-    name: "content_size_in_bytes",
-    id: 145,
-};
-
 /// Decodes the manifest list in `bytes` and passes each entry to `visit`.
 ///
 /// # Errors
-/// Returns a [`ParseError`] if the file is no Avro file or an entry has no manifest path, or the
-/// first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
+/// no manifest path, or the first error of `visit`.
 pub fn visit_manifest_list(
     bytes: &[u8],
     path: &str,
@@ -228,22 +125,19 @@ pub fn visit_manifest_list(
 /// [`visit_manifest_list`] with the content, sequence number, snapshot and counts of each entry.
 ///
 /// # Errors
-/// Returns a [`ParseError`] if the file is no Avro file or an entry has no manifest path, or the
-/// first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
+/// no manifest path, or the first error of `visit`.
 pub fn visit_manifest_list_full(
     bytes: &[u8],
     path: &str,
     mut visit: impl FnMut(ManifestListEntryFull) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let errors = ParseErrors {
-        target_type: "Manifest List",
-        path,
-    };
+    let errors = ParseErrors::manifest_list(path);
     let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
     let layout = ListLayout::of(&file.schema).map_err(|e| errors.of(e))?;
-    file.for_each_record(&errors, |record| {
-        let entry = layout.entry(record).map_err(|e| errors.of(e))?;
-        visit(entry)
+    for_each_record(&file, &errors, |mut record| {
+        let entry = layout.entry(&mut record).map_err(|e| errors.of(e))?;
+        visit(entry.into())
     })
 }
 
@@ -254,8 +148,8 @@ pub fn visit_manifest_list_full(
 /// non-ASCII names, is read with the names in its schema repaired.
 ///
 /// # Errors
-/// Returns a [`ParseError`] if the file is no Avro file or an entry has no data file path, or the
-/// first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
+/// no data file path, or the first error of `visit`.
 pub fn visit_manifest(
     bytes: &[u8],
     path: &str,
@@ -268,546 +162,78 @@ pub fn visit_manifest(
 /// value of each entry's file. A missing size or count is `None`, not an error.
 ///
 /// # Errors
-/// Returns a [`ParseError`] if the file is no Avro file or an entry has no data file path, or the
-/// first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
+/// no data file path, or the first error of `visit`.
 pub fn visit_manifest_stats(
     bytes: &[u8],
     path: &str,
     mut visit: impl FnMut(ManifestEntryStats<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let errors = ParseErrors {
-        target_type: "Manifest (Avro)",
-        path,
-    };
+    let errors = ParseErrors::manifest(path);
     let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
     let layout = EntryLayout::of(&file.schema).map_err(|e| errors.of(e))?;
-    file.for_each_record(&errors, |record| {
-        let entry = layout.entry(record).map_err(|e| errors.of(e))?;
+    for_each_record(&file, &errors, |mut record| {
+        let entry = layout.entry(&mut record).map_err(|e| errors.of(e))?;
+        let partition = entry
+            .partition
+            .and_then(|value| partition(std::mem::replace(value, Value::Null)));
         visit(ManifestEntryStats {
+            // A missing or unknown status keeps the file alive.
             alive: entry.status != Some(ManifestStatus::Deleted),
             status: entry.status,
-            content: entry.content,
-            file_path: &entry.file_path,
-            file_size_in_bytes: entry.file_size_in_bytes,
-            record_count: entry.record_count,
-            referenced_data_file: entry.referenced_data_file.as_deref(),
-            content_offset: entry.content_offset,
-            content_size_in_bytes: entry.content_size_in_bytes,
-            partition: entry.partition.as_ref(),
+            content: entry.content.unwrap_or(DataContentType::Data),
+            file_path: entry.file_path,
+            file_size_in_bytes: entry.file_size_in_bytes.as_deref().and_then(integer),
+            record_count: entry.record_count.as_deref().and_then(integer),
+            referenced_data_file: match entry.referenced_data_file {
+                Some(Value::String(path)) => Some(path.as_str()),
+                _ => None,
+            },
+            content_offset: entry.content_offset.as_deref().and_then(integer),
+            content_size_in_bytes: entry.content_size_in_bytes.as_deref().and_then(integer),
+            partition: partition.as_ref(),
         })
     })
 }
 
-/// The most bytes a compressed block of a file may decompress to. Some writers put a whole manifest
-/// list into one block, so this leaves room for a list of several hundred thousand manifests. A
-/// block past it is unreadable, so that one file can't make the reader hold gigabytes.
-const MAX_BLOCK_BYTES: usize = 128 * 1024 * 1024;
-/// The most bytes of a file's writer schema. A manifest's schema holds the entry fields and the
-/// partition fields; a larger one is unreadable, as parsing a schema takes many times its size.
-const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
-
-const CUT_SHORT: &str = "a block of the file is cut short or does not end with its sync marker";
-const HEADER_CUT_SHORT: &str = "the header of the file is cut short";
-
-/// An Avro object container file: the writer schema and codec of its header, and its blocks.
-struct AvroFile<'a> {
-    schema: Schema,
-    codec: Codec,
-    marker: &'a [u8; 16],
-    blocks: &'a [u8],
-}
-
-impl<'a> AvroFile<'a> {
-    /// Reads the header of the Avro file in `bytes`: the magic, a map of metadata and the sync
-    /// marker. Fails if it is cut short, names an unknown codec, or its writer schema is invalid or
-    /// larger than [`MAX_SCHEMA_BYTES`]. A schema that repeats a named type, as older iceberg-rust
-    /// releases wrote, or has field names Avro does not allow is read with its names repaired.
-    fn read(bytes: &'a [u8]) -> Result<Self, Refusal> {
-        const MAGIC: &[u8] = b"Obj\x01";
-        let mut rest = bytes
-            .strip_prefix(MAGIC)
-            .ok_or("the file is not an Avro object container file")?;
-        let metadata_schema = Schema::map(Schema::Bytes).build();
-        let metadata = GenericDatumReader::builder(&metadata_schema)
-            .build()
-            .map_err(|e| e.to_string())?
-            .read_value(&mut rest)
-            .map_err(|_| HEADER_CUT_SHORT)?;
-        let Value::Map(mut metadata) = metadata else {
-            return Err(HEADER_CUT_SHORT.into());
-        };
-        let mut bytes_of = |key| match metadata.remove(key) {
-            Some(Value::Bytes(value)) => Some(value),
-            _ => None,
-        };
-        let schema = bytes_of("avro.schema").unwrap_or_default();
-        if schema.len() > MAX_SCHEMA_BYTES {
-            return Err(Refusal::too_large(format!(
-                "the writer schema of the file is {} bytes, more than {MAX_SCHEMA_BYTES}",
-                schema.len()
-            )));
+/// Decodes each record of `file` and passes it to `visit`. A block of no records is skipped.
+/// Fails as [`AvroFile::blocks`] and [`Block::records`](crate::avro_file::Block::records) do.
+fn for_each_record(
+    file: &AvroFile<'_>,
+    errors: &ParseErrors<'_>,
+    mut visit: impl FnMut(Value) -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    let reader = file.reader().map_err(|e| errors.of(e))?;
+    for block in file.blocks() {
+        let block = block.map_err(|e| errors.of(e))?;
+        for record in block.records(&reader) {
+            visit(record.map_err(|e| errors.of(e))?)?;
         }
-        let codec = match bytes_of("avro.codec") {
-            None => Codec::Null,
-            Some(name) => std::str::from_utf8(&name)
-                .ok()
-                .and_then(|name| Codec::from_str(name).ok())
-                .ok_or_else(|| format!("unknown codec {}", String::from_utf8_lossy(&name)))?,
-        };
-        let (marker, blocks) = rest.split_first_chunk::<16>().ok_or(HEADER_CUT_SHORT)?;
-        Ok(Self {
-            schema: parse_writer_schema(&schema).map_err(|e| e.to_string())?,
-            codec,
-            marker,
-            blocks,
-        })
     }
-
-    /// Each block of the file: its record count and its bytes, still compressed. Fails unless the
-    /// file is whole blocks up to its end, each a record count, a byte size, that many bytes and
-    /// the sync marker of the header.
-    fn blocks(&self) -> impl Iterator<Item = Result<(usize, &'a [u8]), String>> {
-        let long = GenericDatumReader::builder(&Schema::Long).build();
-        let marker = self.marker;
-        let mut rest = self.blocks;
-        std::iter::from_fn(move || {
-            if rest.is_empty() {
-                return None;
-            }
-            let block = (|| {
-                let long = long.as_ref().map_err(|_| CUT_SHORT)?;
-                let (Ok(Value::Long(count)), Ok(Value::Long(size))) =
-                    (long.read_value(&mut rest), long.read_value(&mut rest))
-                else {
-                    return Err(CUT_SHORT.to_string());
-                };
-                let count = usize::try_from(count).map_err(|_| CUT_SHORT)?;
-                let size = usize::try_from(size).map_err(|_| CUT_SHORT)?;
-                let block = rest.get(..size).ok_or(CUT_SHORT)?;
-                rest = rest[size..].strip_prefix(marker).ok_or(CUT_SHORT)?;
-                Ok((count, block))
-            })();
-            if block.is_err() {
-                rest = &[];
-            }
-            Some(block)
-        })
-    }
-
-    /// Decodes each record and passes it to `visit`. A block of no records is
-    /// skipped. Fails as [`Self::blocks`] does, or if a block decompresses past
-    /// [`MAX_BLOCK_BYTES`], or its records are not exactly its bytes: a count that is too low
-    /// would drop entries without an error.
-    fn for_each_record(
-        &self,
-        errors: &ParseErrors<'_>,
-        mut visit: impl FnMut(Value) -> Result<(), ReadError>,
-    ) -> Result<(), ReadError> {
-        let reader = GenericDatumReader::builder(&self.schema)
-            .build()
-            .map_err(|e| errors.of(e.to_string()))?;
-        for block in self.blocks() {
-            let (count, block) = block.map_err(|e| errors.of(e))?;
-            let block = decompress(self.codec, block).map_err(|e| errors.of(e))?;
-            // Every record of a manifest or manifest list takes at least one byte.
-            if count > block.len() {
-                return Err(errors
-                    .of(format!(
-                        "a block says it holds {count} records in {} bytes",
-                        block.len()
-                    ))
-                    .into());
-            }
-            let mut rest = &block[..];
-            for _ in 0..count {
-                let record = reader
-                    .read_value(&mut rest)
-                    .map_err(|e| errors.of(e.to_string()))?;
-                visit(record)?;
-            }
-            if !rest.is_empty() {
-                return Err(errors
-                    .of(format!(
-                        "a block holds {} bytes after its {count} records",
-                        rest.len()
-                    ))
-                    .into());
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-/// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`]. Deflate and
-/// zstandard stop at the limit; a snappy block says its size up front.
-fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, Refusal> {
-    let decompressed = match codec {
-        Codec::Null => return Ok(Cow::Borrowed(block)),
-        Codec::Deflate(_) => read_to_limit(flate2::read::DeflateDecoder::new(block))
-            .map_err(|e| format!("a deflate block is invalid: {e}"))?,
-        Codec::Zstandard(_) => zstd::Decoder::with_buffer(block)
-            .and_then(read_to_limit)
-            .map_err(|e| format!("a zstandard block is invalid: {e}"))?,
-        Codec::Snappy => {
-            if snap::raw::decompress_len(block).is_ok_and(|len| len > MAX_BLOCK_BYTES) {
-                return Err(block_too_large());
-            }
-            let mut decompressed = block.to_vec();
-            codec
-                .decompress(&mut decompressed)
-                .map_err(|e| e.to_string())?;
-            decompressed
-        }
-    };
-    if decompressed.len() > MAX_BLOCK_BYTES {
-        return Err(block_too_large());
-    }
-    Ok(Cow::Owned(decompressed))
-}
-
-/// The bytes of `reader`, up to one past [`MAX_BLOCK_BYTES`].
-fn read_to_limit(reader: impl Read) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_BLOCK_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn block_too_large() -> Refusal {
-    Refusal::too_large(format!(
-        "a block decompresses to more than {MAX_BLOCK_BYTES} bytes"
-    ))
-}
-
-/// Why the file or a block of it is not read.
-#[derive(Debug)]
-struct Refusal {
-    kind: ParseErrorKind,
-    reason: String,
-}
-
-impl Refusal {
-    fn too_large(reason: String) -> Self {
+impl From<ListEntry<'_>> for ManifestListEntryFull {
+    fn from(entry: ListEntry<'_>) -> Self {
+        let integer_at = |value: Option<&mut Value>| value.as_deref().and_then(integer);
         Self {
-            kind: ParseErrorKind::TooLarge,
-            reason,
-        }
-    }
-}
-
-impl From<String> for Refusal {
-    fn from(reason: String) -> Self {
-        Self {
-            kind: ParseErrorKind::Invalid,
-            reason,
-        }
-    }
-}
-
-impl From<&str> for Refusal {
-    fn from(reason: &str) -> Self {
-        reason.to_string().into()
-    }
-}
-
-/// Builds the [`ParseError`]s of one file.
-struct ParseErrors<'a> {
-    target_type: &'static str,
-    path: &'a str,
-}
-
-impl ParseErrors<'_> {
-    fn of(&self, refusal: impl Into<Refusal>) -> ParseError {
-        let Refusal { kind, reason } = refusal.into();
-        ParseError {
-            kind,
-            target_type: self.target_type.to_string(),
-            reason,
-            path: self.path.to_string(),
-        }
-    }
-}
-
-/// Where the fields of a manifest list entry sit in the writer's records.
-#[derive(Debug)]
-struct ListLayout {
-    manifest_path: usize,
-    manifest_length: Option<usize>,
-    partition_spec_id: Option<usize>,
-    content: Option<usize>,
-    sequence_number: Option<usize>,
-    added_snapshot_id: Option<usize>,
-    added_files_count: Option<usize>,
-    existing_files_count: Option<usize>,
-    deleted_files_count: Option<usize>,
-    added_rows_count: Option<usize>,
-    existing_rows_count: Option<usize>,
-    deleted_rows_count: Option<usize>,
-}
-
-impl ListLayout {
-    fn of(schema: &Schema) -> Result<Self, String> {
-        let fields = record_fields(schema).ok_or("a manifest list entry is not a record")?;
-        let fields = Fields::new(
-            fields,
-            &[
-                MANIFEST_PATH,
-                MANIFEST_LENGTH,
-                PARTITION_SPEC_ID,
-                CONTENT_OF_MANIFEST,
-                SEQUENCE_NUMBER,
-                ADDED_SNAPSHOT_ID,
-                ADDED_FILES_COUNT,
-                EXISTING_FILES_COUNT,
-                DELETED_FILES_COUNT,
-                ADDED_ROWS_COUNT,
-                EXISTING_ROWS_COUNT,
-                DELETED_ROWS_COUNT,
-            ],
-        );
-        Ok(Self {
-            manifest_path: fields
-                .position(MANIFEST_PATH)
-                .ok_or("missing field `manifest_path`")?,
-            manifest_length: fields.position(MANIFEST_LENGTH),
-            partition_spec_id: fields.position(PARTITION_SPEC_ID),
-            content: fields.position(CONTENT_OF_MANIFEST),
-            sequence_number: fields.position(SEQUENCE_NUMBER),
-            added_snapshot_id: fields.position(ADDED_SNAPSHOT_ID),
-            added_files_count: fields
-                .position(ADDED_FILES_COUNT)
-                .or_else(|| fields.position_of_name(ADDED_FILES_COUNT_V1)),
-            existing_files_count: fields
-                .position(EXISTING_FILES_COUNT)
-                .or_else(|| fields.position_of_name(EXISTING_FILES_COUNT_V1)),
-            deleted_files_count: fields
-                .position(DELETED_FILES_COUNT)
-                .or_else(|| fields.position_of_name(DELETED_FILES_COUNT_V1)),
-            added_rows_count: fields.position(ADDED_ROWS_COUNT),
-            existing_rows_count: fields.position(EXISTING_ROWS_COUNT),
-            deleted_rows_count: fields.position(DELETED_ROWS_COUNT),
-        })
-    }
-
-    fn entry(&self, record: Value) -> Result<ManifestListEntryFull, String> {
-        let Value::Record(mut fields) = record else {
-            return Err("a manifest list entry is not a record".to_string());
-        };
-        let manifest_path = match take(&mut fields, Some(self.manifest_path)) {
-            Some(Value::String(path)) => path,
-            other => return Err(format!("field `manifest_path` is not a string: {other:?}")),
-        };
-        let mut integer_at = |position| take(&mut fields, position).as_ref().and_then(integer);
-        Ok(ManifestListEntryFull {
-            manifest_path,
-            manifest_length: integer_at(self.manifest_length),
-            partition_spec_id: integer_at(self.partition_spec_id)
+            manifest_path: std::mem::take(entry.manifest_path),
+            manifest_length: integer_at(entry.manifest_length),
+            partition_spec_id: integer_at(entry.partition_spec_id)
                 .and_then(|id| i32::try_from(id).ok()),
-            content: match integer_at(self.content) {
+            content: match integer_at(entry.content) {
                 Some(1) => ManifestContentType::Deletes,
                 _ => ManifestContentType::Data,
             },
-            sequence_number: integer_at(self.sequence_number),
-            added_snapshot_id: integer_at(self.added_snapshot_id),
-            added_files_count: integer_at(self.added_files_count),
-            existing_files_count: integer_at(self.existing_files_count),
-            deleted_files_count: integer_at(self.deleted_files_count),
-            added_rows_count: integer_at(self.added_rows_count),
-            existing_rows_count: integer_at(self.existing_rows_count),
-            deleted_rows_count: integer_at(self.deleted_rows_count),
-        })
-    }
-}
-
-/// Where the fields of a manifest entry and of its data file sit in the writer's records.
-#[derive(Debug)]
-struct EntryLayout {
-    status: Option<usize>,
-    data_file: usize,
-    content: Option<usize>,
-    file_path: usize,
-    referenced_data_file: Option<usize>,
-    record_count: Option<usize>,
-    file_size_in_bytes: Option<usize>,
-    content_offset: Option<usize>,
-    content_size_in_bytes: Option<usize>,
-    partition: Option<usize>,
-}
-
-/// A manifest entry as [`EntryLayout::entry`] reads it.
-#[derive(Debug)]
-struct Entry {
-    status: Option<ManifestStatus>,
-    content: DataContentType,
-    file_path: String,
-    referenced_data_file: Option<String>,
-    record_count: Option<i64>,
-    file_size_in_bytes: Option<i64>,
-    content_offset: Option<i64>,
-    content_size_in_bytes: Option<i64>,
-    partition: Option<Struct>,
-}
-
-impl EntryLayout {
-    fn of(schema: &Schema) -> Result<Self, String> {
-        let fields = record_fields(schema).ok_or("a manifest entry is not a record")?;
-        let fields = Fields::new(fields, &[STATUS, DATA_FILE]);
-        let data_file = fields
-            .position(DATA_FILE)
-            .ok_or("missing field `data_file`")?;
-        let data_file_fields = record_fields(&fields.fields[data_file].schema)
-            .ok_or("field `data_file` is not a record")?;
-        let data_file_fields = Fields::new(
-            data_file_fields,
-            &[
-                CONTENT,
-                FILE_PATH,
-                REFERENCED_DATA_FILE,
-                RECORD_COUNT,
-                FILE_SIZE_IN_BYTES,
-                CONTENT_OFFSET,
-                CONTENT_SIZE_IN_BYTES,
-                PARTITION,
-            ],
-        );
-        Ok(Self {
-            status: fields.position(STATUS),
-            data_file,
-            content: data_file_fields.position(CONTENT),
-            file_path: data_file_fields
-                .position(FILE_PATH)
-                .ok_or("missing field `data_file.file_path`")?,
-            referenced_data_file: data_file_fields.position(REFERENCED_DATA_FILE),
-            record_count: data_file_fields.position(RECORD_COUNT),
-            file_size_in_bytes: data_file_fields.position(FILE_SIZE_IN_BYTES),
-            content_offset: data_file_fields.position(CONTENT_OFFSET),
-            content_size_in_bytes: data_file_fields.position(CONTENT_SIZE_IN_BYTES),
-            partition: data_file_fields.position(PARTITION),
-        })
-    }
-
-    fn entry(&self, record: Value) -> Result<Entry, String> {
-        let Value::Record(mut fields) = record else {
-            return Err("a manifest entry is not a record".to_string());
-        };
-        // A missing or unknown status keeps the file alive.
-        let status = match take(&mut fields, self.status).as_ref().and_then(integer) {
-            Some(0) => Some(ManifestStatus::Existing),
-            Some(1) => Some(ManifestStatus::Added),
-            Some(2) => Some(ManifestStatus::Deleted),
-            _ => None,
-        };
-        let Some(Value::Record(mut data_file)) = take(&mut fields, Some(self.data_file)) else {
-            return Err("field `data_file` is not a record".to_string());
-        };
-        let content = match take(&mut data_file, self.content)
-            .as_ref()
-            .and_then(integer)
-        {
-            Some(1) => DataContentType::PositionDeletes,
-            Some(2) => DataContentType::EqualityDeletes,
-            _ => DataContentType::Data,
-        };
-        let file_path = match take(&mut data_file, Some(self.file_path)) {
-            Some(Value::String(path)) => path,
-            other => {
-                return Err(format!(
-                    "field `data_file.file_path` is not a string: {other:?}"
-                ));
-            }
-        };
-        let referenced_data_file = match take(&mut data_file, self.referenced_data_file) {
-            Some(Value::String(path)) => Some(path),
-            _ => None,
-        };
-        let partition = take(&mut data_file, self.partition).and_then(partition);
-        let mut integer_at = |position| take(&mut data_file, position).as_ref().and_then(integer);
-        Ok(Entry {
-            status,
-            content,
-            file_path,
-            referenced_data_file,
-            record_count: integer_at(self.record_count),
-            file_size_in_bytes: integer_at(self.file_size_in_bytes),
-            content_offset: integer_at(self.content_offset),
-            content_size_in_bytes: integer_at(self.content_size_in_bytes),
-            partition,
-        })
-    }
-}
-
-/// The fields of a record schema, also behind a union with null.
-fn record_fields(schema: &Schema) -> Option<&[RecordField]> {
-    match schema {
-        Schema::Record(record) => Some(&record.fields),
-        Schema::Union(union) => union_record_fields(union),
-        _ => None,
-    }
-}
-
-fn union_record_fields(union: &UnionSchema) -> Option<&[RecordField]> {
-    union.variants().iter().find_map(|variant| match variant {
-        Schema::Record(record) => Some(record.fields.as_slice()),
-        _ => None,
-    })
-}
-
-/// The fields of a writer's record, with the positions that the field ids of the spec fields a
-/// layout reads claim.
-struct Fields<'a> {
-    fields: &'a [RecordField],
-    claimed: Vec<usize>,
-}
-
-impl<'a> Fields<'a> {
-    fn new(fields: &'a [RecordField], read: &[SpecField]) -> Self {
-        let claimed = read
-            .iter()
-            .filter_map(|&field| by_id(fields, field))
-            .collect();
-        Self { fields, claimed }
-    }
-
-    /// The position of `field`: the field of its field id, which the spec makes authoritative,
-    /// else the field of its name.
-    fn position(&self, field: SpecField) -> Option<usize> {
-        by_id(self.fields, field).or_else(|| self.position_of_name(field.name))
-    }
-
-    /// The position of the field named `name`, also for names an older format version used,
-    /// unless a field id claims it.
-    fn position_of_name(&self, name: &str) -> Option<usize> {
-        self.fields
-            .iter()
-            .position(|f| f.name == name)
-            .filter(|i| !self.claimed.contains(i))
-    }
-}
-
-fn by_id(fields: &[RecordField], field: SpecField) -> Option<usize> {
-    fields.iter().position(|f| field_id(f) == Some(field.id))
-}
-
-fn field_id(field: &RecordField) -> Option<i64> {
-    let id = field.custom_attributes.get("field-id")?;
-    id.as_i64().or_else(|| id.as_str()?.parse().ok())
-}
-
-/// Takes the value at `position` out of a record's fields, unwrapped from its union.
-fn take(fields: &mut [(String, Value)], position: Option<usize>) -> Option<Value> {
-    let (_, value) = fields.get_mut(position?)?;
-    match std::mem::replace(value, Value::Null) {
-        Value::Union(_, inner) => Some(*inner),
-        value => Some(value),
-    }
-}
-
-fn integer(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(v) => Some((*v).into()),
-        Value::Long(v) => Some(*v),
-        _ => None,
+            sequence_number: integer_at(entry.sequence_number),
+            added_snapshot_id: integer_at(entry.added_snapshot_id),
+            added_files_count: integer_at(entry.added_files_count),
+            existing_files_count: integer_at(entry.existing_files_count),
+            deleted_files_count: integer_at(entry.deleted_files_count),
+            added_rows_count: integer_at(entry.added_rows_count),
+            existing_rows_count: integer_at(entry.existing_rows_count),
+            deleted_rows_count: integer_at(entry.deleted_rows_count),
+        }
     }
 }
 

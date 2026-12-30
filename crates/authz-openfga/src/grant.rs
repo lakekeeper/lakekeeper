@@ -389,7 +389,7 @@ impl OpenFGAAuthorizer {
         };
 
         let checked = self
-            .check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+            .check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await?;
 
         // A check with no item is an unknown privilege; a missing result would be a bug

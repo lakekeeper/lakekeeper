@@ -14,7 +14,7 @@ use lakekeeper::{
             ActingPrincipal, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthorizationDecision, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, UserOrRole,
+            CatalogViewAction, CatalogWarehouseAction, DecisionConsistency, UserOrRole,
             tests::{HidingAuthorizer, RecordedTabularCheck},
         },
         requested_objects::{
@@ -350,6 +350,7 @@ async fn test_a_test_decides_on_a_tabular_for_the_principal_it_picks() {
         action: action.to_string(),
         user: Some(owner.clone()),
         is_delegated_execution: true,
+        consistency: DecisionConsistency::Eventual,
     };
 
     let table = objects.table_scope();

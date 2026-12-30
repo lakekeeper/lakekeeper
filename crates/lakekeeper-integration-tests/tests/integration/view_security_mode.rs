@@ -24,7 +24,7 @@ use lakekeeper::{
     service::{
         State, UserId,
         authz::{
-            self, UserOrRoleId,
+            self, DecisionConsistency, UserOrRoleId,
             tests::{HidingAuthorizer, RecordedTabularCheck},
         },
         events::EventListener,
@@ -335,12 +335,14 @@ async fn setting_the_owner_asks_the_principal_and_the_owner(pool: PgPool) {
                 action: "ChangeSecurityMode".to_string(),
                 user: None,
                 is_delegated_execution: false,
+                consistency: DecisionConsistency::Eventual,
             },
             RecordedTabularCheck {
                 object: object.clone(),
                 action: "ChangeSecurityMode".to_string(),
                 user: Some(alice()),
                 is_delegated_execution: true,
+                consistency: DecisionConsistency::Eventual,
             },
         ]
     );

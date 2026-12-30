@@ -1039,7 +1039,7 @@ where
     async fn table_maintained_since_impl<'a>(
         warehouse_id: WarehouseId,
         table_id: TableId,
-        measured_snapshots: &HashSet<i64>,
+        evaluated_snapshots: &HashSet<i64>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>>;
 
@@ -1050,32 +1050,18 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
-    /// See [`CatalogTableHealthOps::list_tables_needing_measurement`].
-    async fn list_tables_needing_measurement_impl<'a>(
+    /// See [`CatalogTableHealthOps::list_tables_to_evaluate`].
+    async fn list_tables_to_evaluate_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::TableNeedingMeasurement>>;
+    ) -> Result<Vec<crate::service::table_health::TableToEvaluate>>;
 
-    /// See [`CatalogTableHealthOps::set_health_enumerated`].
-    async fn set_health_enumerated_impl<'a>(
+    /// See [`CatalogTableHealthOps::move_health_evaluations_earlier`].
+    async fn move_health_evaluations_earlier_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<()>;
-
-    /// See [`CatalogTableHealthOps::list_warehouses_to_enumerate`].
-    async fn list_warehouses_to_enumerate_impl<'a>(
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::WarehouseToEnumerate>>;
-
-    /// See [`CatalogTableHealthOps::move_health_measurements_earlier`].
-    async fn move_health_measurements_earlier_impl<'a>(
-        warehouse_id: WarehouseId,
-        measurements: &[crate::service::table_health::EarlierMeasurement],
+        evaluations: &[crate::service::table_health::EarlierEvaluation],
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 

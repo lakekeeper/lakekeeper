@@ -24,74 +24,72 @@ use lakekeeper_manifest::{
 };
 
 use super::{
-    Finding, MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
+    Evaluation, EvaluationOutcome, FailureReason, Finding, Sizes,
     findings::{
-        EqualityDeleteFiles, FileSizes, FilesToCompact, FilesToRepartition, LengthMismatch,
-        ScannedTotals, equality_deletes, files_to_compact, files_to_repartition,
+        CountedTotals, EqualityDeleteFiles, FileSizes, FilesToCompact, FilesToRepartition,
+        LengthMismatch, equality_deletes, files_to_compact, files_to_repartition,
         inconsistent_snapshot_summary, manifest_fragmentation, manifest_length_mismatch,
         snapshots_past_retention, table_properties_not_understood,
     },
 };
 use crate::server::commit_tables::check_file_below_table_location;
 
-/// Error that ends a measurement without an outcome.
+/// Error that ends an evaluation without an outcome.
 #[derive(Debug, thiserror::Error)]
-pub enum MeasureError {
+pub enum EvaluationAborted {
     /// The progress tracker was cancelled.
-    #[error("The measurement was cancelled")]
+    #[error("The evaluation was cancelled")]
     Cancelled,
     /// Reading a file failed after the reader's retries. A later attempt may succeed.
     #[error("Failed to read table metadata: {0}")]
     Read(ReadError),
 }
 
-/// Measure the current snapshot of a table from its metadata.
+/// Evaluate the current snapshot of a table from its metadata.
 ///
 /// Reads the size of `metadata_location`, the current snapshot's manifest list and its manifests
 /// through `reader`. Never lists storage. An encrypted table, an alive file without a size, a
 /// file that can't be parsed and a file that doesn't exist end as
-/// [`MeasureOutcome::NotMeasurable`]. The findings judge the table by its properties, then by
+/// [`EvaluationOutcome::Failed`]. The findings judge the table by its properties, then by
 /// `targets`. Snapshot retention is checked at `now_ms`.
 ///
 /// # Errors
-/// [`MeasureError::Cancelled`] once `tracker` is cancelled; [`MeasureError::Read`] for storage
-/// errors that remain after the reader's retries.
-pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
+/// [`EvaluationAborted::Cancelled`] once `tracker` is cancelled; [`EvaluationAborted::Read`] for
+/// storage errors that remain after the reader's retries.
+pub async fn evaluate<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
     targets: &TableHealthTargets,
     now_ms: i64,
-) -> Result<MeasureOutcome, MeasureError> {
+) -> Result<EvaluationOutcome, EvaluationAborted> {
     if is_encrypted(metadata) {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::Encrypted,
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::Encrypted));
     }
     let manifest_list = metadata.current_snapshot().map(|s| s.manifest_list());
     if let Some(outcome) = outside_table_location(metadata, manifest_list) {
         return Ok(outcome);
     }
-    match scan(metadata, metadata_location, reader, tracker, targets).await {
-        Ok(MeasureOutcome::Measured(mut measurement)) => {
-            measurement
+    match evaluate_snapshot(metadata, metadata_location, reader, tracker, targets).await {
+        Ok(EvaluationOutcome::Evaluated(mut evaluation)) => {
+            evaluation
                 .findings
                 .extend(table_properties_not_understood(metadata.properties()));
-            measurement
+            evaluation
                 .findings
                 .extend(snapshots_past_retention(metadata, targets, now_ms));
-            Ok(MeasureOutcome::Measured(measurement))
+            Ok(EvaluationOutcome::Evaluated(evaluation))
         }
         Ok(outcome) => Ok(outcome),
-        Err(ManifestReaderError::Cancelled(_)) => Err(MeasureError::Cancelled),
+        Err(ManifestReaderError::Cancelled(_)) => Err(EvaluationAborted::Cancelled),
         Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => {
             // The outcome holds only the path: the error can quote the file's content.
             tracing::warn!("Table health can't read a metadata file: {e}");
             let path = e.path;
-            Ok(MeasureOutcome::NotMeasurable(match e.kind {
-                ParseErrorKind::Invalid => NotMeasurableReason::MetadataUnreadable { path },
-                ParseErrorKind::TooLarge => NotMeasurableReason::MetadataTooLarge { path },
+            Ok(EvaluationOutcome::Failed(match e.kind {
+                ParseErrorKind::Invalid => FailureReason::MetadataUnreadable { path },
+                ParseErrorKind::TooLarge => FailureReason::MetadataTooLarge { path },
             }))
         }
         // The reader names the file it read as the error's location.
@@ -99,15 +97,13 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
             if e.kind() == ErrorKind::NotFound =>
         {
             match e.location() {
-                Some(path) => Ok(MeasureOutcome::NotMeasurable(
-                    NotMeasurableReason::MetadataMissing {
-                        path: path.to_string(),
-                    },
-                )),
-                None => Err(MeasureError::Read(e.into())),
+                Some(path) => Ok(EvaluationOutcome::Failed(FailureReason::MetadataMissing {
+                    path: path.to_string(),
+                })),
+                None => Err(EvaluationAborted::Read(e.into())),
             }
         }
-        Err(ManifestReaderError::ReadFailed(e)) => Err(MeasureError::Read(e)),
+        Err(ManifestReaderError::ReadFailed(e)) => Err(EvaluationAborted::Read(e)),
     }
 }
 
@@ -121,26 +117,24 @@ fn is_encrypted(metadata: &TableMetadata) -> bool {
         || metadata.encryption_keys_iter().len() > 0
 }
 
-async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
+async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
     targets: &TableHealthTargets,
-) -> Result<MeasureOutcome, ManifestReaderError> {
+) -> Result<EvaluationOutcome, ManifestReaderError> {
     let Some(metadata_file_bytes) =
         file_size(reader.table_operations(), metadata_location, tracker).await?
     else {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::MissingFileSize {
-                path: metadata_location.to_string(),
-            },
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+            path: metadata_location.to_string(),
+        }));
     };
     let metadata_file_bytes = to_i64(metadata_file_bytes);
 
     let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(MeasureOutcome::Measured(Measurement {
+        return Ok(EvaluationOutcome::Evaluated(Evaluation {
             sizes: Sizes {
                 live_metadata_bytes: metadata_file_bytes,
                 ..Sizes::default()
@@ -195,16 +189,16 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     }
 
     if let Some(path) = missing_file_size {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::MissingFileSize { path },
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+            path,
+        }));
     }
     let statistics_bytes = match statistics_bytes(metadata, snapshot_id) {
         Ok(bytes) => bytes,
         Err(path) => {
-            return Ok(MeasureOutcome::NotMeasurable(
-                NotMeasurableReason::MissingFileSize { path },
-            ));
+            return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+                path,
+            }));
         }
     };
 
@@ -213,13 +207,13 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         .saturating_add(to_i64(manifest_bytes))
         .saturating_add(statistics_bytes);
 
-    Ok(MeasureOutcome::Measured(Measurement {
+    Ok(EvaluationOutcome::Evaluated(Evaluation {
         sizes: Sizes {
             live_data_bytes: totals.data_bytes,
             live_delete_bytes: totals.delete_bytes(),
             live_metadata_bytes,
         },
-        findings: scan_findings(
+        findings: snapshot_findings(
             metadata,
             &totals,
             length_mismatches,
@@ -258,27 +252,27 @@ async fn read_manifest_list<P: LakekeeperIoProvider + Clone + 'static>(
     Ok(list)
 }
 
-/// Not measurable if one of `paths` isn't below the table location. The scan reads files with the
-/// warehouse's storage credentials, so a file of another table must not be read.
+/// A failed outcome if one of `paths` isn't below the table location. An evaluation reads files
+/// with the warehouse's storage credentials, so a file of another table must not be read.
 fn outside_table_location<'a>(
     metadata: &TableMetadata,
     paths: impl IntoIterator<Item = &'a str>,
-) -> Option<MeasureOutcome> {
+) -> Option<EvaluationOutcome> {
     let table_location = metadata.location().parse::<Location>().ok();
     let path = paths.into_iter().find(|path| {
         table_location.as_ref().is_none_or(|location| {
             check_file_below_table_location("manifest", path, location).is_err()
         })
     })?;
-    Some(MeasureOutcome::NotMeasurable(
-        NotMeasurableReason::MetadataUnreadable {
+    Some(EvaluationOutcome::Failed(
+        FailureReason::MetadataUnreadable {
             path: path.to_string(),
         },
     ))
 }
 
-/// The findings of a scan of the current snapshot.
-fn scan_findings(
+/// The findings of an evaluation of the current snapshot.
+fn snapshot_findings(
     metadata: &TableMetadata,
     totals: &ManifestTotals,
     length_mismatches: Vec<LengthMismatch>,
@@ -441,7 +435,7 @@ struct ManifestTotals {
     /// Whether an alive entry has no valid file size.
     missing_file_size: bool,
     /// The snapshot summary's totals as the alive entries give them.
-    summary: ScannedTotals,
+    summary: CountedTotals,
     equality_deletes: EqualityDeleteFiles,
     files_to_repartition: FilesToRepartition,
     files_to_compact: FilesToCompact,
@@ -783,21 +777,21 @@ mod tests {
         storage
     }
 
-    async fn measured(
+    async fn evaluated(
         metadata: &TableMetadata,
         storage: MemoryStorage,
         tracker: &ProgressTracker,
-    ) -> Result<MeasureOutcome, MeasureError> {
-        measured_at(metadata, storage, tracker, &TableHealthTargets::default()).await
+    ) -> Result<EvaluationOutcome, EvaluationAborted> {
+        evaluated_with(metadata, storage, tracker, &TableHealthTargets::default()).await
     }
 
-    async fn measured_at(
+    async fn evaluated_with(
         metadata: &TableMetadata,
         storage: MemoryStorage,
         tracker: &ProgressTracker,
         targets: &TableHealthTargets,
-    ) -> Result<MeasureOutcome, MeasureError> {
-        measure(
+    ) -> Result<EvaluationOutcome, EvaluationAborted> {
+        evaluate(
             metadata,
             &METADATA_PATH.parse().unwrap(),
             &ManifestReader::new(
@@ -825,7 +819,7 @@ mod tests {
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
         // The deletion vectors count at their 40 bytes of content in `total-files-size`.
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 5, 20, 3420, 40, 10]))),
             storage,
             &ProgressTracker::new(),
@@ -837,7 +831,7 @@ mod tests {
             i64::try_from(METADATA_FILE_BYTES + list_bytes + manifest_bytes).unwrap() + 77 + 33;
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 3000,
                     live_delete_bytes: 420,
@@ -862,7 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_table_without_a_snapshot_has_only_its_metadata_file() {
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), false),
             storage().await,
             &ProgressTracker::new(),
@@ -872,7 +866,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 0,
                     live_delete_bytes: 0,
@@ -910,7 +904,7 @@ mod tests {
         copy(&file_io, &storage, OTHER_MANIFEST_PATH).await;
         copy(&file_io, &storage, LIST_PATH).await;
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -920,21 +914,21 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+            EvaluationOutcome::Failed(FailureReason::MetadataUnreadable {
                 path: OTHER_MANIFEST_PATH.to_string(),
             })
         );
     }
 
     #[tokio::test]
-    async fn an_encrypted_table_is_not_measured() {
+    async fn an_encrypted_table_fails_its_evaluation() {
         let properties = HashMap::from([(
             TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
             "key-1".to_string(),
         )]);
 
         // No files are written: an encrypted table is not read.
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(properties, true),
             MemoryStorage::new_isolated(),
             &ProgressTracker::new(),
@@ -942,10 +936,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::Encrypted)
-        );
+        assert_eq!(outcome, EvaluationOutcome::Failed(FailureReason::Encrypted));
     }
 
     #[tokio::test]
@@ -959,7 +950,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -969,7 +960,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+            EvaluationOutcome::Failed(FailureReason::MetadataUnreadable {
                 path: DATA_MANIFEST_PATH.to_string(),
             })
         );
@@ -994,7 +985,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -1004,16 +995,16 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataTooLarge {
+            EvaluationOutcome::Failed(FailureReason::MetadataTooLarge {
                 path: DATA_MANIFEST_PATH.to_string(),
             })
         );
     }
 
-    /// metadata.json, the manifest list or a manifest that doesn't exist makes the table not
-    /// measurable, with the missing file's path.
+    /// metadata.json, the manifest list or a manifest that doesn't exist fails the evaluation, with
+    /// the missing file's path.
     #[tokio::test]
-    async fn a_missing_metadata_file_makes_the_table_not_measurable() {
+    async fn a_missing_metadata_file_fails_the_evaluation() {
         let file_io = FileIO::new_with_memory();
         manifest_list(&file_io, vec![data_manifest(&file_io).await]).await;
         let no_metadata_file = MemoryStorage::new_isolated();
@@ -1026,7 +1017,7 @@ mod tests {
             (no_list, LIST_PATH),
             (no_manifest, DATA_MANIFEST_PATH),
         ] {
-            let outcome = measured(
+            let outcome = evaluated(
                 &metadata(HashMap::new(), true),
                 storage,
                 &ProgressTracker::new(),
@@ -1036,7 +1027,7 @@ mod tests {
 
             assert_eq!(
                 outcome,
-                MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataMissing {
+                EvaluationOutcome::Failed(FailureReason::MetadataMissing {
                     path: path.to_string(),
                 }),
             );
@@ -1044,7 +1035,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wrong_manifest_length_is_a_finding_and_the_table_is_still_measured() {
+    async fn a_wrong_manifest_length_is_a_finding_and_the_table_is_still_evaluated() {
         let file_io = FileIO::new_with_memory();
         let storage = storage().await;
         let mut manifest = data_manifest(&file_io).await;
@@ -1053,7 +1044,7 @@ mod tests {
         let manifest_bytes = copy(&file_io, &storage, DATA_MANIFEST_PATH).await.len();
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 0, 20, 3000, 0, 0]))),
             storage,
             &ProgressTracker::new(),
@@ -1065,7 +1056,7 @@ mod tests {
             i64::try_from(METADATA_FILE_BYTES + list_bytes + manifest_bytes).unwrap() + 77 + 33;
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 3000,
                     live_delete_bytes: 0,
@@ -1144,14 +1135,14 @@ mod tests {
             "1000".to_string(),
         )]);
 
-        let default_target = measured(
+        let default_target = evaluated(
             &metadata_with_summary(HashMap::new(), summary.clone()),
             storage.clone(),
             &ProgressTracker::new(),
         )
         .await
         .unwrap();
-        let table_target = measured(
+        let table_target = evaluated(
             &metadata_with_summary(target_property.clone(), summary.clone()),
             storage.clone(),
             &ProgressTracker::new(),
@@ -1163,7 +1154,7 @@ mod tests {
                 manifest_size_bytes,
                 ..TableHealthTargets::default()
             };
-            measured_at(
+            evaluated_with(
                 &metadata_with_summary(properties, summary.clone()),
                 storage.clone(),
                 &ProgressTracker::new(),
@@ -1177,8 +1168,8 @@ mod tests {
         let table_over_warehouse = at_manifest_target(target_property, 16 * MIB).await;
 
         let findings = |outcome| match outcome {
-            MeasureOutcome::Measured(measurement) => measurement.findings,
-            MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+            EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+            EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
         };
         let small_files = Finding {
             kind: FindingKind::FilesToCompact,
@@ -1276,7 +1267,7 @@ mod tests {
                 file_size_bytes,
                 ..TableHealthTargets::default()
             };
-            let outcome = measured_at(
+            let outcome = evaluated_with(
                 &metadata_with_summary(properties, Some(summary([6, 0, 60, bytes, 0, 0]))),
                 storage.clone(),
                 &ProgressTracker::new(),
@@ -1285,8 +1276,8 @@ mod tests {
             .await
             .unwrap();
             match outcome {
-                MeasureOutcome::Measured(measurement) => measurement.findings,
-                MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+                EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+                EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
             }
         };
         let small_at_512_mib = vec![Finding {
@@ -1344,12 +1335,12 @@ mod tests {
         .unwrap()
         .metadata;
 
-        match measured(&metadata, storage, &ProgressTracker::new())
+        match evaluated(&metadata, storage, &ProgressTracker::new())
             .await
             .unwrap()
         {
-            MeasureOutcome::Measured(measurement) => measurement.findings,
-            MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+            EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+            EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
         }
     }
 
@@ -1445,15 +1436,15 @@ mod tests {
         .unwrap()
         .metadata;
 
-        let outcome = measured(&metadata, storage, &ProgressTracker::new())
+        let outcome = evaluated(&metadata, storage, &ProgressTracker::new())
             .await
             .unwrap();
 
-        let MeasureOutcome::Measured(measurement) = outcome else {
-            panic!("not measured: {outcome:?}");
+        let EvaluationOutcome::Evaluated(evaluation) = outcome else {
+            panic!("evaluation failed: {outcome:?}");
         };
         assert_eq!(
-            measurement.findings,
+            evaluation.findings,
             vec![Finding {
                 kind: FindingKind::FilesToCompact,
                 severity: Severity::Info,
@@ -1477,7 +1468,7 @@ mod tests {
         );
     }
 
-    /// A negative statistics file size would break the stored size, so the table is not measurable.
+    /// A negative statistics file size would break the stored size, so the evaluation fails.
     #[test]
     fn a_negative_statistics_file_size_is_reported() {
         let metadata = metadata(HashMap::new(), true);
@@ -1499,13 +1490,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_tracker_ends_the_measurement() {
+    async fn a_cancelled_tracker_ends_the_evaluation() {
         let tracker = ProgressTracker::new();
         tracker.cancel();
 
-        let result = measured(&metadata(HashMap::new(), true), storage().await, &tracker).await;
+        let result = evaluated(&metadata(HashMap::new(), true), storage().await, &tracker).await;
 
-        assert!(matches!(result, Err(MeasureError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(result, Err(EvaluationAborted::Cancelled)),
+            "{result:?}"
+        );
     }
 
     fn entry(

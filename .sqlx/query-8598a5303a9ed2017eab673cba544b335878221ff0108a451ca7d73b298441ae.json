@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE task t SET scheduled_for = earlier.due\n        FROM unnest($2::uuid[], $3::timestamptz[], $4::bool[]) AS earlier(table_id, due, retry)\n        WHERE t.warehouse_id = $1\n          AND t.queue_name = $5\n          AND t.entity_type = 'table'\n          AND t.entity_id = earlier.table_id\n          AND t.status = 'scheduled'\n          AND t.scheduled_for > earlier.due\n          AND (t.attempt = 0 OR earlier.retry)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TimestamptzArray",
+        "BoolArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8598a5303a9ed2017eab673cba544b335878221ff0108a451ca7d73b298441ae"
+}

@@ -883,7 +883,7 @@ pub struct DynAppConfig {
     pub task_tabular_purge_workers: usize,
     /// Number of workers to spawn for cleaning task logs. (default: 2)
     pub task_log_cleanup_workers: usize,
-    /// Number of workers to spawn for measuring table health. (default: 2)
+    /// Number of workers to spawn for evaluating table health. (default: 2)
     pub task_table_health_workers: usize,
     /// How long the task workers may finish their running tasks after a stop signal before they
     /// are stopped. Zero stops them without waiting. (default: 0)

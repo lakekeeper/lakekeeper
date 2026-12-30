@@ -1077,11 +1077,14 @@ def starrocks(warehouse: Warehouse, storage_config):
     yield connection
 
 
-def measure_table_health(
-    warehouse: Warehouse, table_id: str, snapshot_id: int, timeout_seconds: int = 120
+def evaluate_table_health(
+    warehouse: Warehouse,
+    table_id: str,
+    metadata_location: str,
+    timeout_seconds: int = 120,
 ) -> dict:
     """Run the table's `table_health` task now and return the table's health once the
-    task has measured `snapshot_id`."""
+    task has evaluated `metadata_location`. Fails at once if that evaluation failed."""
     base_url = f"{warehouse.server.warehouse_url}/{warehouse.warehouse_id}"
     headers = {"Authorization": f"Bearer {warehouse.access_token}"}
     deadline = time.monotonic() + timeout_seconds
@@ -1089,11 +1092,14 @@ def measure_table_health(
         response = requests.get(f"{base_url}/table/{table_id}/health", headers=headers)
         response.raise_for_status()
         health = response.json()
-        if health["status"] == "measured" and health["snapshot-id"] == snapshot_id:
+        if health.get("metadata-location") == metadata_location:
+            assert (
+                health["status"] == "evaluated"
+            ), f"Evaluation of table {table_id} failed: {health.get('failure-reason')}"
             return health
         assert (
             time.monotonic() < deadline
-        ), f"Table {table_id} not measured at snapshot {snapshot_id}: {health}"
+        ), f"Table {table_id} not evaluated at {metadata_location}: {health}"
 
         # Creating the table and each commit schedule a task for later; run it now.
         task = health.get("task") or {}
@@ -1125,7 +1131,7 @@ def assert_table_health_sizes(
     delete_bytes: int,
     manifest_bytes: int,
 ) -> None:
-    """Measure `table` with table health and compare its sizes with those of the engine
+    """Evaluate `table` with table health and compare its sizes with those of the engine
     that wrote it.
 
     `table` is loaded after the last commit. `data_bytes`, `delete_bytes` and
@@ -1133,10 +1139,10 @@ def assert_table_health_sizes(
     (distinct paths) and `manifests` (sum of `length`) metadata tables.
     """
     snapshot = table.current_snapshot()
-    health = measure_table_health(
-        warehouse, table.metadata.table_uuid, snapshot.snapshot_id
+    health = evaluate_table_health(
+        warehouse, table.metadata.table_uuid, table.metadata_location
     )
-    assert health["metadata-location"] == table.metadata_location
+    assert health["snapshot-id"] == snapshot.snapshot_id
 
     statistics_bytes = sum(
         file.file_size_in_bytes
