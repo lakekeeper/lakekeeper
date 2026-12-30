@@ -56,7 +56,7 @@ pub(super) async fn run<C: CatalogStore>(
         return Err(unexpected_task_scope(task.data));
     };
     let mut after = None;
-    let mut tables_on = 0;
+    let mut evaluation_count = 0;
     loop {
         let mut transaction = C::Transaction::begin_write(catalog_state.clone()).await?;
         let warehouse_enabled = C::health_not_before(warehouse_id, &[], transaction.transaction())
@@ -73,7 +73,7 @@ pub(super) async fn run<C: CatalogStore>(
             &tables,
             task.task_id(),
         );
-        tables_on += earlier.len();
+        evaluation_count += earlier.len();
         TableHealthTask::schedule_tasks::<C>(tasks.into_iter(), transaction.transaction()).await?;
         C::move_health_evaluations_earlier(warehouse_id, &earlier, transaction.transaction())
             .await?;
@@ -91,10 +91,10 @@ pub(super) async fn run<C: CatalogStore>(
         }
     }
 
-    let message = if tables_on == 1 {
+    let message = if evaluation_count == 1 {
         "An evaluation is scheduled or running for 1 table.".to_string()
     } else {
-        format!("Evaluations are scheduled or running for {tables_on} tables.")
+        format!("Evaluations are scheduled or running for {evaluation_count} tables.")
     };
     task.record_success::<C>(catalog_state, Some(&message))
         .await;
