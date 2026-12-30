@@ -1,24 +1,21 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
-#[cfg(feature = "test-utils")]
-use crate::service::authz::tabular::decide_actions_on_scope;
 use crate::{
     WarehouseId,
-    api::RequestMetadata,
     service::{
         AuthZViewInfo, CatalogBackendError, GetTabularInfoError, InternalParseLocationError,
         InvalidNamespaceIdentifier, SerializationError, TabularNotFound,
         UnexpectedTabularInResponse, ViewIdentOrId, ViewInfo,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AskedAction, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
-            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            DecidingRequest, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
             tabular::{
-                ViewKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope,
-                are_allowed_actions_on_scope_arr, require_actions_on_tabular,
+                ViewKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
+                decide_actions_on_scope, require_actions_on_tabular,
             },
         },
         events::{
@@ -269,10 +266,11 @@ pub trait AuthZViewOps: Authorizer {
     /// see, answers "not found".
     async fn require_view_load(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         chain: AwaitingAuthorization<LoadChain>,
     ) -> Result<ViewDecisionScope, AuthZError> {
-        decide_load_chain::<ViewKind, Self, ViewInfo>(self, metadata, chain)
+        let requested = CatalogViewAction::GetMetadata.into();
+        decide_load_chain::<ViewKind, Self, ViewInfo>(self, deciding, chain, requested)
             .await
             .map(|(view, ())| view)
     }
@@ -282,14 +280,14 @@ pub trait AuthZViewOps: Authorizer {
     /// whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_view_actions_in_batch<T: AuthZViewInfo>(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
         views: &[T],
-        action: impl Into<Self::ViewAction> + Send,
+        action: impl Into<AskedAction<Self::ViewAction>> + Send,
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let views: Vec<_> = views.iter().map(|view| (view, action.clone())).collect();
-        are_allowed_actions_in_batch::<ViewKind, Self, T>(self, metadata, batch, &views)
+        are_allowed_actions_in_batch::<ViewKind, Self, T>(self, deciding, batch, &views)
             .await
             .map(MustUse::from)
     }
@@ -298,13 +296,13 @@ pub trait AuthZViewOps: Authorizer {
     /// refusal names the view as the request named it.
     async fn require_view_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         view: AwaitingAuthorization<ViewDecisionScope>,
-        action: impl Into<Self::ViewAction> + Send,
+        action: impl Into<AskedAction<Self::ViewAction>> + Send,
     ) -> Result<ViewDecisionScope, RequireViewActionError> {
         require_actions_on_tabular::<ViewKind, Self, ViewInfo>(
             self,
-            metadata,
+            deciding,
             view,
             &[action.into()],
         )
@@ -313,16 +311,19 @@ pub trait AuthZViewOps: Authorizer {
 
     /// Decides each of `actions` on the view for `for_user`, or for the caller if `None`,
     /// and requires none of them.
-    async fn are_allowed_view_actions_arr<const N: usize, A: Into<Self::ViewAction> + Send>(
+    async fn are_allowed_view_actions_arr<
+        const N: usize,
+        A: Into<AskedAction<Self::ViewAction>> + Send,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         view: &ViewDecisionScope,
         actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
         let actions = actions.map(Into::into);
-        are_allowed_actions_on_scope_arr::<ViewKind, Self, ViewInfo, _, N>(
-            self, metadata, view, for_user, actions,
+        are_allowed_actions_on_scope_arr::<ViewKind, Self, ViewInfo, N>(
+            self, deciding, view, for_user, actions,
         )
         .await
     }
@@ -332,16 +333,19 @@ pub trait AuthZViewOps: Authorizer {
     /// principal other than the caller only as part of a load or of a check for another
     /// user.
     #[cfg(feature = "test-utils")]
-    async fn are_allowed_view_actions_for_tests<A: Into<Self::ViewAction> + Clone + Send + Sync>(
+    async fn are_allowed_view_actions_for_tests<
+        A: Into<AskedAction<Self::ViewAction>> + Clone + Send + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         principal: &ActingPrincipal,
         view: &ViewDecisionScope,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<Self::ViewAction> = actions.iter().cloned().map(Into::into).collect();
-        decide_actions_on_scope::<ViewKind, Self, ViewInfo, _>(
-            self, metadata, view, principal, &actions,
+        let actions: Vec<AskedAction<Self::ViewAction>> =
+            actions.iter().cloned().map(Into::into).collect();
+        decide_actions_on_scope::<ViewKind, Self, ViewInfo>(
+            self, deciding, view, principal, &actions,
         )
         .await
         .map(MustUse::from)
@@ -357,23 +361,21 @@ impl<T> AuthZViewOps for T where T: Authorizer {}
 /// The authorizer's error.
 pub(crate) async fn may_change_security_mode<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     view: &ViewDecisionScope,
     owner: Option<&UserOrRole>,
-) -> Result<bool, IsAllowedActionError> {
+) -> Result<bool, RequireViewActionError> {
     let principal = owner
         .cloned()
         .map_or_else(ActingPrincipal::caller, ActingPrincipal::definer_view_owner);
-    let allowed = are_allowed_actions_on_scope::<ViewKind, A, ViewInfo, _>(
+    let action = AskedAction::from(CatalogViewAction::ChangeSecurityMode);
+    let decisions = decide_actions_on_scope::<ViewKind, A, ViewInfo>(
         authorizer,
-        metadata,
+        deciding,
         view,
         &principal,
-        &[CatalogViewAction::ChangeSecurityMode.into()],
+        &[action],
     )
     .await?;
-    let [allowed] = allowed[..] else {
-        unreachable!("a batch of one action has one decision");
-    };
-    Ok(allowed)
+    Ok(decisions.first().is_some_and(|decision| decision.allowed))
 }

@@ -31,7 +31,7 @@ use crate::{
         Transaction, WarehouseId,
         authz::{
             AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps, Authorizer,
-            CatalogGenericTableAction, RequireGenericTableActionError,
+            CatalogGenericTableAction, DecidingRequest, RequireGenericTableActionError,
         },
         requested_objects::{
             GenericTableDecisionScope, WarehouseDecisionScope, resolve_generic_table_by_name,
@@ -42,11 +42,11 @@ use crate::{
 /// Requires `action` on the active generic table `table` and loads its full record.
 async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     table: &TableIdent,
     action: CatalogGenericTableAction,
-) -> std::result::Result<(WarehouseDecisionScope, GenericTableInfo), AuthZError> {
+) -> Result<(WarehouseDecisionScope, GenericTableInfo), AuthZError> {
     let generic_table = resolve_generic_table_by_name(
         state,
         CachePolicy::Use,
@@ -57,7 +57,7 @@ async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: Secret
     .await?;
     let generic_table = state
         .authz
-        .require_generic_table_action(request_metadata, generic_table, action)
+        .require_generic_table_action(deciding, generic_table, action)
         .await?;
     let info = load_decided_generic_table::<C>(state.catalog.clone(), &generic_table).await?;
     Ok((generic_table.to_warehouse_scope(), info))

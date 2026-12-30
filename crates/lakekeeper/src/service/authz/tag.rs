@@ -1,20 +1,21 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
-use crate::{
-    api::RequestMetadata,
-    service::{
-        CatalogBackendError, TagDefinition, TagDefinitionId, TagDefinitionIdNotFound,
-        authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTagAction,
-            IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+use crate::service::{
+    CatalogBackendError, TagDefinition, TagDefinitionId, TagDefinitionIdNotFound,
+    authz::{
+        AskedAction, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+        AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+        BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTagAction,
+        DecidingRequest, IsAllowedActionError, MustUse, UserOrRole,
+        access_check::{
+            AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
         },
-        events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
-            delegate_authorization_failure_source,
-        },
+        guard::require_answer,
+    },
+    events::{
+        AuthorizationFailureReason, AuthorizationFailureSource,
+        context::{EntityDescriptor, EntityField, EntityType},
+        delegate_authorization_failure_source,
     },
 };
 
@@ -176,42 +177,51 @@ pub trait AuthZTagOps: Authorizer {
 
     async fn is_allowed_tag_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         tag: &TagDefinition,
-        action: impl Into<Self::TagAction> + Send + Clone + Sync,
+        action: impl Into<AskedAction<Self::TagAction>> + Send + Clone + Sync,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let [decision] = self
-            .are_allowed_tag_actions_arr(metadata, for_user, &[(tag, action)])
+            .are_allowed_tag_actions_arr(deciding, for_user, &[(tag, action)])
             .await?
             .into_inner();
         Ok(decision.into())
     }
 
-    async fn are_allowed_tag_actions_vec<A: Into<Self::TagAction> + Send + Clone + Sync>(
+    async fn are_allowed_tag_actions_vec<
+        A: Into<AskedAction<Self::TagAction>> + Send + Clone + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         tags_with_actions: &[(&TagDefinition, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((&TagDefinition, Self::TagAction), _)> = tags_with_actions
+        let actions: Vec<ActionToDecide<&TagDefinition, Self::TagAction>> = tags_with_actions
             .iter()
             .map(|(tag, action)| {
-                (
-                    (*tag, action.clone().into()),
-                    AccessCheckFacts::CONTROL_PLANE,
-                )
+                let asked: AskedAction<Self::TagAction> = action.clone().into();
+                let question = deciding.question(&asked, || tag_entity(tag.tag_definition_id));
+                ActionToDecide {
+                    object: *tag,
+                    action: asked.action,
+                    facts: AccessCheckFacts::CONTROL_PLANE,
+                    question,
+                }
             })
             .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::for_user(for_user),
-            "tag",
+            ObjectKind {
+                name: "tag",
+                id: |tag: &&TagDefinition| tag.tag_definition_id.to_string(),
+            },
             actions,
             |undecided, principal| {
                 Box::pin(async move {
-                    self.are_allowed_tag_actions_impl(metadata, principal.user.as_ref(), &undecided)
+                    self.are_allowed_tag_actions_impl(deciding, principal.user.as_ref(), &undecided)
                         .await
                 })
             },
@@ -222,15 +232,15 @@ pub trait AuthZTagOps: Authorizer {
 
     async fn are_allowed_tag_actions_arr<
         const N: usize,
-        A: Into<Self::TagAction> + Send + Clone + Sync,
+        A: Into<AskedAction<Self::TagAction>> + Send + Clone + Sync,
     >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         tags_with_actions: &[(&TagDefinition, A); N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
         let result = self
-            .are_allowed_tag_actions_vec(metadata, for_user, tags_with_actions)
+            .are_allowed_tag_actions_vec(deciding, for_user, tags_with_actions)
             .await?
             .into_allowed();
         let n_returned = result.len();
@@ -243,24 +253,30 @@ pub trait AuthZTagOps: Authorizer {
     /// Fold presence, then authorize `action` on the loaded definition.
     async fn require_tag_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         tag_definition_id: TagDefinitionId,
         tag: Result<Option<TagDefinition>, CatalogBackendError>,
-        action: impl Into<Self::TagAction> + Send,
+        action: impl Into<AskedAction<Self::TagAction>> + Send,
     ) -> Result<TagDefinition, RequireTagActionError> {
-        let tag = self.require_tag_presence(tag_definition_id, tag)?;
-
-        let action = action.into();
-        if self
-            .is_allowed_tag_action(metadata, None, &tag, action.clone())
-            .await?
-            .into_inner()
-        {
-            Ok(tag)
-        } else {
-            Err(AuthZTagActionForbidden::new(tag.tag_definition_id, &action).into())
-        }
+        let tag = match self.require_tag_presence(tag_definition_id, tag) {
+            Ok(tag) => tag,
+            Err(error) => return Err(error),
+        };
+        let asked: AskedAction<Self::TagAction> = action.into();
+        let action = asked.action.clone();
+        let decisions = self
+            .are_allowed_tag_actions_vec(deciding, None, &[(&tag, asked)])
+            .await;
+        require_answer(decisions, || {
+            AuthZTagActionForbidden::new(tag.tag_definition_id, &action).into()
+        })
+        .map(|()| tag)
     }
 }
 
 impl<T> AuthZTagOps for T where T: Authorizer {}
+
+/// The entity a record names for a tag.
+pub(crate) fn tag_entity(tag_definition_id: TagDefinitionId) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::Tag).field(EntityField::TagDefinitionId, &tag_definition_id)
+}

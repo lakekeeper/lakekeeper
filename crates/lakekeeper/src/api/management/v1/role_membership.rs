@@ -371,7 +371,7 @@ fn parse_member(r#type: RoleMemberType, id: &str) -> Result<UserOrRoleId> {
 }
 
 /// The rule `reject_system_role_membership` refused a write for. Carries the
-/// typed error so the call site can fold it into the authorization `Result` and
+/// typed error so the call site can fold it into the recorded decision and
 /// have the denial recorded as an authz-failure audit event, rather than a bare
 /// error response.
 #[derive(Debug)]
@@ -385,7 +385,7 @@ delegate_authorization_failure_source!(SystemRoleMembershipViolation => {
     MemberRolesNotSupported,
 });
 
-/// Lets the guard be decided inside the authorization `Result` rather than after
+/// Lets the guard be decided inside the recorded decision rather than after
 /// the emit, so a refusal records one verdict instead of an "allowed" event
 /// followed by a denial. Maps to the leaf variants, which carry the per-variant
 /// status code (403 for the instance-admin rule, 400 for the role-nesting rule).
@@ -736,12 +736,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await;
         let authz_result = authorizer
             .require_role_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 role,
                 CatalogRoleAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, _role) = event_ctx.record_decided(authz_result)?;
 
         // Authorizer arm (OpenFGA): members live as `assignee` tuples; read them
         // id-only and hydrate identity from the catalog. User members are hydrated
@@ -850,12 +850,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // Both membership guards are decided here rather than after the emit: they
         // are pure reads, and the authorizer having allowed the action makes them
-        // the decision that refused it. Feeding them through the one `Result`
+        // the decision that refused it. Feeding them through the one decision
         // records a single verdict per request.
-        let authz_result: Result<_, AuthZError> = async {
+        let result: Result<_, AuthZError> = async {
             let role = authorizer
                 .require_role_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     role,
                     CatalogRoleAction::ManageRoleAssignments,
                 )
@@ -870,7 +870,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         match authorizer.role_assignments() {
             None => {
@@ -939,10 +939,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         // Both guards are part of the authorization decision — see `add_role_members`.
-        let authz_result: Result<_, AuthZError> = async {
+        let result: Result<_, AuthZError> = async {
             let role = authorizer
                 .require_role_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     role,
                     CatalogRoleAction::ManageRoleAssignments,
                 )
@@ -955,7 +955,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         let subject = parse_member(member_type, &member_id)?;
         match authorizer.role_assignments() {
@@ -1020,12 +1020,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await;
         let authz_result = authorizer
             .require_role_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 role,
                 CatalogRoleAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, _role) = event_ctx.record_decided(authz_result)?;
 
         // Authorizer arm (OpenFGA): the parent roles are the targets of this
         // role's `assignee` tuples; read them id-only and hydrate from the catalog.
@@ -1075,12 +1075,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         let authz_result = authorizer
             .require_user_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 &user_id,
                 CatalogUserAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // Authorizer arm (OpenFGA): the assigned roles are the targets of the
         // user's `assignee` tuples; read them id-only and hydrate from the catalog.
@@ -1152,10 +1152,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             project_id.clone(),
             std::sync::Arc::new(CatalogProjectAction::ListRoles),
         );
-        let authz_result: std::result::Result<(), AuthZError> = async {
+        let result: std::result::Result<(), AuthZError> = async {
             authorizer
                 .require_project_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     event_ctx.user_provided_entity_arc_ref(),
                     event_ctx.action().clone(),
                 )
@@ -1171,7 +1171,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(result)?;
 
         // Transitive listing is catalog-only; see the helper for why OpenFGA is
         // excluded. The direct `/members` listing IS supported under OpenFGA.
@@ -1214,12 +1214,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         let authz_result = authorizer
             .require_user_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 &user_id,
                 CatalogUserAction::ReadRoleAssignments,
             )
             .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(authz_result)?;
 
         // Transitive listing is catalog-only; see the helper. The direct
         // `/user/{id}/roles` listing IS supported under OpenFGA.
@@ -1270,10 +1270,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             project_id.clone(),
             std::sync::Arc::new(CatalogProjectAction::ListRoles),
         );
-        let authz_result: std::result::Result<(), AuthZError> = async {
+        let result: std::result::Result<(), AuthZError> = async {
             authorizer
                 .require_project_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     event_ctx.user_provided_entity_arc_ref(),
                     event_ctx.action().clone(),
                 )
@@ -1289,7 +1289,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(result)?;
 
         // Transitive listing is catalog-only; see the helper. The direct
         // `/role/{id}/member-of` listing IS supported under OpenFGA.

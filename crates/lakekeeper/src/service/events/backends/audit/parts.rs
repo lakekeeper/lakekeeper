@@ -334,6 +334,31 @@ impl schemars::JsonSchema for EventId {
     }
 }
 
+/// The `split` object: which part of a long record this is. Lakekeeper writes a record whose
+/// line would be longer than 8 `KiB` as several records, each with whole entries of
+/// `authorizations`. Together, the parts with one `id` are the record.
+#[audit_part]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitRecord {
+    /// The id every part of the record carries. No part has it as its `event_id`.
+    pub(crate) id: EventId,
+    /// The place of this part among the parts, starting at 1.
+    pub(crate) index: usize,
+    /// How many parts the record has.
+    pub(crate) total: usize,
+}
+
+impl SplitRecord {
+    /// A value whose JSON is at least as long as that of any part's with this `id`.
+    pub(super) fn longest(id: EventId) -> Self {
+        Self {
+            id,
+            index: usize::MAX,
+            total: usize::MAX,
+        }
+    }
+}
+
 /// The role an `assumed_role` actor acts as.
 #[audit_part]
 #[derive(Debug, Clone, PartialEq)]
@@ -484,7 +509,11 @@ pub struct DecisionRecord<'a> {
     /// The client's id for this check in a batch, or its index. Absent for single checks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<&'a str>,
-    /// The principal whose permission was evaluated, when it is not the request's actor.
+    /// Why the entry is here: `requested` for the action the request asked for, `required` for
+    /// another decision the request needed, `response` for one that only shapes the answer.
+    pub(crate) purpose: Wire<crate::service::events::AuthorizationPurpose>,
+    /// The principal whose permission was evaluated, when it is not the request's actor. On an
+    /// entry for `introspect_permissions`, the principal the caller asks about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) for_principal: Option<SubjectRecord<'a>>,
     /// The action evaluated.
@@ -499,9 +528,23 @@ pub struct DecisionRecord<'a> {
     pub(crate) determined_by: &'a [crate::service::authz::DeterminingFactor],
     /// The policies the authorizer skipped while deciding this entry's `action`, because
     /// evaluating them failed. Each names the policy as a determining factor does, and what
-    /// failed. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]`
-    /// when the authorizer reports none; every other entry carries `[]`.
+    /// failed. `[]` when the authorizer reports none.
     pub(crate) evaluation_errors: &'a [crate::service::authz::PolicyEvaluationError],
+    /// The parts of an `apply_grants` that were refused, in request order. Absent when none was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) refused_grants: Option<Vec<RefusedGrantRecord<'a>>>,
+}
+
+/// One part of an `apply_grants` that the caller may not apply.
+#[audit_part]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedGrantRecord<'a> {
+    /// Whether the part hands the privilege out or takes it away.
+    pub(crate) operation: Wire<crate::service::authz::GrantOp>,
+    /// The privilege name, verbatim from the authorizer's vocabulary.
+    pub(crate) privilege: &'a str,
+    /// Who would get or lose the privilege.
+    pub(crate) principal: SubjectRecord<'a>,
 }
 
 /// An `action` object: the wire name and the action's context fields.

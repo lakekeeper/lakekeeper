@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     request_metadata::ArcRequestMetadata,
-    server::namespace::require_namespace_by_name,
+    server::namespace::decide_listing_of_namespace,
     service::events::{
         EventDispatcher,
         context::{HandlerContextKey, InvokingOperation},
@@ -85,12 +85,14 @@ use crate::{
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
+            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, DecidingRequest,
+            EventAction as _, entry,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
-            APIEventCommitContext, APIEventContext, CommitTransactionEvent, DecidedAuthorization,
-            context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
+            APIEventCommitContext, APIEventContext, AuthorizationPurpose, CommitTransactionEvent,
+            DecidedAuthorization,
+            context::{ResolvedNamespace, ResolvedTable, UserProvidedTable},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
         requested_objects::{
@@ -241,38 +243,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             CatalogNamespaceAction::ListTables,
         );
 
-        let authz_result = require_namespace_by_name(
+        let decided = decide_listing_of_namespace(
             &state.v1_state,
-            event_ctx.request_metadata(),
-            CachePolicy::Use,
+            &event_ctx.deciding(),
             warehouse_id,
             &provided_namespace,
             event_ctx.action().clone(),
         )
-        .await
-        .map(|namespace| (namespace.to_batch(), namespace));
+        .await;
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (batch, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
-
-        let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-            warehouse: namespace.warehouse().clone(),
-            namespace: namespace.namespace().namespace.clone(),
-        }));
+        let (record, (namespace, can_list_everything)) = event_ctx.record_listing(decided)?;
+        let record = Arc::new(record);
+        let batch = namespace.to_batch();
 
         // ------------------- BUSINESS LOGIC -------------------
-        let [can_list_everything] = authorizer
-            .are_allowed_namespace_actions_arr(
-                event_ctx.request_metadata(),
-                None,
-                &namespace,
-                [CatalogNamespaceAction::ListEverything],
-            )
-            .await
-            .map_err(authz_to_error_no_audit)?
-            .into_inner();
         let (_, namespace) = namespace.into_parts();
         let (table_infos, table_uuids, next_page_token) =
             server::fetch_until_full_page::<_, _, _, C>(
@@ -286,7 +272,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     can_list_everything,
                     v1_state,
                     authorizer,
-                    event_ctx
+                    record
                 ),
             )
             .await?;
@@ -416,15 +402,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             ),
         };
 
-        let authz_result = authorizer
-            .require_namespace_action(
-                event_ctx.request_metadata(),
-                namespace.into(),
-                action.clone(),
-            )
+        let decided = authorizer
+            .require_namespace_action(&event_ctx.deciding(), namespace.into(), action.clone())
             .await;
-        let (event_ctx, namespace_scope) = event_ctx
-            .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+        let decided = DecidedAuthorization::on(action, decided);
+        let (event_ctx, namespace_scope) = event_ctx.record_decided_authorization(decided)?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
@@ -468,6 +450,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         });
         // Held across the register event below, which consumes the context.
         let request_metadata = event_ctx.request_metadata_arc();
+        let action = event_ctx.action().clone();
         let new_table = NewTable::builder()
             .warehouse(&warehouse)
             .namespace_id(namespace_id)
@@ -516,6 +499,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 .route(CreatingRoute::RegisterTable)
                 .state(&state.v1_state)
                 .request_metadata(&request_metadata)
+                .action(action)
                 .namespace(&namespace_scope)
                 .table(table_info)
                 .table_metadata(table_metadata)
@@ -563,8 +547,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             table.clone(),
             CatalogTableAction::ReadData,
         );
-
-        let authz_result = async {
+        let result = async {
             let flags = TabularListFlags::active_and_staged();
             let chain = resolve_load_chain(
                 &state.v1_state,
@@ -574,11 +557,10 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 TargetTags::Skip,
             )
             .await?;
-            let metadata = event_ctx.request_metadata();
             let (table_scope, storage_permissions) = state
                 .v1_state
                 .authz
-                .require_table_load(metadata, chain)
+                .require_table_load(&event_ctx.deciding(), chain, event_ctx.action().clone())
                 .await?;
             let storage_permissions = storage_permissions.ok_or_else(|| {
                 AuthZTableActionForbidden::new(
@@ -592,7 +574,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await;
 
         let (event_ctx, ((warehouse, _, tabular_info), storage_permissions)) =
-            event_ctx.record_authorization_result(authz_result)?;
+            event_ctx.record_decided(result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedTable {
             warehouse,
@@ -753,14 +735,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         // ------------------- AUTHZ + BUSINESS LOGIC -------------------
         let authz_result = require_table_by_name(
             &state.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse_id,
             table,
             event_ctx.action().clone(),
         )
         .await;
         let authorizer = state.v1_state.authz;
-        let (event_ctx, table_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, table_scope) = event_ctx.record_decided(authz_result)?;
         if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -908,13 +890,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let authz_result = require_table_by_name(
             &state.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse_id,
             &table,
             event_ctx.action().clone(),
         )
         .await;
-        let _ = event_ctx.record_authorization_result(authz_result)?;
+        let _ = event_ctx.record_decided(authz_result)?;
 
         Ok(())
     }
@@ -1029,23 +1011,20 @@ async fn ensure_registered_uuid_is_free<C: CatalogStore>(
 /// Requires `action` on the active table `table`.
 async fn require_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     table: &TableIdent,
     action: CatalogTableAction,
-) -> std::result::Result<TableDecisionScope, AuthZError> {
-    let table = resolve_table_by_name(
-        state,
-        CachePolicy::Use,
-        warehouse_id,
-        table,
-        TabularListFlags::active(),
-    )
-    .await?;
-    Ok(state
-        .authz
-        .require_table_action(request_metadata, table, action)
-        .await?)
+) -> Result<TableDecisionScope, AuthZError> {
+    let flags = TabularListFlags::active();
+    match resolve_table_by_name(state, CachePolicy::Use, warehouse_id, table, flags).await {
+        Ok(table) => state
+            .authz
+            .require_table_action(deciding, table, action)
+            .await
+            .map_err(AuthZError::from),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Where a register with `overwrite` puts the table.
@@ -1106,14 +1085,14 @@ async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretS
     event_ctx.push_extra_context(HandlerContextKey::InvokedBy(
         InvokingOperation::RegisterTableOverwrite.as_wire(),
     ));
-    let authz_result = async {
+    let result = async {
         let requested = event_ctx.user_provided_entity().table.clone();
         let previous_table =
             resolve_found_tabular_in_warehouse(state, warehouse, requested, previous_table).await?;
         let previous_table = state
             .authz
             .require_table_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 previous_table,
                 event_ctx.action().clone(),
             )
@@ -1122,7 +1101,7 @@ async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretS
         Ok::<_, AuthZError>(previous_table)
     }
     .await;
-    let (event_ctx, previous_table) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, previous_table) = event_ctx.record_decided(result)?;
     if skips_window {
         authorize_soft_deletion_skip(
             &state.authz,
@@ -1322,13 +1301,14 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     );
 
     // Run authz and idempotency check in parallel.
-    let (authz_result, idempotency_check) = tokio::join!(
+    let deciding = event_ctx.deciding();
+    let (decided, idempotency_check) = tokio::join!(
         commit_tables_authz(
             &state.v1_state,
             warehouse_id,
             &event_ctx.user_provided_entity().tables,
             &actions,
-            event_ctx.request_metadata(),
+            &deciding,
         ),
         async {
             if let Some(info) = idempotency {
@@ -1345,7 +1325,7 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
         }
     );
     let idempotency_check = idempotency_check?;
-    let (event_ctx, authz_result) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, authz_result) = event_ctx.record_decided(decided)?;
 
     // If the idempotency check determined this is a replay, return early.
     if idempotency_check.is_replay() {
@@ -1402,7 +1382,7 @@ async fn commit_tables_authz<A: Authorizer + Clone, C: CatalogStore, S: SecretSt
     warehouse_id: WarehouseId,
     identifiers: &[TableIdent],
     actions: &[CatalogTableAction],
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
 ) -> Result<CommitAuthorizationResult, AuthZError> {
     let tables = resolve_table_batch_by_name(
         state,
@@ -1411,23 +1391,44 @@ async fn commit_tables_authz<A: Authorizer + Clone, C: CatalogStore, S: SecretSt
         identifiers,
         TabularListFlags::active_and_staged(),
     )
-    .await?;
-    let tables = state
+    .await;
+    let tables = match tables {
+        Ok(tables) => tables,
+        // Each table with its own action: the record's lists do not say which belong together.
+        Err(error) => {
+            for (ident, action) in identifiers.iter().zip(actions) {
+                let table = UserProvidedTable {
+                    warehouse_id,
+                    table: ident.clone().into(),
+                };
+                deciding.log(entry(
+                    AuthorizationPurpose::Requested,
+                    action.action_descriptor(),
+                    table.descriptor(),
+                    None,
+                ));
+            }
+            return Err(error.into());
+        }
+    };
+    state
         .authz
-        .require_table_commits(request_metadata, tables, actions)
-        .await?;
-    let table_infos = identifiers
-        .iter()
-        .zip(tables.named_tabulars())
-        .filter_map(|(ident, named)| {
-            let table = named.found()?.into_table_info()?;
-            Some((ident.clone(), Arc::new(table)))
+        .require_table_commits(deciding, tables, actions)
+        .await
+        .map(|tables| {
+            let table_infos = identifiers
+                .iter()
+                .zip(tables.named_tabulars())
+                .filter_map(|(ident, named)| {
+                    let table = named.found()?.into_table_info()?;
+                    Some((ident.clone(), Arc::new(table)))
+                })
+                .collect();
+            CommitAuthorizationResult {
+                table_infos,
+                warehouse: tables.warehouse().clone(),
+            }
         })
-        .collect();
-    Ok(CommitAuthorizationResult {
-        table_infos,
-        warehouse: tables.warehouse().clone(),
-    })
 }
 /// What a commit attempt did to the catalog.
 enum CommitOutcome {

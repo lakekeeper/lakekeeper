@@ -13,13 +13,15 @@ use crate::{
         NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId, Transaction,
         WarehouseStatus,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse, decided_together, refusal_on,
+            AskedAction, AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            CatalogNamespaceAction, CatalogWarehouseAction, DecidingRequest, EventAction as _,
+            ObjectBelowWarehouse, both_allowed, refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
-            DecidedAuthorization,
-            context::{APIEventActions, EntityType, ResolutionState, UserProvidedEntity},
+            context::{
+                APIEventActions, ActionContextKey, EntityType, ResolutionState, UserProvidedEntity,
+            },
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
@@ -40,7 +42,8 @@ use crate::{
 /// `event_ctx` records. Asked before the metadata file is read, and recorded on its own. A
 /// refusal also refuses the call's create action, recorded as well. A missing warehouse, or one
 /// the caller cannot use, answers like `namespace`, the deepest object a register names. Then
-/// the caller must be able to see `namespace`. Returns the warehouse and the namespace.
+/// the caller must be able to see `namespace`, which goes into the record of `event_ctx`. Returns
+/// the warehouse and the namespace.
 pub(crate) async fn authorize_register<A, C, S, P, R, Act>(
     state: &State<A, C, S>,
     event_ctx: &APIEventContext<P, R, Act>,
@@ -73,10 +76,10 @@ where
         warehouse_id,
         action.clone(),
     );
-    let authz_result = state
+    let decided = state
         .authz
         .require_warehouse_actions_and_decide(
-            register_ctx.request_metadata(),
+            &register_ctx.deciding(),
             warehouse,
             Some(ObjectBelowWarehouse::Namespace(namespace.into())),
             &[action],
@@ -85,27 +88,26 @@ where
         .await
         .map(|(warehouse, [])| warehouse)
         .map_err(|refusal| {
-            let failure_reason = refusal.to_failure_reason();
-            let error = event_ctx.record_early_authorization_failure(refusal);
+            event_ctx.repeat_decisions_of(&register_ctx);
             RecordedFailure {
-                failure_reason,
-                error,
+                failure_reason: refusal.to_failure_reason(),
+                error: event_ctx.record_early_authorization_failure(refusal),
             }
         });
-    let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
-    let namespace = async {
-        let namespace = state
+    let (_register_ctx, warehouse) = register_ctx.record_decided(decided)?;
+    let seen = match resolved_namespace {
+        Ok(resolved) => state
             .authz
             .require_namespace_action(
-                event_ctx.request_metadata(),
-                resolved_namespace?,
+                &event_ctx.deciding().required(),
+                resolved,
                 CatalogNamespaceAction::GetMetadata,
             )
-            .await?;
-        Ok::<_, AuthZError>(namespace)
-    }
-    .await
-    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+            .await
+            .map_err(AuthZError::from),
+        Err(error) => Err(error.into()),
+    };
+    let namespace = event_ctx.record_if_refused(seen)?;
     Ok((warehouse, namespace))
 }
 
@@ -296,27 +298,40 @@ impl TabularRenameEnds<'_> {
     }
 }
 
+/// `create`, the creation of a moved tabular at its destination, recorded with its name only. The
+/// authorizer decides on the stored properties and location too, which the caller did not send:
+/// they stay out of the record.
+pub(crate) fn ask_create_at_destination<A: From<CatalogNamespaceAction>>(
+    create: CatalogNamespaceAction,
+) -> AskedAction<A> {
+    let mut recorded_as = create.action_descriptor();
+    recorded_as
+        .context
+        .retain(|key| matches!(key, ActionContextKey::Name(_)));
+    AskedAction::named(create.into(), recorded_as)
+}
+
 /// The move half of a rename. A rename into another namespace asks two things at the same
 /// time: the tabular's `move` to the destination's stored path, built by `rename_or_move` and
-/// asked through `require_move`, and `AcceptMovedTabular` on the destination namespace. The
-/// errors answer as [`decided_together`] orders them, the tabular first, because the request
+/// asked through `decide_move`, and `AcceptMovedTabular` on the destination namespace. The
+/// errors answer as [`both_allowed`] orders them, the tabular first, because the request
 /// names it first. A rename within one namespace asks neither and returns
 /// `rename_or_move(None)`; [`ensure_rename_stays_in_namespace`] holds it to that.
 ///
 /// A moved tabular carries its direct grants and inherits the destination's, so, as for a
 /// namespace move, the authorizer may ask for grant authority at either end.
-pub(crate) async fn authorize_tabular_move<A, T, Act, E, Fut>(
+pub(crate) async fn authorize_tabular_move<'r, A, T, Act, E, Fut>(
     authorizer: &A,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'r>,
     ends: TabularRenameEnds<'_>,
     tabular: T,
     rename_or_move: impl FnOnce(Option<Arc<Vec<String>>>) -> Act,
-    require_move: impl FnOnce(T, Act) -> Fut,
-) -> DecidedAuthorization<Act, (NamespaceHierarchy, T), AuthZError>
+    decide_move: impl FnOnce(DecidingRequest<'r>, T, Act) -> Fut,
+) -> (Act, Result<(NamespaceHierarchy, T), AuthZError>)
 where
     A: Authorizer,
     Act: Clone,
-    Fut: Future<Output = std::result::Result<T, E>>,
+    Fut: Future<Output = Result<T, E>>,
     AuthZError: From<E>,
 {
     let action = ends.action(rename_or_move);
@@ -327,13 +342,14 @@ where
     } = ends;
     if !is_move {
         let destination_namespace = destination_namespace.into_parts().1;
-        return DecidedAuthorization::new(action, Ok((destination_namespace, tabular)));
+        return (action, Ok((destination_namespace, tabular)));
     }
     let source_path = Arc::new(source_namespace.canonical_ident().as_ref().clone());
+    let steps = [deciding.step(), deciding.required().step()];
     let (tabular, destination_namespace) = tokio::join!(
-        require_move(tabular, action.clone()),
+        decide_move(steps[0].clone(), tabular, action.clone()),
         authorizer.require_namespace_action(
-            request_metadata,
+            &steps[1],
             destination_namespace.into(),
             CatalogNamespaceAction::AcceptMovedTabular {
                 source: source_path,
@@ -342,9 +358,13 @@ where
     );
     let destination_namespace =
         destination_namespace.map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()));
-    let result = decided_together(tabular.map_err(AuthZError::from), destination_namespace)
-        .map(|(tabular, destination_namespace)| (destination_namespace.into_parts().1, tabular));
-    DecidedAuthorization::new(action, result)
+    let decided = both_allowed(
+        &steps,
+        tabular.map_err(AuthZError::from),
+        destination_namespace,
+    )
+    .map(|(tabular, destination_namespace)| (destination_namespace.into_parts().1, tabular));
+    (action, decided)
 }
 
 /// Commit a rename, re-pointing the tabular's authorizer hierarchy when it crosses
@@ -595,9 +615,9 @@ macro_rules! fetch_entities {
 
 /// Authorizes a page read by `fetch_entities!` on `$batch`, the batch of the namespace, with
 /// the tags of the page's entries that `$state` reads; every entry unless
-/// `$can_list_everything`.
+/// `$can_list_everything`. The decisions go into `$record`, the listing's record in an `Arc`.
 macro_rules! authorize_entities {
-    ($entity:ident, $batch:ident, $can_list_everything:ident, $state:ident, $authorizer:ident, $event_ctx:ident) => {
+    ($entity:ident, $batch:ident, $can_list_everything:ident, $state:ident, $authorizer:ident, $record:ident) => {
         |ps, (ids, idents, tokens)| {
             use ::pastey::paste;
 
@@ -607,18 +627,18 @@ macro_rules! authorize_entities {
                 server::UnfilteredPage,
                 service::{
                     AuthZTableInfo as _, AuthZViewInfo as _, TabularId,
-                    events::context::authz_to_error_no_audit,
                     requested_objects::resolve_listed_tabulars,
                 },
             };
 
             let authorizer = $authorizer.clone();
             let state = $state.clone();
-            let request_metadata = $event_ctx.request_metadata().clone();
+            let record = ::std::sync::Arc::clone(&$record);
             let batch = $batch.clone();
             let can_list_everything = $can_list_everything;
 
             async move {
+                let deciding = record.deciding().listed().step();
                 let masks = if can_list_everything {
                     vec![true; ids.len()]
                 } else {
@@ -632,13 +652,13 @@ macro_rules! authorize_entities {
                     paste! {
                         authorizer
                             .[<are_allowed_ $entity:lower _actions_in_batch>](
-                                &request_metadata,
+                                &deciding,
                                 &batch,
                                 &idents,
                                 [<Catalog $entity Action>]::IncludeInList,
                             )
                             .await
-                            .map_err(authz_to_error_no_audit)?
+                            .map_err(|error| record.record_failure(error))?
                             .into_allowed()
                     }
                 };
@@ -661,6 +681,7 @@ macro_rules! authorize_entities {
                     next_page_tokens,
                     mask,
                     ps.clamp(0, i64::MAX).try_into().expect("we clamped it"),
+                    deciding.listed_page(),
                 ))
             }
             .boxed()

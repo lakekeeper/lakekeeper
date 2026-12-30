@@ -1,4 +1,4 @@
-use http::Request;
+use http::{HeaderValue, Request};
 use tower_http::{
     request_id::{MakeRequestId, RequestId},
     trace::MakeSpan,
@@ -141,6 +141,23 @@ impl<B> MakeSpan<B> for RestMakeSpan {
             }
         }
     }
+}
+
+/// The longest request id Lakekeeper takes from a client, in bytes. It is on every log line and
+/// every event of the request.
+pub const MAX_REQUEST_ID_BYTES: usize = 256;
+
+/// Cuts the client's `x-request-id` after [`MAX_REQUEST_ID_BYTES`]. It runs before the layer that
+/// sets the request id, so the whole request goes by the short one.
+#[must_use]
+pub fn limit_request_id<B>(mut request: Request<B>) -> Request<B> {
+    if let Some(id) = request.headers_mut().get_mut(X_REQUEST_ID_HEADER)
+        && let Some(short) = id.as_bytes().get(..MAX_REQUEST_ID_BYTES)
+        && let Ok(short) = HeaderValue::from_bytes(short)
+    {
+        *id = short;
+    }
+    request
 }
 
 /// A [`MakeRequestId`] that generates `UUIDv7`s.

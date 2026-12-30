@@ -27,21 +27,29 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
-    AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
-    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
-    CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError,
-    RefusalAnsweredAsNotFound, SubtreeGrantScope, UserOrRole, UserOrRoleId,
-    namespace::are_allowed_actions_on_namespaces,
+    ActionDescriptor, AskedAction, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace,
+    AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
+    AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision, Authorizer,
+    AuthorizerQuestion, AuthzWarehouseOps, CannotInspectPermissions, CatalogNamespaceAction,
+    CatalogWarehouseAction, DecidingRequest, IsAllowedActionError, RefusalAnsweredAsNotFound,
+    SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    introspection::IntrospectedScope as _,
+    is_another_principal,
+    namespace::{are_allowed_actions_on_namespaces, namespace_entity},
+    project::project_entity,
+    server::server_entity,
+    tag::tag_entity,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
     service::{
-        ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
-        TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
+        ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, ServerId,
+        TableId, TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId,
+        WarehouseId,
         authn::Actor,
         events::{
             EventDispatcher, GrantsChangedEvent,
+            context::{EntityDescriptor, ManagementAction},
             types::authorization::{AuthorizationFailureReason, AuthorizationFailureSource},
         },
         requested_objects::{
@@ -364,6 +372,47 @@ impl GrantTarget<'_> {
             GrantTarget::View(_) => ResourceType::View,
             GrantTarget::GenericTable(_) => ResourceType::GenericTable,
             GrantTarget::Tag(_) => ResourceType::Tag,
+        }
+    }
+
+    /// The target as the request names it. `server_id` is the id of this server.
+    fn entity(&self, server_id: ServerId) -> EntityDescriptor {
+        match self {
+            GrantTarget::Server => server_entity(server_id),
+            GrantTarget::Project(project_id) => project_entity(project_id),
+            GrantTarget::Warehouse(warehouse) => warehouse.entity(),
+            GrantTarget::Namespace(namespace) => namespace.entity(),
+            GrantTarget::Table(table) => table.entity(),
+            GrantTarget::View(view) => view.entity(),
+            GrantTarget::GenericTable(generic_table) => generic_table.entity(),
+            GrantTarget::Tag(definition) => tag_entity(definition.tag_definition_id),
+        }
+    }
+
+    /// The refusal of a caller who may not know what another principal may grant here.
+    fn cannot_inspect(&self, server_id: ServerId) -> CannotInspectPermissions {
+        match self {
+            GrantTarget::Server => CannotInspectPermissions::new("server", &server_id),
+            GrantTarget::Project(id) => CannotInspectPermissions::new("project", id),
+            GrantTarget::Warehouse(warehouse) => {
+                CannotInspectPermissions::new("warehouse", &warehouse.warehouse().warehouse_id)
+            }
+            GrantTarget::Namespace(namespace) => CannotInspectPermissions::new(
+                "namespace",
+                &namespace.namespace().namespace.namespace_id(),
+            ),
+            GrantTarget::Table(table) => {
+                CannotInspectPermissions::new("table", &table.tabular().tabular_id)
+            }
+            GrantTarget::View(view) => {
+                CannotInspectPermissions::new("view", &view.tabular().tabular_id)
+            }
+            GrantTarget::GenericTable(generic_table) => {
+                CannotInspectPermissions::new("generic_table", &generic_table.tabular().tabular_id)
+            }
+            GrantTarget::Tag(definition) => {
+                CannotInspectPermissions::new("tag", &definition.tag_definition_id)
+            }
         }
     }
 }
@@ -973,9 +1022,12 @@ impl AppliedGrants {
 /// an authorizer that ignores it, but a new value of a term it already branches on must,
 /// or the authorizer would fold something it has never considered into whichever arm it
 /// happens to have.
+#[crate::audit::audit_part(field = "operation")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GrantOp {
+    /// To hand the privilege out.
     Grant,
+    /// To take the privilege away.
     Revoke,
 }
 
@@ -1073,9 +1125,9 @@ pub trait AuthZGrantOps: Authorizer {
     /// Returns exactly one decision per check, in order. A missing target, or one the
     /// request may not reach, answers "not found" before the authorizer is asked.
     ///
-    /// The authorizer gates `for_user`: [`Authorizer::are_allowed_grants_impl`] returns
-    /// `CannotInspectPermissions` when the actor may not inspect that principal's
-    /// permissions. Nothing here or in the callers checks it.
+    /// An answer about another principal than the actor needs the right to inspect permissions
+    /// on `target`, which the authorizer decides in the same call. That decision goes to the
+    /// log of `deciding`. The caller lists the decisions on the checks.
     ///
     /// Grant *authority* is resolved here rather than modelled as a `Catalog*Action`
     /// because the privilege is a name from this authorizer's own vocabulary: it cannot
@@ -1087,7 +1139,7 @@ pub trait AuthZGrantOps: Authorizer {
     /// applied — see the body.
     async fn are_allowed_grants(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         mut for_user: Option<&UserOrRole>,
         target: RequestedGrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
@@ -1095,7 +1147,7 @@ pub trait AuthZGrantOps: Authorizer {
         let target = target.open()?;
         // Naming yourself asks the same question as naming nobody, so it must not trip
         // the read-assignments guard that answering for someone else requires.
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
+        if !is_another_principal(deciding, for_user) {
             for_user = None;
         }
         // No `bypasses_control_plane_authz` here, unlike every other control-plane
@@ -1107,17 +1159,46 @@ pub trait AuthZGrantOps: Authorizer {
         let tags = target.tags();
         require_decision_tags(self, tags, target.tag_targets())
             .map_err(IsAllowedActionError::from)?;
-        let decisions = self
-            .are_allowed_grants_impl(metadata, for_user, &target, checks, tags)
-            .await?;
-        // Callers zip decisions against the checks, and `zip` stops at the shorter side —
-        // a short vector would silently authorize the tail rather than deny it.
-        if decisions.len() != checks.len() {
-            return Err(
-                AuthorizationCountMismatch::new(checks.len(), decisions.len(), "grant").into(),
-            );
+        let mut questions: Vec<AuthorizerQuestion<GrantAuthorityCheck<'_>>> = checks
+            .iter()
+            .copied()
+            .map(AuthorizerQuestion::Action)
+            .collect();
+        if for_user.is_some() {
+            questions.insert(0, AuthorizerQuestion::InspectPermissions);
         }
-        Ok(decisions)
+        let decisions = self
+            .are_allowed_grants_impl(deciding, for_user, &target, &questions, tags)
+            .await
+            .and_then(|decisions| {
+                // Callers zip decisions against the checks, and `zip` stops at the shorter
+                // side: a short vector would authorize the tail instead of denying it.
+                if decisions.len() == questions.len() {
+                    Ok(decisions)
+                } else {
+                    let (asked, answered) = (questions.len(), decisions.len());
+                    Err(AuthorizationCountMismatch::new(asked, answered, "grant").into())
+                }
+            });
+        let Some(for_user) = for_user else {
+            return Ok(decisions?);
+        };
+
+        let introspect = ManagementAction::IntrospectPermissions.descriptor();
+        let introspect = AskedAction::named((), introspect);
+        let question = deciding.question(&introspect, || target.entity(self.server_id()));
+        deciding.answered(
+            vec![question],
+            Some(&UserOrRoleId::from(for_user)),
+            decisions.as_ref().ok().map(|decisions| &decisions[..1]),
+        );
+
+        let mut decisions = decisions?;
+        let on_checks = decisions.split_off(1);
+        if !decisions[0].allowed {
+            return Err(IsAllowedActionError::from(target.cannot_inspect(self.server_id())).into());
+        }
+        Ok(on_checks)
     }
 
     /// Gates a subtree revoke at its root, before any candidate is read. A missing root, or
@@ -1131,36 +1212,32 @@ pub trait AuthZGrantOps: Authorizer {
     /// everything beneath the root (see the action docs). Both are asked bare, in one call,
     /// without the level's can-see action, so an authority holder passes without needing
     /// `describe`.
+    ///
+    /// The request's record names the revoke as `requested`.
     async fn require_subtree_revoke(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         root: RequestedSubtreeRoot,
         scope: &SubtreeGrantScope,
-    ) -> std::result::Result<(), AuthZError> {
-        let (read, revoke, unreachable_root, resource) = match root {
+        requested: ActionDescriptor,
+    ) -> Result<(), AuthZError> {
+        let scope = || Some(scope.clone());
+        let (decisions, unreachable_root, resource) = match root {
             RequestedSubtreeRoot::Warehouse(warehouse) => {
                 let warehouse = warehouse
                     .open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
-                let [read, revoke] = self
-                    .are_allowed_warehouse_actions_arr(
-                        metadata,
-                        None,
-                        &warehouse,
-                        [
-                            CatalogWarehouseAction::ReadSubtreeGrants {
-                                scope: Some(scope.clone()),
-                            },
-                            CatalogWarehouseAction::RevokeSubtreeGrants {
-                                scope: Some(scope.clone()),
-                            },
-                        ],
-                    )
-                    .await?
-                    .into_inner();
+                let read = CatalogWarehouseAction::ReadSubtreeGrants { scope: scope() };
+                let revoke = CatalogWarehouseAction::RevokeSubtreeGrants { scope: scope() };
+                let asked = [
+                    AskedAction::<Self::WarehouseAction>::named(revoke.into(), requested),
+                    AskedAction::from(read).required(),
+                ];
+                let decisions = self
+                    .are_allowed_warehouse_actions_vec(deciding, None, &warehouse, &asked)
+                    .await;
                 let warehouse_id = warehouse.warehouse().warehouse_id;
                 (
-                    read,
-                    revoke,
+                    decisions,
                     AuthZError::from(AuthZCannotUseWarehouseId::new_hidden(warehouse_id)),
                     GrantResource::Warehouse(warehouse_id),
                 )
@@ -1168,42 +1245,27 @@ pub trait AuthZGrantOps: Authorizer {
             RequestedSubtreeRoot::Namespace(namespace) => {
                 let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
                 let info = &namespace.namespace().namespace;
+                let read = CatalogNamespaceAction::ReadSubtreeGrants { scope: scope() };
+                let revoke = CatalogNamespaceAction::RevokeSubtreeGrants { scope: scope() };
+                let asked = [
+                    AskedAction::<Self::NamespaceAction>::named(revoke.into(), requested),
+                    AskedAction::from(read).required(),
+                ];
+                let warehouse_id = namespace.warehouse().warehouse_id;
+                let requested = namespace.requested();
                 let decisions = are_allowed_actions_on_namespaces(
                     self,
-                    metadata,
+                    &deciding.on_object_named(namespace_entity(warehouse_id, requested)),
                     None,
                     namespace.warehouse(),
                     &namespace.parent_namespaces(),
-                    &[
-                        (
-                            info,
-                            CatalogNamespaceAction::ReadSubtreeGrants {
-                                scope: Some(scope.clone()),
-                            },
-                        ),
-                        (
-                            info,
-                            CatalogNamespaceAction::RevokeSubtreeGrants {
-                                scope: Some(scope.clone()),
-                            },
-                        ),
-                    ],
+                    &asked.map(|asked| (info, asked)),
                     namespace.tags(),
                 )
-                .await?
-                .into_allowed();
-                let [read, revoke] = decisions[..] else {
-                    unreachable!("a batch of two actions has two decisions");
-                };
-                let warehouse_id = namespace.warehouse().warehouse_id;
+                .await;
                 (
-                    read,
-                    revoke,
-                    AuthZCannotSeeNamespace::new_forbidden(
-                        warehouse_id,
-                        namespace.requested().clone(),
-                    )
-                    .into(),
+                    decisions,
+                    AuthZCannotSeeNamespace::new_forbidden(warehouse_id, requested.clone()).into(),
                     GrantResource::Namespace {
                         warehouse_id,
                         namespace_id: info.namespace_id(),
@@ -1211,7 +1273,10 @@ pub trait AuthZGrantOps: Authorizer {
                 )
             }
         };
-        if !read {
+        let mut allowed = decisions?.into_allowed().into_iter();
+        let mut next = || allowed.next().unwrap_or(false);
+        let (may_revoke, may_read) = (next(), next());
+        if !may_read {
             // The answer a root the caller cannot reach gives, so a caller without authority
             // cannot tell a subtree holding nothing from one they may not look into.
             return Err(RefusalAnsweredAsNotFound::new(
@@ -1221,7 +1286,7 @@ pub trait AuthZGrantOps: Authorizer {
             )
             .into());
         }
-        if !revoke {
+        if !may_revoke {
             // A reader already sees the subtree, so this refusal masks nothing. No privilege
             // names: the refused action is the whole operation, not any pair in the batch.
             let refused: Vec<(GrantOp, &str)> = Vec::new();

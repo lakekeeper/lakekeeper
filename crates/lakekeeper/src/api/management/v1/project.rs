@@ -33,15 +33,12 @@ use crate::{
         ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, DefaultProjectDeletionDisabled,
         ProjectCreationDisabled, State, Transaction, WriteTransaction,
         authz::{
-            AuthZError, AuthZProjectOps, AuthZServerOps, Authorizer, AuthzWarehouseOps,
-            CatalogProjectAction, CatalogServerAction, CatalogWarehouseAction, GrantResource,
-            ListProjectsResponse as AuthZListProjectsResponse, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
+            AuthZError, AuthZProjectOps, AuthZServerOps, AuthorizationDecision, Authorizer,
+            AuthzWarehouseOps, CatalogProjectAction, CatalogServerAction, CatalogWarehouseAction,
+            GrantResource, ListProjectsResponse as AuthZListProjectsResponse,
+            emit_bootstrap_grants_async, write_bootstrap_grants,
         },
-        events::{
-            APIEventContext,
-            context::{ServerActionListProjects, authz_to_error_no_audit},
-        },
+        events::{APIEventContext, context::ServerActionListProjects},
         requested_objects::resolve_warehouse_by_id,
         secrets::SecretStore,
         task_configs::TaskQueueConfigFilter,
@@ -140,9 +137,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // The single-project guard is decided with the action, so a refusal is
         // recorded as the request's one denial.
-        let authz_result: Result<(), AuthZError> = async {
+        let result: Result<(), AuthZError> = async {
             authorizer
-                .require_server_action(event_ctx.request_metadata(), None, action)
+                .require_server_action(&event_ctx.deciding(), None, action)
                 .await?;
             require_project_creation_allowed(
                 project_id.as_ref(),
@@ -152,7 +149,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
         validate_project_name(&project_name)?;
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
         let project_id = Arc::new(project_id.unwrap_or(ProjectId::from(uuid::Uuid::now_v7())));
@@ -204,12 +201,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         let authz_result = authorizer
             .require_project_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 &project_id,
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         validate_project_name(&request.new_name)?;
@@ -237,12 +234,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         let authz_result = authorizer
             .require_project_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 &project_id,
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
@@ -280,10 +277,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         // The single-project guard is decided with the action, so a refusal is
         // recorded as the request's one denial.
-        let authz_result: Result<(), AuthZError> = async {
+        let result: Result<(), AuthZError> = async {
             authorizer
                 .require_project_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     &project_id,
                     event_ctx.action().clone(),
                 )
@@ -296,7 +293,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // ------------------- Business Logic -------------------
         let mut t = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
@@ -324,17 +321,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- AuthZ -------------------
         let authorizer = context.v1_state.authz;
 
-        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_server(
-            Arc::clone(&request_metadata),
+            Arc::new(request_metadata),
             context.v1_state.events.clone(),
             ServerActionListProjects {},
             authorizer.server_id(),
         );
 
-        let authz_result = authorizer.list_projects(event_ctx.request_metadata()).await;
-        let (_event_ctx, authz_projects_response) =
-            event_ctx.record_authorization_result(authz_result)?;
+        // Anyone may ask for the list; the authorizer decides what is on it.
+        let listed = authorizer.list_projects(&event_ctx.deciding()).await;
+        event_ctx.log_requested(listed.is_ok().then(AuthorizationDecision::allow).as_ref());
+        let (record, authz_projects_response) = event_ctx.record_listing(listed)?;
 
         // ------------------- Business Logic -------------------
         let authz_list_unsupported =
@@ -353,11 +350,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             );
             let decisions = authorizer
                 .are_projects_included_in_list(
-                    &request_metadata,
+                    &record.deciding().listed(),
                     &projects.iter().map(|p| &p.project_id).collect::<Vec<_>>(),
                 )
                 .await
-                .map_err(authz_to_error_no_audit)?;
+                .map_err(|error| record.record_failure(error))?;
             projects
                 .into_iter()
                 .zip(decisions.into_allowed())
@@ -398,8 +395,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     id.into(),
                     CatalogWarehouseAction::GetEndpointStatistics,
                 );
-
-                let authz_result = async {
+                let result = async {
                     let warehouse = resolve_warehouse_by_id(
                         &context.v1_state,
                         CachePolicy::Use,
@@ -409,7 +405,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     .await?;
                     let warehouse = authorizer
                         .require_warehouse_action(
-                            event_ctx.request_metadata(),
+                            &event_ctx.deciding(),
                             warehouse,
                             event_ctx.action().clone(),
                         )
@@ -417,8 +413,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     Ok::<_, AuthZError>(warehouse)
                 }
                 .await;
-                let (_event_ctx, _warehouse) =
-                    event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, _warehouse) = event_ctx.record_decided(result)?;
             }
             WarehouseFilter::All | WarehouseFilter::Unmapped => {
                 let event_ctx = APIEventContext::for_project_arc(
@@ -430,12 +425,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
                 let authz_result = authorizer
                     .require_project_action(
-                        event_ctx.request_metadata(),
+                        &event_ctx.deciding(),
                         &project_id,
                         event_ctx.action().clone(),
                     )
                     .await;
-                let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, ()) = event_ctx.record_decided(authz_result)?;
             }
         }
 
@@ -475,12 +470,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         let authz_result = authorizer
             .require_project_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 event_ctx.user_provided_entity_arc_ref(),
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         set_task_queue_config_in_store(project_id, None, queue_name, &request, context).await
@@ -508,12 +503,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         let authz_result = authorizer
             .require_project_action(
-                event_ctx.request_metadata(),
+                &event_ctx.deciding(),
                 event_ctx.user_provided_entity_arc_ref(),
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let filter = TaskQueueConfigFilter::ProjectId { project_id };

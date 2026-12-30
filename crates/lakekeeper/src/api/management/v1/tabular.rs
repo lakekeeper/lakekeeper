@@ -13,13 +13,13 @@ use crate::{
         CachePolicy, CatalogSearchTabularInfo, CatalogStore, CatalogTabularOps, SecretStore, State,
         TabularId, TabularListFlags, WarehouseStatus,
         authz::{
-            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction,
+            AskedAction, AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer,
+            AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, DecidingRequest,
         },
         events::{
             APIEventContext,
-            context::{WarehouseActionSearchTabulars, authz_to_error_no_audit},
+            context::{ManagementAction, WarehouseActionSearchTabulars},
         },
         requested_objects::{
             WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_warehouse_by_id,
@@ -51,19 +51,15 @@ where
             WarehouseActionSearchTabulars {},
         );
 
-        let authz_result = authorize_search_tabular(
-            &context.v1_state,
-            event_ctx.request_metadata(),
-            warehouse_id,
-        )
-        .await;
+        let authz_result =
+            authorize_search_tabular(&context.v1_state, &event_ctx.deciding(), warehouse_id).await;
         let (
-            event_ctx,
+            record,
             AuthorizeSearchTabularResult {
                 warehouse,
                 authz_list_all,
             },
-        ) = event_ctx.record_authorization_result(authz_result)?;
+        ) = event_ctx.record_listing(authz_result)?;
 
         // -------------------- Business Logic & Tabular level AuthZ filters --------------------
         let all_matches = if let Ok(location) = Location::from_str(&request.search)
@@ -87,15 +83,13 @@ where
                 .await
                 .map_err(ErrorModel::from)?
                 .ok_or_else(|| {
-                    event_ctx.record_late_authorization_failure(
-                        AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
-                    )
+                    record.record_failure(AuthZCannotUseWarehouseId::new_not_found(warehouse_id))
                 })?;
             context
                 .v1_state
                 .authz
                 .are_allowed_tabular_actions_in_batch(
-                    event_ctx.request_metadata(),
+                    &record.deciding().listed(),
                     &batch,
                     &tabulars,
                     CatalogTableAction::IncludeInList,
@@ -103,7 +97,7 @@ where
                     CatalogGenericTableAction::IncludeInList,
                 )
                 .await
-                .map_err(authz_to_error_no_audit)?
+                .map_err(|error| record.record_failure(error))?
                 .into_allowed()
         };
 
@@ -176,7 +170,7 @@ struct AuthorizeSearchTabularResult {
 
 async fn authorize_search_tabular<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
 ) -> Result<AuthorizeSearchTabularResult, AuthZError> {
     let warehouse = resolve_warehouse_by_id(
@@ -186,14 +180,17 @@ async fn authorize_search_tabular<A: Authorizer + Clone, C: CatalogStore, S: Sec
         warehouse_id,
     )
     .await?;
+    // Whoever may use the warehouse may search it.
+    let search = ManagementAction::SearchTabulars.descriptor();
+    let search = AskedAction::named(CatalogWarehouseAction::Use.into(), search);
     let (warehouse, [authz_list_all]) = state
         .authz
         .require_warehouse_actions_and_decide(
-            request_metadata,
+            deciding,
             warehouse,
             None,
-            &[CatalogWarehouseAction::Use],
-            [CatalogWarehouseAction::ListEverything],
+            &[search],
+            [CatalogWarehouseAction::ListEverything.into()],
         )
         .await?;
 

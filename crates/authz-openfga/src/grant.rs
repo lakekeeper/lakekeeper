@@ -24,12 +24,13 @@ use lakekeeper::{
     api::{RequestMetadata, iceberg::v1::PaginationQuery},
     async_trait,
     service::authz::{
-        AppliedGrants, ApplyGrantsError, AuthorizationDecision, CatalogGenericTableAction,
-        CatalogNamespaceAction, CatalogProjectAction, CatalogServerAction, CatalogTableAction,
-        CatalogTagAction, CatalogViewAction, CatalogWarehouseAction, GrantAuthorityCheck,
-        GrantFilter, GrantListingNotImplemented, GrantNotSupported, GrantOp, GrantResource,
-        GrantRow, GrantSpec, IsAllowedActionError, ListGrantsError, ListGrantsResultPage,
-        MalformedGrant, ManagesGrants, PrivilegeDescriptor, ResourceType, UserOrRole, UserOrRoleId,
+        AppliedGrants, ApplyGrantsError, AuthorizationDecision, AuthorizerQuestion,
+        CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+        CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
+        CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantListingNotImplemented,
+        GrantNotSupported, GrantOp, GrantResource, GrantRow, GrantSpec, IsAllowedActionError,
+        ListGrantsError, ListGrantsResultPage, MalformedGrant, ManagesGrants, PrivilegeDescriptor,
+        ResourceType, UserOrRole, UserOrRoleId,
     },
 };
 use openfga_client::client::{
@@ -342,15 +343,15 @@ fn assumed_role_restriction(
 /// of the privilege alone, so two checks differing only in their grantee or in which way
 /// the privilege would move ask the same question of the model. A relation that ever became
 /// sensitive to either would have to key this map on it too.
-fn plan_authority_checks(
+fn plan_authority_checks<'a>(
     resource_type: ResourceType,
     user: &str,
     object: &str,
-    checks: &[GrantAuthorityCheck<'_>],
+    checks: impl IntoIterator<Item = GrantAuthorityCheck<'a>>,
 ) -> (Vec<CheckRequestTupleKey>, Vec<Option<usize>>) {
-    let mut item_of_privilege: HashMap<(&str, GrantOp), usize> = HashMap::new();
-    let mut item_of_check = Vec::with_capacity(checks.len());
-    let mut items: Vec<CheckRequestTupleKey> = Vec::with_capacity(checks.len());
+    let mut item_of_privilege: HashMap<(&'a str, GrantOp), usize> = HashMap::new();
+    let mut item_of_check = Vec::new();
+    let mut items: Vec<CheckRequestTupleKey> = Vec::new();
     for check in checks {
         let Some(relation) = authority_relation(resource_type, check.privilege, check.op) else {
             item_of_check.push(None);
@@ -372,7 +373,7 @@ fn plan_authority_checks(
 }
 
 impl OpenFGAAuthorizer {
-    /// Which of `checks` the actor (or `for_user`) may grant and revoke on `resource`,
+    /// Which of `questions` the actor (or `for_user`) may grant and revoke on `resource`,
     /// in order.
     ///
     /// A privilege outside this level's vocabulary is a deny in either direction: the name
@@ -395,7 +396,7 @@ impl OpenFGAAuthorizer {
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         resource: &GrantResource,
-        checks: &[GrantAuthorityCheck<'_>],
+        questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let resource_type = resource.resource_type();
         let object = grant_object(self, resource);
@@ -404,27 +405,33 @@ impl OpenFGAAuthorizer {
             |u| u.api_user_or_role().to_openfga(),
         );
 
-        let (items, item_of_check) = plan_authority_checks(resource_type, &user, &object, checks);
-
-        let guard_tuples = if for_user.is_some() {
-            vec![CheckRequestTupleKey {
+        let checks = questions.iter().filter_map(|question| match question {
+            AuthorizerQuestion::InspectPermissions => None,
+            AuthorizerQuestion::Action(check) => Some(*check),
+        });
+        let (mut items, item_of_check) =
+            plan_authority_checks(resource_type, &user, &object, checks);
+        let inspection = items.len();
+        if questions.contains(&AuthorizerQuestion::InspectPermissions) {
+            items.push(CheckRequestTupleKey {
                 user: metadata.actor().to_openfga(),
                 relation: read_grants_relation(resource_type),
-                object: object.clone(),
-            }]
-        } else {
-            vec![]
-        };
+                object,
+            });
+        }
 
-        let checked = self
-            .check_actions_with_permission_guard(&self.client, items, guard_tuples)
-            .await?;
+        let checked = Self::check_items(&self.client, items).await?;
 
         // A check with no item is an unknown privilege; a missing result would be a bug
         // in the batch, and denying is the safe reading of both.
-        Ok(item_of_check
-            .into_iter()
-            .map(|item| {
+        let mut item_of_check = item_of_check.into_iter();
+        Ok(questions
+            .iter()
+            .map(|question| {
+                let item = match question {
+                    AuthorizerQuestion::InspectPermissions => Some(inspection),
+                    AuthorizerQuestion::Action(_) => item_of_check.next().flatten(),
+                };
                 item.and_then(|item| checked.get(item).cloned())
                     .unwrap_or_else(AuthorizationDecision::deny)
             })
@@ -723,7 +730,7 @@ mod tests {
             ResourceType::Warehouse,
             "user:oidc~caller",
             "warehouse:11111111-1111-1111-1111-111111111111",
-            &[
+            [
                 GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Grant),
                 GrantAuthorityCheck::entry("select", Some(&bob), GrantOp::Grant),
                 GrantAuthorityCheck::entry("modify", Some(&alice), GrantOp::Grant),

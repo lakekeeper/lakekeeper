@@ -8,8 +8,14 @@
 //! 3. An action of an instance admin is allowed without asking the authorizer, except for
 //!    actions that read or write data. An action of Lakekeeper's internal actor is allowed.
 //!    Neither applies to an action for another principal.
-//! 4. The remaining actions go to the authorizer in one call.
-//! 5. The authorizer returns one decision per action it was asked.
+//! 4. The caller learns what another principal may do on an object only with the right to
+//!    inspect permissions there. The authorizer decides that right with the remaining actions.
+//!    No bypass applies to it. The owner of a DEFINER view needs no inspection: the load uses
+//!    the owner's rights and does not report them.
+//! 5. The remaining actions go to the authorizer in one call.
+//! 6. The authorizer returns one decision per question it was asked.
+
+use std::collections::HashSet;
 
 use futures::future::BoxFuture;
 
@@ -17,9 +23,38 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::authz::{
-        AuthorizationCountMismatch, AuthorizationDecision, IsAllowedActionError, UserOrRole,
+        AuthorizationCountMismatch, AuthorizationDecision, CannotInspectPermissions,
+        DecidingRequest, IsAllowedActionError, UserOrRole, UserOrRoleId, decision_log::Question,
     },
 };
+
+/// One question to an authorizer about one object, in a call that decides for a principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizerQuestion<A> {
+    /// May the caller know what the principal of the call may do on the object? Decided for
+    /// the caller. Lakekeeper asks it before the actions on an object, in the same call, when a
+    /// caller asks about another principal. If the answer is no, Lakekeeper refuses the request
+    /// and reads no other answer of the call.
+    InspectPermissions,
+    /// May the principal of the call take this action on the object?
+    Action(A),
+}
+
+impl<A> AuthorizerQuestion<A> {
+    /// The same question, with its action as `to` gives it.
+    pub fn map_action<B>(self, to: impl FnOnce(A) -> B) -> AuthorizerQuestion<B> {
+        match self {
+            Self::InspectPermissions => AuthorizerQuestion::InspectPermissions,
+            Self::Action(action) => AuthorizerQuestion::Action(to(action)),
+        }
+    }
+}
+
+impl<A> From<A> for AuthorizerQuestion<A> {
+    fn from(action: A) -> Self {
+        Self::Action(action)
+    }
+}
 
 /// Which writes to the authorizer a decision must see. Only the decision methods for tables,
 /// views and generic tables receive it. The other decision methods receive only a user, so the
@@ -90,6 +125,14 @@ impl ActingPrincipal {
         self.user.as_ref()
     }
 
+    /// The principal as the entries of its decisions name it; `None` for the caller.
+    pub(super) fn named_beside_caller(&self, metadata: &RequestMetadata) -> Option<UserOrRoleId> {
+        treat_own_user_as_caller(metadata, self.clone())
+            .user
+            .as_ref()
+            .map(UserOrRoleId::from)
+    }
+
     /// Whether the principal is the owner of a DEFINER view. A decision for that owner needs
     /// no right of the caller to inspect the owner's permissions.
     #[must_use]
@@ -102,6 +145,15 @@ impl ActingPrincipal {
     pub fn consistency(&self) -> DecisionConsistency {
         self.consistency
     }
+}
+
+/// Whether `for_user` is a principal other than the caller, so that an answer about it tells
+/// the caller something about someone else.
+pub(crate) fn is_another_principal(
+    metadata: &RequestMetadata,
+    for_user: Option<&UserOrRole>,
+) -> bool {
+    for_user.is_some() && metadata.actor().to_user_or_role().as_ref() != for_user
 }
 
 /// What the access check needs to know about the object of one action.
@@ -123,57 +175,126 @@ impl AccessCheckFacts {
     };
 }
 
-/// The decisions of the authorizer on the actions no rule decided: one per action, in order.
+/// One action to decide on an object.
+pub(super) struct ActionToDecide<O, A> {
+    pub(super) object: O,
+    pub(super) action: A,
+    pub(super) facts: AccessCheckFacts,
+    /// What the decision is logged as.
+    pub(super) question: Option<Question>,
+}
+
+/// A kind of object, for the errors that name an object of it.
+pub(super) struct ObjectKind<F> {
+    pub(super) name: &'static str,
+    /// The id of an object.
+    pub(super) id: F,
+}
+
+/// The decisions of the authorizer on the questions it was asked: one per question, in order.
 pub(super) type AuthorizerDecisions<'a> =
     BoxFuture<'a, Result<Vec<AuthorizationDecision>, IsAllowedActionError>>;
 
 /// Decides `actions` for `principal`, one decision per action in order. The rules of this
 /// module decide what they can. `ask_authorizer` receives the rest, in order, with the
-/// principal they are decided for, and decides them in one call. `request_warehouse` is the
-/// warehouse the request is about, if any. `kind` names the kind of object in a count
-/// mismatch.
+/// principal they are decided for, and decides them in one call. If the caller asks about
+/// another principal, the right to inspect permissions on each object comes first in that call.
+/// `request_warehouse` is the warehouse the request is about, if any.
+///
+/// Every decision goes to the log of `deciding` here, under the question that comes with its
+/// action. If the authorizer fails, or the caller may not inspect permissions, each action is
+/// logged without an answer.
 ///
 /// # Errors
-/// The error of `ask_authorizer`, or [`AuthorizationCountMismatch`] if it does not return one
-/// decision per action it received.
-pub(super) async fn are_allowed_actions<'a, C: Send + 'a>(
-    metadata: &RequestMetadata,
+/// The error of `ask_authorizer`, [`CannotInspectPermissions`] for the first object on which the
+/// caller may not inspect permissions, or [`AuthorizationCountMismatch`] if `ask_authorizer`
+/// does not return one decision per question it received.
+pub(super) async fn are_allowed_actions<'a, O: Copy + Send + 'a, A: Send + 'a>(
+    deciding: &DecidingRequest<'_>,
     request_warehouse: Option<WarehouseId>,
     principal: ActingPrincipal,
-    kind: &'static str,
-    actions: Vec<(C, AccessCheckFacts)>,
-    ask_authorizer: impl FnOnce(Vec<C>, ActingPrincipal) -> AuthorizerDecisions<'a>,
+    kind: ObjectKind<impl Fn(&O) -> String + Send>,
+    actions: Vec<ActionToDecide<O, A>>,
+    ask_authorizer: impl FnOnce(
+        Vec<(O, AuthorizerQuestion<A>)>,
+        ActingPrincipal,
+    ) -> AuthorizerDecisions<'a>,
 ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-    let principal = treat_own_user_as_caller(metadata, principal);
+    let for_principal = principal.named_beside_caller(deciding);
+    let principal = treat_own_user_as_caller(deciding, principal);
+    let needs_inspection = principal.user.is_some() && !principal.is_delegated_execution;
+
     let mut decided = Vec::with_capacity(actions.len());
-    let mut undecided = Vec::new();
-    for (action, facts) in actions {
-        let decision =
-            decide_without_authorizer(metadata, request_warehouse, principal.user.as_ref(), facts);
+    let mut asked = Vec::with_capacity(actions.len());
+    let mut questions = Vec::with_capacity(actions.len());
+    let mut inspected = Vec::new();
+    let mut inspections = Vec::new();
+    let mut seen = HashSet::new();
+    for check in actions {
+        let user = principal.user.as_ref();
+        let decision = decide_without_authorizer(deciding, request_warehouse, user, check.facts);
         if decision.is_none() {
-            undecided.push(action);
+            let id = needs_inspection.then(|| (kind.id)(&check.object));
+            if let Some(id) = id.filter(|id| seen.insert(id.clone())) {
+                inspected.push((id, check.object));
+                inspections.push(deciding.inspection(check.question.as_ref()));
+            }
+            asked.push((check.object, AuthorizerQuestion::Action(check.action)));
         }
         decided.push(decision);
+        questions.push(check.question);
     }
 
-    let asked = undecided.len();
-    let from_authorizer = if undecided.is_empty() {
-        Vec::new()
+    let n_asked = inspected.len() + asked.len();
+    let from_authorizer = if asked.is_empty() {
+        Ok(Vec::new())
     } else {
-        ask_authorizer(undecided, principal).await?
+        let asked = inspected
+            .iter()
+            .map(|(_, object)| (*object, AuthorizerQuestion::InspectPermissions))
+            .chain(asked)
+            .collect();
+        ask_authorizer(asked, principal).await
     };
-    if from_authorizer.len() != asked {
-        return Err(AuthorizationCountMismatch::new(asked, from_authorizer.len(), kind).into());
+    let from_authorizer = from_authorizer.and_then(|decisions| {
+        if decisions.len() == n_asked {
+            Ok(decisions)
+        } else {
+            Err(AuthorizationCountMismatch::new(n_asked, decisions.len(), kind.name).into())
+        }
+    });
+
+    let for_principal = for_principal.as_ref();
+    let mut from_authorizer = match from_authorizer {
+        Ok(from_authorizer) => from_authorizer,
+        Err(error) => {
+            deciding.answered(inspections, for_principal, None);
+            deciding.answered(questions, for_principal, None);
+            return Err(error);
+        }
+    };
+    let on_actions = from_authorizer.split_off(inspected.len());
+    deciding.answered(inspections, for_principal, Some(&from_authorizer));
+    let refused = from_authorizer
+        .iter()
+        .position(|decision| !decision.allowed);
+    if let Some(refused) = refused {
+        deciding.answered(questions, for_principal, None);
+        let (id, _) = &inspected[refused];
+        return Err(CannotInspectPermissions::new(kind.name, id).into());
     }
-    let mut from_authorizer = from_authorizer.into_iter();
-    Ok(decided
+
+    let mut on_actions = on_actions.into_iter();
+    let decisions: Vec<_> = decided
         .into_iter()
         .map(|decision| {
             decision
-                .or_else(|| from_authorizer.next())
+                .or_else(|| on_actions.next())
                 .unwrap_or_else(AuthorizationDecision::deny)
         })
-        .collect())
+        .collect();
+    deciding.answered(questions, for_principal, Some(&decisions));
+    Ok(decisions)
 }
 
 /// `principal`, with the caller's own user as the caller. An action for another principal
@@ -216,8 +337,16 @@ fn decide_without_authorizer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::service::{UserId, authz::DeterminingFactor};
+    use crate::service::{
+        UserId,
+        authz::{
+            AskedAction, CatalogProjectAction, DecisionLog, DeterminingFactor, EventAction as _,
+        },
+        events::context::{EntityDescriptor, EntityType, FIELD_NAME_PROJECT_ID},
+    };
 
     fn caller() -> UserId {
         UserId::new_unchecked("test", "caller")
@@ -236,22 +365,65 @@ mod tests {
 
     /// Runs the access check on `actions` for `principal`, with an authorizer that answers
     /// `answers`. Also returns what the authorizer received; `None` if it was not asked.
-    async fn run_access_check<C: Send>(
+    async fn run_access_check<A: Send>(
         metadata: &RequestMetadata,
         request_warehouse: Option<WarehouseId>,
         principal: ActingPrincipal,
-        actions: Vec<(C, AccessCheckFacts)>,
+        actions: Vec<(A, AccessCheckFacts)>,
         answers: Vec<AuthorizationDecision>,
     ) -> (
         Result<Vec<AuthorizationDecision>, IsAllowedActionError>,
-        Option<(Vec<C>, ActingPrincipal)>,
+        Option<(Vec<AuthorizerQuestion<A>>, ActingPrincipal)>,
+    ) {
+        let actions = actions
+            .into_iter()
+            .map(|(action, facts)| ("object", action, facts))
+            .collect();
+        let deciding = DecidingRequest::unrecorded(metadata);
+        let (result, asked) =
+            check_on_objects(&deciding, request_warehouse, principal, actions, answers).await;
+        let asked = asked.map(|(questions, principal)| {
+            let questions = questions.into_iter().map(|(_, question)| question);
+            (questions.collect(), principal)
+        });
+        (result, asked)
+    }
+
+    type AskedOnObjects<A> = (Vec<(&'static str, AuthorizerQuestion<A>)>, ActingPrincipal);
+
+    /// Like [`run_access_check`], for actions on several objects, with a log.
+    async fn check_on_objects<A: Send>(
+        deciding: &DecidingRequest<'_>,
+        request_warehouse: Option<WarehouseId>,
+        principal: ActingPrincipal,
+        actions: Vec<(&'static str, A, AccessCheckFacts)>,
+        answers: Vec<AuthorizationDecision>,
+    ) -> (
+        Result<Vec<AuthorizationDecision>, IsAllowedActionError>,
+        Option<AskedOnObjects<A>>,
     ) {
         let mut asked = None;
+        let read: AskedAction<()> =
+            AskedAction::named((), CatalogProjectAction::GetMetadata.action_descriptor());
+        let actions = actions
+            .into_iter()
+            .map(|(object, action, facts)| ActionToDecide {
+                object,
+                action,
+                facts,
+                question: deciding.question(&read.clone().extra(), || {
+                    EntityDescriptor::new(EntityType::Project).field(FIELD_NAME_PROJECT_ID, &object)
+                }),
+            })
+            .collect();
         let result = are_allowed_actions(
-            metadata,
+            deciding,
             request_warehouse,
             principal,
-            "test",
+            ObjectKind {
+                name: "test",
+                id: |object: &&'static str| (*object).to_string(),
+            },
             actions,
             |undecided, principal| {
                 asked = Some((undecided, principal));
@@ -260,6 +432,158 @@ mod tests {
         )
         .await;
         (result, asked)
+    }
+
+    /// One line per logged decision: role, action, object, principal and answer.
+    fn log_lines(log: &DecisionLog) -> Vec<String> {
+        log.take()
+            .into_iter()
+            .map(|logged| {
+                let decision = logged.decision;
+                let principal = decision
+                    .for_principal
+                    .map(|principal| format!("{principal:?}"));
+                format!(
+                    "{:?} {} {} other={} allowed={:?}",
+                    logged.role,
+                    decision.action.action_name,
+                    decision.entity.fields[0].value,
+                    principal.is_some(),
+                    decision.allowed,
+                )
+            })
+            .collect()
+    }
+
+    /// The right to inspect permissions on each object is asked once, before the actions, in
+    /// the same call. An instance admin is asked for it too.
+    #[tokio::test]
+    async fn test_a_question_about_another_principal_asks_for_the_right_to_inspect() {
+        let facts = AccessCheckFacts::CONTROL_PLANE;
+        for metadata in [
+            RequestMetadata::test_user(caller()),
+            RequestMetadata::test_instance_admin(caller()),
+        ] {
+            let log = Arc::new(DecisionLog::default());
+            let deciding = DecidingRequest::logged(&metadata, log.clone());
+            let (result, asked) = check_on_objects(
+                &deciding,
+                None,
+                ActingPrincipal::for_user(Some(&other_user())),
+                vec![("a", 1, facts), ("b", 2, facts), ("a", 3, facts)],
+                vec![
+                    allow(),
+                    allow(),
+                    allow(),
+                    AuthorizationDecision::deny(),
+                    allow(),
+                ],
+            )
+            .await;
+
+            assert_eq!(result.unwrap(), vec![true, false, true]);
+            assert_eq!(
+                asked.map(|(questions, _)| questions),
+                Some(vec![
+                    ("a", AuthorizerQuestion::InspectPermissions),
+                    ("b", AuthorizerQuestion::InspectPermissions),
+                    ("a", AuthorizerQuestion::Action(1)),
+                    ("b", AuthorizerQuestion::Action(2)),
+                    ("a", AuthorizerQuestion::Action(3)),
+                ])
+            );
+            assert_eq!(
+                log_lines(&log),
+                [
+                    "Requested introspect_permissions a other=true allowed=Some(true)",
+                    "Requested introspect_permissions b other=true allowed=Some(true)",
+                    "Extra get_metadata a other=true allowed=Some(true)",
+                    "Extra get_metadata b other=true allowed=Some(false)",
+                    "Extra get_metadata a other=true allowed=Some(true)",
+                ]
+            );
+        }
+    }
+
+    /// Without the right on one object the whole question is refused, and no answer about the
+    /// other principal is returned or logged.
+    #[tokio::test]
+    async fn test_without_the_right_to_inspect_no_answer_is_given() {
+        let facts = AccessCheckFacts::CONTROL_PLANE;
+        let metadata = RequestMetadata::test_user(caller());
+        let log = Arc::new(DecisionLog::default());
+        let deciding = DecidingRequest::logged(&metadata, log.clone());
+        let (result, _) = check_on_objects(
+            &deciding,
+            None,
+            ActingPrincipal::for_user(Some(&other_user())),
+            vec![("a", (), facts), ("b", (), facts)],
+            vec![allow(), AuthorizationDecision::deny(), allow(), allow()],
+        )
+        .await;
+
+        let Err(IsAllowedActionError::CannotInspectPermissions(refusal)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert_eq!(refusal, CannotInspectPermissions::new("test", &"b"));
+        assert_eq!(
+            log_lines(&log),
+            [
+                "Requested introspect_permissions a other=true allowed=Some(true)",
+                "Requested introspect_permissions b other=true allowed=Some(false)",
+                "Extra get_metadata a other=true allowed=None",
+                "Extra get_metadata b other=true allowed=None",
+            ]
+        );
+    }
+
+    /// The owner of a DEFINER view, and the caller's own user, need no right to inspect.
+    #[tokio::test]
+    async fn test_a_view_owner_and_the_caller_need_no_right_to_inspect() {
+        let metadata = RequestMetadata::test_user(caller());
+        for principal in [
+            ActingPrincipal::caller(),
+            ActingPrincipal::for_user(Some(&UserOrRole::User(caller()))),
+            ActingPrincipal::definer_view_owner(other_user()),
+        ] {
+            let (result, asked) = run_access_check(
+                &metadata,
+                None,
+                principal.clone(),
+                vec![("read", AccessCheckFacts::CONTROL_PLANE)],
+                vec![allow()],
+            )
+            .await;
+            assert_eq!(result.unwrap(), vec![true], "principal: {principal:?}");
+            assert_eq!(
+                asked.map(|(questions, _)| questions),
+                Some(vec![AuthorizerQuestion::Action("read")]),
+                "principal: {principal:?}"
+            );
+        }
+    }
+
+    /// A step that logs only inspections drops the decisions its caller lists itself.
+    #[tokio::test]
+    async fn test_a_step_can_log_only_the_inspections() {
+        let metadata = RequestMetadata::test_user(caller());
+        let log = Arc::new(DecisionLog::default());
+        let deciding = DecidingRequest::logged(&metadata, log.clone())
+            .required()
+            .only_inspections();
+        let (result, _) = check_on_objects(
+            &deciding,
+            None,
+            ActingPrincipal::for_user(Some(&other_user())),
+            vec![("a", (), AccessCheckFacts::CONTROL_PLANE)],
+            vec![allow(), allow()],
+        )
+        .await;
+        assert_eq!(result.unwrap(), vec![true]);
+        assert_eq!(
+            log_lines(&log),
+            ["PerObject introspect_permissions a other=true allowed=Some(true)"]
+        );
     }
 
     fn allow() -> AuthorizationDecision {
@@ -299,12 +623,14 @@ mod tests {
             (reads_own_writes(other.clone()), reads_own_writes(other)),
         ];
         for (principal, expected) in cases {
+            // The other user's actions come with the right to inspect permissions.
+            let n_questions = if expected.user.is_some() { 2 } else { 1 };
             let (result, asked) = run_access_check(
                 &metadata,
                 None,
                 principal.clone(),
                 vec![((), AccessCheckFacts::CONTROL_PLANE)],
-                vec![allow()],
+                vec![allow(); n_questions],
             )
             .await;
             assert_eq!(result.unwrap(), vec![true], "principal: {principal:?}");
@@ -412,7 +738,10 @@ mod tests {
         );
         assert_eq!(
             asked.map(|(actions, _)| actions),
-            Some(vec!["read data", "write data"])
+            Some(vec![
+                AuthorizerQuestion::Action("read data"),
+                AuthorizerQuestion::Action("write data"),
+            ])
         );
     }
 

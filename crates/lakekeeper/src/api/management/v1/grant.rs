@@ -11,9 +11,9 @@
 //! 1. **Validate the request** — size, duplicates, and (for writes only) that the
 //!    privilege is in the authorizer's vocabulary. A bad request is a 400 and must
 //!    not be reported as an authorization failure.
-//! 2. **Authorize**, inside the single `Result` handed to `record_authorization_result`, so the
+//! 2. **Authorize**, inside the single `Result` handed to `record_decided`, so the
 //!    audit event records exactly what was checked.
-//! 3. **Write**, after `record_authorization_result` — folding the write into the authorization
+//! 3. **Write**, after `record_decided` — folding the write into the authorization
 //!    result would mislabel a storage failure as a denial.
 //! 4. **Emit** one event per grant that actually changed.
 //!
@@ -65,26 +65,26 @@ use crate::{
         TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
-            ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
+            ActionDescriptor, AskedAction, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
             AuthZGrantActionForbidden, AuthZGrantOps, AuthZProjectOps, AuthZServerOps,
             AuthZTableOps, AuthZTagActionForbidden, AuthZTagOps, AuthZViewOps,
             AuthorizationDecision, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
-            CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp, GrantResource,
-            GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor, RequestedGrantTarget,
-            RequestedSubtreeRoot, RequireTagActionError, ResourceType,
+            CatalogWarehouseAction, EventAction, GrantAuthorityCheck, GrantFilter, GrantOp,
+            GrantResource, GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor,
+            RequestedGrantTarget, RequestedSubtreeRoot, RequireTagActionError, ResourceType,
             RoleAssignee as AuthzRoleAssignee, RootLevelGrants, SubtreeGrantFilter,
             SubtreeGrantPrincipal, SubtreeGrantPrivileges, SubtreeGrantRoot, SubtreeGrantScope,
             SubtreePrivilegeNames, SubtreeResourceTypes, UserOrRole as AuthzUserOrRole,
-            UserOrRoleId,
+            UserOrRoleId, is_another_principal,
         },
         events::{
-            APIEventContext, GrantsChangedEvent,
+            APIEventContext, GrantsChangedEvent, RefusedGrant,
             backends::audit::SubjectRecord,
             context::{
                 APIEventActions, ActionContextKey, HandlerContextKey, IntrospectPermissions,
-                ManagementAction,
+                ManagementAction, ResolutionState, UserProvidedEntity,
             },
         },
         requested_objects::{
@@ -1071,14 +1071,17 @@ fn refused_privileges<'a>(
 /// Check grant authority for every entry of the diff, including the deletes: taking a
 /// privilege away is administering it too, so it is asked rather than assumed. Whether an
 /// authorizer answers the two directions alike is its own business.
-async fn require_grant_authority<A: Authorizer>(
+///
+/// The request asks one thing, to apply the diff, so its record has one entry: allowed only if
+/// each part is, with the policies behind that outcome and the parts that were refused.
+async fn require_grant_authority<A: Authorizer, P: UserProvidedEntity, R: ResolutionState>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    event_ctx: &APIEventContext<P, R, ApplyGrants>,
     target: RequestedGrantTarget<'_>,
     resource: &GrantResource,
     request: &ApplyGrantsRequest,
     grantee_roles: &HashMap<RoleId, ArcRole>,
-) -> std::result::Result<(), AuthZError> {
+) -> Result<(), AuthZError> {
     // Materialized first so each check can borrow its grantee: the request carries the
     // API principal type, and resolving it allocates.
     let questions = authority_questions(request, grantee_roles);
@@ -1089,30 +1092,51 @@ async fn require_grant_authority<A: Authorizer>(
         })
         .collect();
     let decisions = authorizer
-        .are_allowed_grants(metadata, None, target, &checks)
+        .are_allowed_grants(&event_ctx.deciding(), None, target, &checks)
         .await?;
     // Every refused privilege is named, matching the validation errors above: one round
     // trip should surface everything the caller must remove.
     let refused = refused_privileges(&questions, &decisions);
-    if !refused.is_empty() {
-        return Err(AuthZGrantActionForbidden::new(resource, refused).into());
-    }
-    Ok(())
+    let refused_grants: Vec<_> = request
+        .writes
+        .iter()
+        .chain(&request.deletes)
+        .zip(&questions)
+        .zip(&decisions)
+        .filter(|(_, decision)| !decision.allowed)
+        .map(|((entry, (_, _, operation)), _)| RefusedGrant {
+            operation: *operation,
+            privilege: entry.privilege.clone(),
+            principal: UserOrRoleId::from(&entry.principal),
+        })
+        .collect();
+    let result = if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(AuthZGrantActionForbidden::new(resource, refused).into())
+    };
+    let whole_diff = decisions
+        .into_iter()
+        .reduce(AuthorizationDecision::and)
+        .unwrap_or_else(AuthorizationDecision::allow);
+    event_ctx.log_grant_diff(&whole_diff, &refused_grants);
+    result
 }
 
 /// The vocabulary entries the principal may administer on `target`.
 ///
 /// One batch call, so eight or nine privileges cost one round trip to the authorizer.
 ///
-/// Answering for another principal discloses that principal's access. The authorizer
-/// gates that itself, as it does for the action-check endpoints, so one question is
-/// decided by one action wherever it is asked.
-async fn allowed_privileges<A: Authorizer>(
+/// Answering for another principal discloses that principal's access. The check decides
+/// whether the caller may know it, and logs that decision as the requested one.
+///
+/// Each privilege has an entry of its own that only shapes the answer: nothing is granted here.
+async fn allowed_privileges<A: Authorizer, P: UserProvidedEntity, R: ResolutionState>(
     authorizer: &A,
-    request_metadata: &RequestMetadata,
+    event_ctx: &APIEventContext<P, R, IntrospectPermissions>,
     for_user: Option<AuthzUserOrRole>,
     target: RequestedGrantTarget<'_>,
-) -> std::result::Result<Vec<GrantablePrivilege>, AuthZError> {
+) -> Result<Vec<GrantablePrivilege>, AuthZError> {
     let vocabulary = authorizer.grantable_privileges(target.resource_type());
     // Asks about granting, with no grantee: may the subject hand each privilege out here
     // at all? Advisory - the apply path asks again per entry, naming grantee and
@@ -1123,16 +1147,38 @@ async fn allowed_privileges<A: Authorizer>(
         .map(|privilege| GrantAuthorityCheck::grantable(privilege.name.as_str()))
         .collect();
     let decisions = authorizer
-        .are_allowed_grants(request_metadata, for_user.as_ref(), target, &checks)
+        .are_allowed_grants(&event_ctx.deciding(), for_user.as_ref(), target, &checks)
         .await?;
-    Ok(vocabulary
+    let about = for_user
+        .as_ref()
+        .filter(|user| is_another_principal(&event_ctx.deciding(), Some(user)))
+        .map(UserOrRoleId::from);
+    if vocabulary.is_empty() && about.is_none() {
+        // This authorizer has no privileges to grant.
+        event_ctx.log_requested(Some(&AuthorizationDecision::same_answer_for_everyone()));
+    }
+    let privileges = vocabulary
         .iter()
-        .zip(decisions)
+        .zip(&decisions)
         .map(|(privilege, decision)| GrantablePrivilege {
             privilege,
             allowed: decision.allowed,
         })
-        .collect())
+        .collect();
+    let answers = vocabulary
+        .iter()
+        .zip(decisions)
+        .map(|(privilege, decision)| (granting(&privilege.name), decision));
+    event_ctx.log_extra_answers(about.as_ref(), answers);
+    Ok(privileges)
+}
+
+/// The action of granting `privilege`, as a record names it.
+pub(crate) fn granting(privilege: &str) -> ActionDescriptor {
+    ActionDescriptor::builder()
+        .action_name(ManagementAction::ApplyGrants.as_wire())
+        .context(ActionContextKey::Privileges(vec![privilege.to_string()]))
+        .build()
 }
 
 fn to_specs(entries: &[GrantEntry], resource: &GrantResource) -> Vec<GrantSpec> {
@@ -1148,7 +1194,7 @@ fn to_specs(entries: &[GrantEntry], resource: &GrantResource) -> Vec<GrantSpec> 
 
 /// Persist the diff and emit one event per grant that actually changed.
 ///
-/// Runs after `record_authorization_result`: a storage failure here is a storage failure, not a
+/// Runs after `record_decided`: a storage failure here is a storage failure, not a
 /// denial.
 async fn apply_and_emit<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
@@ -1388,7 +1434,7 @@ async fn list_subtree_and_render<A: Authorizer, C: CatalogStore>(
 /// its `grant_revoked` record is the only remaining evidence that the access ever
 /// existed, and a summary cannot answer when a given principal lost a given privilege.
 ///
-/// Runs after `record_authorization_result` and after the transaction commits, like every other
+/// Runs after `record_decided` and after the transaction commits, like every other
 /// grant write: emitting before the commit would record removals a rollback then undid.
 async fn revoke_and_emit<C: CatalogStore>(
     catalog_state: C::State,
@@ -1761,8 +1807,8 @@ impl RevokeSubtreeGrants {
     }
 }
 
-impl APIEventActions for RevokeSubtreeGrants {
-    fn event_actions(&self) -> Vec<ActionDescriptor> {
+impl EventAction for RevokeSubtreeGrants {
+    fn action_descriptor(&self) -> ActionDescriptor {
         let mut descriptor = ActionDescriptor::builder()
             .action_name(ManagementAction::RevokeSubtreeGrants.as_wire())
             .contexts(self.scope.context())
@@ -1772,7 +1818,7 @@ impl APIEventActions for RevokeSubtreeGrants {
             descriptor =
                 descriptor.context(ActionContextKey::CreatedBefore(created_before.clone()));
         }
-        vec![descriptor.build()]
+        descriptor.build()
     }
 }
 
@@ -1829,7 +1875,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             let warehouse = resolve_warehouse_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -1839,12 +1885,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
+                .require_warehouse_action(&event_ctx.deciding(), warehouse, required)
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -1893,7 +1939,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             namespace_id,
             required.clone(),
         );
-        let authz_result = async {
+        let result = async {
             let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -1903,7 +1949,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
+                .require_namespace_action(&event_ctx.deciding(), namespace, required)
                 .await?;
             require_known_principal::<C>(
                 &project_id,
@@ -1914,7 +1960,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(result)?;
         require_bounded_subtree::<C>(warehouse_id, namespace_id, catalog_state.clone()).await?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
@@ -1952,7 +1998,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // Active only, unlike the warehouse's own grant listing. Deactivating a warehouse
         // is documented to hide its children's grants, and a listing that walks every
         // child would surface exactly those.
-        let authz_result = async {
+        let result = async {
             let warehouse = resolve_warehouse_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -1962,7 +2008,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
+                .require_warehouse_action(&event_ctx.deciding(), warehouse, required)
                 .await?;
             require_known_principal::<C>(
                 &project_id,
@@ -1973,7 +2019,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(result)?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
     }
@@ -2008,7 +2054,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             namespace_id,
             RevokeSubtreeGrants::of(&request, &scope),
         );
-        let authz_result = async {
+        let result = async {
             // Presence, then the root's subtree actions. Both before anything else, so a
             // root the caller may not reach is a 404 rather than a query, and neither the
             // refusal nor the work done to reach it reports what the subtree holds.
@@ -2022,9 +2068,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             authorizer
                 .require_subtree_revoke(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     RequestedSubtreeRoot::Namespace(namespace),
                     &scope,
+                    event_ctx.action().action_descriptor(),
                 )
                 .await?;
             require_known_principal::<C>(
@@ -2046,7 +2093,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_decided(result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2089,7 +2136,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
             RevokeSubtreeGrants::of(&request, &scope),
         );
-        let authz_result = async {
+        let result = async {
             // Presence, then the root's subtree actions; see the namespace-rooted twin. As
             // `apply_warehouse_grants` resolves it: inactive included, because stripping
             // access from a deactivated warehouse is the point of the operation, and
@@ -2105,9 +2152,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             authorizer
                 .require_subtree_revoke(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     RequestedSubtreeRoot::Warehouse(warehouse),
                     &scope,
+                    event_ctx.action().action_descriptor(),
                 )
                 .await?;
             require_known_principal::<C>(
@@ -2126,7 +2174,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_decided(result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2192,11 +2240,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // the check actually required.
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = authorizer
-            .require_project_action(event_ctx.request_metadata(), &project_id, required)
+        let decided = authorizer
+            .require_project_action(&event_ctx.deciding(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(decided)?;
 
         let filter = GrantFilter::ByPrincipal {
             principal,
@@ -2237,23 +2285,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
-            // The server has no can-see action — every caller reaches it — so a
-            // self-read checks nothing, as on the project-scoped listing.
-            if is_self {
-                return Ok(());
-            }
-            authorizer
-                .require_server_action(
-                    event_ctx.request_metadata(),
-                    None,
-                    CatalogServerAction::ReadGrants,
-                )
-                .await
-                .map_err(AuthZError::from)
-        }
-        .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        // The server has no can-see action — every caller reaches it — so a self-read checks
+        // nothing.
+        let event_ctx = if is_self {
+            event_ctx.record_allowed_by_rule()
+        } else {
+            let action = CatalogServerAction::ReadGrants;
+            let decided = authorizer
+                .require_server_action(&event_ctx.deciding(), None, action)
+                .await;
+            event_ctx.record_decided(decided)?.0
+        };
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2289,16 +2331,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
             authorizer.server_id(),
         );
-        let authz_result = require_grant_authority(
+        let decided = require_grant_authority(
             &authorizer,
-            event_ctx.request_metadata(),
+            &event_ctx,
             RequestedGrantTarget::Server,
             &resource,
             &request,
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(decided)?;
 
         apply_and_emit::<A, C>(
             &authorizer,
@@ -2337,11 +2379,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = authorizer
-            .require_project_action(event_ctx.request_metadata(), &project_id, required)
+        let decided = authorizer
+            .require_project_action(&event_ctx.deciding(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(decided)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2376,16 +2418,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             (*project_id).clone(),
             ApplyGrants::of(&request),
         );
-        let authz_result = require_grant_authority(
+        let decided = require_grant_authority(
             &authorizer,
-            event_ctx.request_metadata(),
+            &event_ctx,
             RequestedGrantTarget::Project(&project_id),
             &resource,
             &request,
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(decided)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2432,7 +2474,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2442,12 +2484,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
+                .require_namespace_action(&event_ctx.deciding(), namespace, required)
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2494,7 +2536,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             namespace_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             // Presence only, as at every other level.
             let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
@@ -2506,7 +2548,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::Namespace(namespace),
                 &resource,
                 &request,
@@ -2515,7 +2557,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2560,7 +2602,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             // Fetched within the request's project, so a definition in another
             // project is simply absent — no separate cross-project check needed.
             let definition =
@@ -2572,19 +2614,35 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // explicitly, matching `require_*_action` elsewhere — including its rule
             // that the grant-read action doubles as visibility. One batched call: on
             // the self path `required` is `Read`, so the pair decides everything.
-            let [can_see, required_ok, read_grants] = authorizer
-                .are_allowed_tag_actions_arr(
-                    event_ctx.request_metadata(),
+            let deciding = event_ctx.deciding();
+            let read = AskedAction::from(CatalogTagAction::Read);
+            let read_grants = AskedAction::from(CatalogTagAction::ReadGrants);
+            let (read, read_grants) = if is_self {
+                (read, read_grants.required())
+            } else {
+                (read.required(), read_grants)
+            };
+            let decisions = authorizer
+                .are_allowed_tag_actions_vec(
+                    &deciding,
                     None,
                     &[
-                        (&definition, CatalogTagAction::Read),
-                        (&definition, required.clone()),
-                        (&definition, CatalogTagAction::ReadGrants),
+                        (&definition, read.clone()),
+                        (&definition, read_grants.clone()),
                     ],
                 )
-                .await?
-                .into_inner();
-            if read_grants || (can_see && required_ok) {
+                .await?;
+            let mut decisions = decisions.into_allowed().into_iter();
+            let mut next = || decisions.next().unwrap_or(false);
+            let (can_see, can_read_grants) = (next(), next());
+            let allowed = can_read_grants || (is_self && can_see);
+            // Either answer can stand in for the other, which then has no effect.
+            if is_self && can_see {
+                deciding.had_no_effect_where(|logged| logged.action == *read_grants.recorded_as());
+            } else if allowed && !can_see {
+                deciding.had_no_effect_where(|logged| logged.action == *read.recorded_as());
+            }
+            if allowed {
                 return Ok::<(), AuthZError>(());
             }
             if can_see {
@@ -2600,7 +2658,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2636,13 +2694,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             tag_definition_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             let definition =
                 C::get_tag_definition(&project_id, tag_definition_id, catalog_state.clone()).await;
             let definition = authorizer.require_tag_presence(tag_definition_id, definition)?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::Tag(&definition),
                 &resource,
                 &request,
@@ -2651,7 +2709,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2698,7 +2756,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             let table = resolve_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2709,12 +2767,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_table_action(event_ctx.request_metadata(), table, required)
+                .require_table_action(&event_ctx.deciding(), table, required)
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2761,7 +2819,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             table_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             // Presence only, as at every other level: grant authority is its own
             // right, so requiring a table action too would be a second, wrong gate.
             let table = resolve_table_by_id_in_project(
@@ -2775,7 +2833,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::Table(table),
                 &resource,
                 &request,
@@ -2784,7 +2842,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2831,7 +2889,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             let view = resolve_view_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2842,12 +2900,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_view_action(event_ctx.request_metadata(), view, required)
+                .require_view_action(&event_ctx.deciding(), view, required)
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2894,7 +2952,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             view_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             let view = resolve_view_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2906,7 +2964,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::View(view),
                 &resource,
                 &request,
@@ -2915,7 +2973,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2962,7 +3020,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let authz_result = async {
+        let result = async {
             let generic_table = resolve_generic_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2973,12 +3031,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             authorizer
-                .require_generic_table_action(event_ctx.request_metadata(), generic_table, required)
+                .require_generic_table_action(&event_ctx.deciding(), generic_table, required)
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -3025,7 +3083,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             generic_table_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             let generic_table = resolve_generic_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3037,7 +3095,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::GenericTable(generic_table),
                 &resource,
                 &request,
@@ -3046,7 +3104,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3090,7 +3148,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
             ApplyGrants::of(&request),
         );
-        let authz_result = async {
+        let result = async {
             // Presence only, deliberately: grant authority is independent of visibility.
             // `security_admin` holds `manage_grants` on every warehouse in its project
             // without holding `describe`, so requiring a can-see action here would lock
@@ -3107,7 +3165,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await?;
             require_grant_authority(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 RequestedGrantTarget::Warehouse(warehouse),
                 &resource,
                 &request,
@@ -3116,7 +3174,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3153,19 +3211,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Server,
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3190,19 +3247,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Project(&project_id),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3228,8 +3284,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             // Presence only, as on the apply path: grant authority is its own right.
             let warehouse = resolve_warehouse_in_project(
                 &context.v1_state,
@@ -3242,14 +3297,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Warehouse(warehouse),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3277,8 +3332,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3290,14 +3344,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Namespace(namespace),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3325,8 +3379,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let table = resolve_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3339,14 +3392,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Table(table),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3374,8 +3427,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let view = resolve_view_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3388,14 +3440,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::View(view),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3423,8 +3475,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let generic_table = resolve_generic_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3437,14 +3488,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::GenericTable(generic_table),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3470,22 +3521,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
-
-        let authz_result = async {
+        let result = async {
             let definition =
                 C::get_tag_definition(&project_id, tag_definition_id, catalog_state.clone()).await;
             let definition = authorizer.require_tag_presence(tag_definition_id, definition)?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
             allowed_privileges(
                 &authorizer,
-                event_ctx.request_metadata(),
+                &event_ctx,
                 for_user,
                 RequestedGrantTarget::Tag(&definition),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_decided(result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3965,23 +4015,37 @@ mod tests {
         assert_eq!(context["deletes"], "1");
     }
 
+    /// Asks the write gate about `request` on `target`.
+    async fn ask_write_gate(
+        authorizer: &impl Authorizer,
+        target: RequestedGrantTarget<'_>,
+        resource: &GrantResource,
+        request: &ApplyGrantsRequest,
+    ) -> Result<(), AuthZError> {
+        let event_ctx = APIEventContext::for_server(
+            Arc::new(RequestMetadataTestBuilder::builder().build()),
+            crate::service::events::EventDispatcher::new(Vec::new()),
+            ApplyGrants::of(request),
+            authorizer.server_id(),
+        );
+        let no_roles = HashMap::new();
+        require_grant_authority(authorizer, &event_ctx, target, resource, request, &no_roles).await
+    }
+
     #[tokio::test]
     async fn a_denied_privilege_makes_the_write_gate_forbid() {
         // The gate every apply handler funnels through. `HidingAuthorizer` opts out of
         // the grant surface, so `are_allowed_grants` takes the fail-closed default.
         let authorizer = HidingAuthorizer::new();
-        let metadata = RequestMetadataTestBuilder::builder().build();
         let warehouse = crate::service::ResolvedWarehouse::new_random();
 
-        let err = require_grant_authority(
+        let err = ask_write_gate(
             &authorizer,
-            &metadata,
             RequestedGrantTarget::Warehouse(
                 WarehouseDecisionScope::new_for_tests(Arc::new(warehouse.clone())).into(),
             ),
             &GrantResource::Warehouse(warehouse.warehouse_id),
             &write_request(&["get_metadata"]),
-            &HashMap::new(),
         )
         .await
         .expect_err("a deny-all authorizer must not confer grant authority");
@@ -4001,15 +4065,12 @@ mod tests {
         // that was actually refused, in request order, so one round trip surfaces
         // everything the caller must remove — matching the validation errors.
         let authorizer = HidingAuthorizer::new();
-        let metadata = RequestMetadataTestBuilder::builder().build();
 
-        let err = require_grant_authority(
+        let err = ask_write_gate(
             &authorizer,
-            &metadata,
             RequestedGrantTarget::Server,
             &GrantResource::Server,
             &write_request(&["provision_users", "list_users"]),
-            &HashMap::new(),
         )
         .await
         .expect_err("a deny-all authorizer must not confer grant authority")
@@ -4076,19 +4137,16 @@ mod tests {
     #[tokio::test]
     async fn the_gate_asks_with_the_direction_each_entry_moves() {
         let authorizer = HidingAuthorizer::new().with_grant_authority(&[GrantOp::Revoke]);
-        let metadata = RequestMetadataTestBuilder::builder().build();
         let request = ApplyGrantsRequest {
             writes: vec![entry("select", alice())],
             deletes: vec![entry("modify", alice())],
         };
 
-        let err = require_grant_authority(
+        let err = ask_write_gate(
             &authorizer,
-            &metadata,
             RequestedGrantTarget::Server,
             &GrantResource::Server,
             &request,
-            &HashMap::new(),
         )
         .await
         .expect_err("granting is not this authorizer's to allow")
@@ -4145,12 +4203,10 @@ mod tests {
         // The gate asks per pair, but the message speaks about privileges: one name
         // refused for two principals is named once, and still in request order.
         let authorizer = HidingAuthorizer::new();
-        let metadata = RequestMetadataTestBuilder::builder().build();
         let role = UserOrRole::Role(RoleAssignee::from_role(RoleId::new_random()));
 
-        let err = require_grant_authority(
+        let err = ask_write_gate(
             &authorizer,
-            &metadata,
             RequestedGrantTarget::Server,
             &GrantResource::Server,
             &ApplyGrantsRequest {
@@ -4161,7 +4217,6 @@ mod tests {
                 ],
                 deletes: Vec::new(),
             },
-            &HashMap::new(),
         )
         .await
         .expect_err("a deny-all authorizer must not confer grant authority")
@@ -4177,18 +4232,15 @@ mod tests {
     async fn the_write_gate_passes_when_every_privilege_is_allowed() {
         // The control case: the same gate, the same request, an allow-all authorizer.
         let authorizer = AllowAllAuthorizer::default();
-        let metadata = RequestMetadataTestBuilder::builder().build();
         let warehouse = crate::service::ResolvedWarehouse::new_random();
 
-        require_grant_authority(
+        ask_write_gate(
             &authorizer,
-            &metadata,
             RequestedGrantTarget::Warehouse(
                 WarehouseDecisionScope::new_for_tests(Arc::new(warehouse.clone())).into(),
             ),
             &GrantResource::Warehouse(warehouse.warehouse_id),
             &write_request(&["get_metadata", "list_namespaces"]),
-            &HashMap::new(),
         )
         .await
         .expect("allow-all confers grant authority on every privilege");

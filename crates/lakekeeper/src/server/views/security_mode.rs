@@ -15,13 +15,13 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
     config::TRINO_OWNER_PROPERTY,
-    request_metadata::{ArcRequestMetadata, RequestMetadata},
+    request_metadata::ArcRequestMetadata,
     server::tables::authorize_load::definer_owner_user_id,
     service::{
         UserId,
         authz::{
-            Authorizer, AuthzBadRequest, CatalogViewAction, RequireViewActionError, UserOrRole,
-            UserOrRoleId, may_change_security_mode,
+            Authorizer, AuthzBadRequest, CatalogViewAction, DecidingRequest,
+            RequireViewActionError, UserOrRole, UserOrRoleId, may_change_security_mode,
         },
         events::{
             APIEventContext, EventDispatcher,
@@ -85,7 +85,8 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
     let request_metadata = records.request_metadata.as_ref();
 
     let sender = request_metadata.user_id().cloned();
-    let decision = is_allowed(authorizer, request_metadata, target, None)
+    let record = records.record(None);
+    let decision = is_allowed(authorizer, &record.deciding(), target, None)
         .await
         .and_then(|allowed| {
             refuse_unless(
@@ -95,7 +96,7 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
                 RefusedIdentity::Sender(sender),
             )
         });
-    records.record(None).record_authorization_result(decision)?;
+    record.record_decided(decision)?;
 
     let token_idp_id = request_metadata
         .authentication()
@@ -108,31 +109,23 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
         if !checked_owners.insert(owner) {
             continue;
         }
-        let (for_principal, decision) = match definer_owner_user_id(token_idp_id, owner) {
-            Ok(user) => {
-                let decision = is_allowed(
-                    authorizer,
-                    request_metadata,
-                    target,
-                    Some(&UserOrRole::User(user.clone())),
-                )
-                .await
-                .and_then(|allowed| {
-                    refuse_unless(
-                        allowed,
-                        property,
-                        switch,
-                        RefusedIdentity::NewOwner(user.clone()),
-                    )
-                });
-                (Some(UserOrRoleId::User(user)), decision)
-            }
+        let user = definer_owner_user_id(token_idp_id, owner);
+        let record = records.record(user.as_ref().ok().cloned().map(UserOrRoleId::User));
+        let decision = match user {
+            Ok(user) => is_allowed(
+                authorizer,
+                &record.deciding(),
+                target,
+                Some(&UserOrRole::User(user.clone())),
+            )
+            .await
+            .and_then(|allowed| {
+                refuse_unless(allowed, property, switch, RefusedIdentity::NewOwner(user))
+            }),
             // An owner that names no valid user may not switch the mode.
-            Err(e) => (None, Err(e.into())),
+            Err(e) => Err(e.into()),
         };
-        records
-            .record(for_principal)
-            .record_authorization_result(decision)?;
+        record.record_decided(decision)?;
     }
     Ok(())
 }
@@ -141,13 +134,13 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
 /// switch the security mode of the view.
 async fn is_allowed<A: Authorizer>(
     authorizer: &A,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     target: &ViewDecisionScope,
     user: Option<&UserOrRole>,
 ) -> Result<bool, ChangeSecurityModeError> {
-    may_change_security_mode(authorizer, request_metadata, target, user)
+    may_change_security_mode(authorizer, deciding, target, user)
         .await
-        .map_err(|e| RequireViewActionError::from(e).into())
+        .map_err(ChangeSecurityModeError::from)
 }
 
 fn refuse_unless(

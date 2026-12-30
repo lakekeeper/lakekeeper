@@ -4339,7 +4339,7 @@ async fn test_register_table_returns_not_found_to_a_caller_who_cannot_see_the_ta
     use lakekeeper::service::events::{
         AuthorizationFailureReason, EventListener, context::EntityType,
     };
-    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
 
     let (ctx, authz, ns_params, existing_location, _) = register_table_setup(pool).await;
     let prefix = ns_params.prefix.clone().unwrap();
@@ -4387,17 +4387,21 @@ async fn test_register_table_returns_not_found_to_a_caller_who_cannot_see_the_ta
         listener.failure_reasons(),
         vec![AuthorizationFailureReason::CannotSeeResource]
     );
-    assert_eq!(
-        listener.recorded_actions().1,
-        vec![vec![RecordedAction {
-            action_name: "get_metadata".to_string(),
-            context: vec![],
-        }]]
-    );
+    // Both records name the same action on the namespace.
+    let (allowed, refused) = listener.recorded_actions();
+    assert_eq!(refused.last(), allowed.last());
+    assert_eq!(refused[0][0].action_name, "create_table");
     assert_eq!(
         listener.failed_entity_types(),
-        vec![vec![EntityType::Table]]
+        vec![vec![EntityType::Namespace]]
     );
+    // What the caller may do with the data had no effect.
+    let (_, refused) = listener.recorded_authorizations();
+    let entries: Vec<_> = refused[0]
+        .iter()
+        .map(|entry| (entry.action.action_name.to_string(), entry.allowed))
+        .collect();
+    assert_eq!(entries, [("get_metadata".to_string(), Some(false))]);
 
     let load_err = CatalogServer::load_table(
         TableParameters {
@@ -4415,10 +4419,10 @@ async fn test_register_table_returns_not_found_to_a_caller_who_cannot_see_the_ta
     assert_eq!(load_err.error.message, err.error.message);
 }
 
-/// A register that is refused once the table is created names the table as the request does,
-/// also when the request spells the namespace differently from how it is stored.
+/// A register that is refused once the table is created names the namespace as the request does,
+/// also when the request spells it differently from how it is stored.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_register_table_names_the_refused_table_as_the_request_does(pool: PgPool) {
+async fn test_register_table_names_the_namespace_as_the_request_does(pool: PgPool) {
     use lakekeeper::service::events::{EventListener, context::EntityField};
     use lakekeeper_integration_tests::CapturingAuthzListener;
 
@@ -4465,7 +4469,6 @@ async fn test_register_table_names_the_refused_table_as_the_request_does(pool: P
         vec![vec![vec![
             (EntityField::WarehouseId, prefix.as_str().to_string()),
             (EntityField::Namespace, "REG_NS".to_string()),
-            (EntityField::Table, "Adopted".to_string()),
         ]]]
     );
 }
@@ -4789,7 +4792,7 @@ async fn test_create_table_whose_storage_decision_fails_keeps_the_table(pool: Pg
     use lakekeeper::service::events::{
         AuthorizationFailureReason, EventListener, context::EntityType,
     };
-    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
 
     let authz = HidingAuthorizer::new();
     let (ctx, _, ns_params, _) = table_test_setup_with(pool, authz.clone()).await;
@@ -4844,16 +4847,13 @@ async fn test_create_table_whose_storage_decision_fails_keeps_the_table(pool: Pg
         listener.failure_reasons(),
         vec![AuthorizationFailureReason::InternalAuthorizationError]
     );
-    assert_eq!(
-        listener.recorded_actions().1,
-        vec![vec![RecordedAction {
-            action_name: "get_metadata".to_string(),
-            context: vec![],
-        }]]
-    );
+    // Both records name the same action on the namespace.
+    let (allowed, refused) = listener.recorded_actions();
+    assert_eq!(refused.last(), allowed.last());
+    assert_eq!(refused[0][0].action_name, "create_table");
     assert_eq!(
         listener.failed_entity_types(),
-        vec![vec![EntityType::Table]]
+        vec![vec![EntityType::Namespace]]
     );
 }
 

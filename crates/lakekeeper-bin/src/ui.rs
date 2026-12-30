@@ -11,7 +11,7 @@ use lakekeeper::{
         routing::get,
     },
     determine_forwarded_prefix,
-    request_tracing::{MakeRequestUuid7, RestMakeSpan},
+    request_tracing::{MakeRequestUuid7, RestMakeSpan, limit_request_id},
     tower,
     tower_http::{
         ServiceBuilderExt,
@@ -316,6 +316,7 @@ pub(crate) fn get_ui_router() -> Router {
         .route("/ui/{*file}", get(index_handler))
         .layer(
             tower::ServiceBuilder::new()
+                .map_request(limit_request_id)
                 .set_x_request_id(MakeRequestUuid7)
                 .layer(SetSensitiveHeadersLayer::new([
                     axum::http::header::AUTHORIZATION,

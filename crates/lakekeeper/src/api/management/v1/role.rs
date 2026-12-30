@@ -507,10 +507,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         // The provider guard is decided with the action, so a refused provider is
         // recorded as the request's one denial.
-        let authz_result: Result<(), AuthZError> = async {
+        let result: Result<(), AuthZError> = async {
             authorizer
                 .require_project_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     &project_id,
                     event_ctx.action().clone(),
                 )
@@ -521,7 +521,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_create_role::<A, C>(
@@ -557,7 +557,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_list_roles::<A, C>(authorizer, catalog_state, &event_ctx, query).await;
-        let (_event_ctx, roles) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, roles) = event_ctx.record_decided(authz_result)?;
         Ok(roles.into())
     }
 
@@ -575,7 +575,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
 
         let role = C::get_role_by_id_cache_aware(
-            &event_ctx.request_metadata().require_project_id(None)?,
+            &event_ctx.deciding().require_project_id(None)?,
             role_id,
             CachePolicy::Skip,
             context.v1_state.catalog,
@@ -583,10 +583,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await;
 
         let authz_result = authorizer
-            .require_role_action(event_ctx.request_metadata(), role, CatalogRoleAction::Read)
+            .require_role_action(&event_ctx.deciding(), role, CatalogRoleAction::Read)
             .await;
 
-        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_decided(authz_result)?;
         let event_ctx = event_ctx.resolve(role);
 
         Ok((**event_ctx.resolved()).clone().into())
@@ -608,7 +608,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_get_role_metadata::<A, C>(authorizer, catalog_state, &event_ctx).await;
-        let (event_ctx, role_metadata) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role_metadata) = event_ctx.record_decided(authz_result)?;
         let event_ctx = event_ctx.resolve(role_metadata);
         Ok(event_ctx.resolved().clone())
     }
@@ -631,7 +631,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_search_role::<A, C>(authorizer, catalog_state, &event_ctx, request).await;
-        let (_event_ctx, response) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, response) = event_ctx.record_decided(authz_result)?;
         Ok(response.into())
     }
 
@@ -661,7 +661,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &project_id,
         )
         .await;
-        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_decided(authz_result)?;
 
         // -------------------- Business Logic --------------------
         apply_delete_role::<A, C>(
@@ -709,7 +709,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result =
             check_role_action::<A, C>(&authorizer, catalog_state.clone(), &event_ctx, &project_id)
                 .await;
-        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_decided(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_update_role::<C>(catalog_state, &project_id, &role, request)
@@ -751,7 +751,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &request.provider_id,
         )
         .await;
-        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_decided(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_update_role_source_system::<C>(catalog_state, &project_id, &role, request)
@@ -817,10 +817,9 @@ async fn authorize_list_roles<A: Authorizer, C: CatalogStore>(
     query: ListRolesQuery,
 ) -> Result<crate::service::ListRolesResponse, AuthZError> {
     let project_id = event_ctx.user_provided_entity_arc();
-    let request_metadata = event_ctx.request_metadata();
     let action = event_ctx.action();
     authorizer
-        .require_project_action(request_metadata, &project_id, action.clone())
+        .require_project_action(&event_ctx.deciding(), &project_id, action.clone())
         .await?;
 
     // -------------------- Business Logic --------------------
@@ -853,7 +852,6 @@ async fn authorize_get_role_metadata<A: Authorizer, C: CatalogStore>(
     event_ctx: &APIEventContext<RoleId, Unresolved, CatalogRoleAction>,
 ) -> Result<Arc<RoleMetadata>, AuthZError> {
     let role_id = *event_ctx.user_provided_entity();
-    let request_metadata = event_ctx.request_metadata();
     let action = event_ctx.action();
 
     let role =
@@ -861,7 +859,7 @@ async fn authorize_get_role_metadata<A: Authorizer, C: CatalogStore>(
             .await?;
 
     let role = authorizer
-        .require_role_action(request_metadata, Ok(role), action.clone())
+        .require_role_action(&event_ctx.deciding(), Ok(role), action.clone())
         .await?;
 
     let role_metadata = RoleMetadata {
@@ -883,10 +881,9 @@ async fn authorize_search_role<A: Authorizer, C: CatalogStore>(
     request: SearchRoleRequest,
 ) -> Result<crate::service::SearchRoleResponse, AuthZError> {
     let project_id = event_ctx.user_provided_entity_arc_ref();
-    let request_metadata = event_ctx.request_metadata();
     let action = event_ctx.action();
     authorizer
-        .require_project_action(request_metadata, project_id, action.clone())
+        .require_project_action(&event_ctx.deciding(), project_id, action.clone())
         .await?;
 
     // -------------------- Business Logic --------------------
@@ -915,17 +912,13 @@ async fn authorize_role_action<A: Authorizer, C: CatalogStore>(
     )
     .await;
     let role = authorizer
-        .require_role_action(
-            event_ctx.request_metadata(),
-            role,
-            event_ctx.action().clone(),
-        )
+        .require_role_action(&event_ctx.deciding(), role, event_ctx.action().clone())
         .await?;
 
     // Identity guards belong here, not in the `apply_*` helpers: they are pure
     // reads on the resolved role, and the resource authorizer having allowed the
     // action makes them the decision that refused it. Feeding them through this
-    // one `Result` records exactly one verdict per request — a denial — instead
+    // one decision records exactly one verdict per request — a denial — instead
     // of an "allowed" event followed by an unaudited rejection.
     if role.ident.is_system() {
         return Err(SystemRoleImmutable::new().into());

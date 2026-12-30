@@ -7,7 +7,10 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, GenericTableId, GenericTabularInfo,
         SecretStore, State, TabularId, TabularListFlags, Transaction,
-        authz::{AuthZError, AuthZGenericTableOps, Authorizer, CatalogGenericTableAction},
+        authz::{
+            AuthZError, AuthZGenericTableOps, Authorizer, CatalogGenericTableAction,
+            DecidingRequest,
+        },
         events::APIEventContext,
         requested_objects::resolve_generic_table_by_id,
     },
@@ -41,13 +44,13 @@ where
 
         let authz_result = authorize_set_or_get(
             &state.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse_id,
             generic_table_id,
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, _info) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, _info) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -82,13 +85,13 @@ where
 
         let authz_result = authorize_set_or_get(
             &state.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse_id,
             generic_table_id,
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, info) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, info) = event_ctx.record_decided(authz_result)?;
 
         Ok(ProtectionResponse {
             protected: info.protected,
@@ -99,11 +102,11 @@ where
 
 async fn authorize_set_or_get<A, C, S>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
     action: CatalogGenericTableAction,
-) -> std::result::Result<GenericTabularInfo, AuthZError>
+) -> Result<GenericTabularInfo, AuthZError>
 where
     A: Authorizer + Clone,
     C: CatalogStore,
@@ -119,7 +122,7 @@ where
     .await?;
     let (_warehouse, _namespace, info) = state
         .authz
-        .require_generic_table_action(request_metadata, generic_table, action)
+        .require_generic_table_action(deciding, generic_table, action)
         .await?
         .into_parts();
     Ok(info)

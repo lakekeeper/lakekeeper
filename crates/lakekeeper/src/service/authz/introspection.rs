@@ -6,78 +6,118 @@
 
 use std::future::Future;
 
-use crate::{
-    api::RequestMetadata,
-    service::{
-        GenericTableIdentOrId, GenericTabularInfo, NamespaceIdentOrId, TableIdentOrId, TableInfo,
-        ViewIdentOrId, ViewInfo, WarehouseId,
-        authz::{
-            AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
-            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, Authorizer,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, IsAllowedActionError,
-            UserOrRole,
-            access_check::ActingPrincipal,
-            namespace::are_allowed_actions_on_namespaces,
-            tabular::{GenericTableKind, TableKind, ViewKind, are_allowed_actions_on_scope},
-        },
-        requested_objects::{
-            AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, MissingObject,
-            NamespaceDecisionScope, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
-        },
+use crate::service::{
+    GenericTableIdentOrId, GenericTabularInfo, NamespaceIdentOrId, TableIdentOrId, TableInfo,
+    ViewIdentOrId, ViewInfo, WarehouseId,
+    authz::{
+        AskedAction, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
+        AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthorizationDecision,
+        Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
+        CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, DecidingRequest,
+        EventAction, IsAllowedActionError, UserOrRole,
+        access_check::ActingPrincipal,
+        namespace::{are_allowed_actions_on_namespaces, namespace_entity},
+        tabular::{GenericTableKind, TableKind, ViewKind, decide_actions_on_scope},
+        warehouse::warehouse_entity,
+    },
+    events::context::{
+        EntityDescriptor, UserProvidedGenericTable, UserProvidedTable, UserProvidedView,
+    },
+    requested_objects::{
+        AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, MissingObject,
+        NamespaceDecisionScope, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
     },
 };
 
 /// The decision scope of an object whose actions a principal can introspect.
 pub(crate) trait IntrospectedScope: DecisionScope + Send + Sync {
     /// The actions on the object.
-    type Action: Clone + PartialEq + Send + Sync;
+    type Action: Clone + PartialEq + EventAction + Send + Sync;
 
     /// Every action that an introspection of the object reports, with `authorizer`.
     fn actions<A: Authorizer>(authorizer: &A) -> Vec<Self::Action>;
     /// The action that tells whether the principal can see the object.
     fn can_see() -> Self::Action;
+    /// The object as an entry of a record names it.
+    fn entity(&self) -> EntityDescriptor;
     /// "Not found" for a missing object, or one whose parent is missing.
     fn missing(missing: MissingObject<Self::Requested>) -> AuthZError;
     /// "Not found" for an object the principal cannot see.
     fn hidden(&self) -> AuthZError;
-    /// The authorizer's answer to each of `actions` on the object, for `principal`, or for
+    /// The authorizer's decision on each of `actions` on the object, for `principal`, or for
     /// the caller if `None`, in order.
     fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [Self::Action],
-    ) -> impl Future<Output = Result<Vec<bool>, IsAllowedActionError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Vec<AuthorizationDecision>, IsAllowedActionError>> + Send + 'a;
+}
+
+/// `actions` as an introspection asks them: each answer only shapes the answer of the request.
+pub(crate) fn as_response<A, T: EventAction + Into<A> + Clone>(
+    actions: &[T],
+) -> Vec<AskedAction<A>> {
+    actions
+        .iter()
+        .map(|action| AskedAction::from(action.clone()).extra())
+        .collect()
 }
 
 /// The actions `principal`, or the caller if `None`, may take on the object of `scope`, in
 /// one call of the authorizer. A missing object, and one the principal cannot see, answer
 /// "not found".
-///
-/// # Errors
-/// "Not found" as above, or the authorizer's error.
 pub(crate) async fn allowed_actions<S: IntrospectedScope, A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     scope: AwaitingAuthorization<S>,
     principal: Option<&UserOrRole>,
 ) -> Result<Vec<S::Action>, AuthZError> {
     let scope = scope.open_or(S::missing)?;
     let actions = S::actions(authorizer);
-    let allowed = scope
-        .decide(authorizer, metadata, principal, &actions)
-        .await?;
-    let allowed: Vec<S::Action> = actions
-        .into_iter()
-        .zip(allowed)
-        .filter_map(|(action, allowed)| allowed.then_some(action))
-        .collect();
-    if allowed.contains(&S::can_see()) {
-        Ok(allowed)
-    } else {
-        Err(scope.hidden())
+    let decisions = scope
+        .decide(authorizer, deciding, principal, &actions)
+        .await;
+    Introspection {
+        can_see: Some((S::can_see(), scope.hidden())),
+    }
+    .answered(deciding, actions, decisions)
+}
+
+/// The question which actions a principal may take on one object.
+pub(crate) struct Introspection<Action> {
+    /// The action that tells whether the principal can see the object, with the refusal of one
+    /// it cannot see. `None` for an object every principal can see.
+    pub(crate) can_see: Option<(Action, AuthZError)>,
+}
+
+impl<Action: PartialEq + EventAction> Introspection<Action> {
+    /// The allowed ones of `actions`, from their `decisions`, in order.
+    ///
+    /// Each action is logged with its answer by the check that decided it. A refused "can see"
+    /// refuses the request.
+    pub(crate) fn answered(
+        self,
+        deciding: &DecidingRequest<'_>,
+        actions: Vec<Action>,
+        decisions: Result<Vec<AuthorizationDecision>, IsAllowedActionError>,
+    ) -> Result<Vec<Action>, AuthZError> {
+        let allowed: Vec<Action> = actions
+            .into_iter()
+            .zip(decisions?)
+            .filter_map(|(action, decision)| decision.allowed.then_some(action))
+            .collect();
+        match self.can_see {
+            Some((can_see, hidden)) if !allowed.contains(&can_see) => {
+                deciding.had_no_effect_where(|logged| {
+                    logged.action != can_see.action_descriptor() && logged.allowed.is_some()
+                });
+                deciding.refused_by_extra(&can_see);
+                Err(hidden)
+            }
+            _ => Ok(allowed),
+        }
     }
 }
 
@@ -111,6 +151,10 @@ impl IntrospectedScope for WarehouseDecisionScope {
         CatalogWarehouseAction::IncludeInList
     }
 
+    fn entity(&self) -> EntityDescriptor {
+        warehouse_entity(self.warehouse().warehouse_id)
+    }
+
     fn missing(missing: MissingObject<WarehouseId>) -> AuthZError {
         AuthZCannotUseWarehouseId::new_missing(&missing).into()
     }
@@ -122,14 +166,14 @@ impl IntrospectedScope for WarehouseDecisionScope {
     async fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogWarehouseAction],
-    ) -> Result<Vec<bool>, IsAllowedActionError> {
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(authorizer
-            .are_allowed_warehouse_actions_vec(metadata, principal, self, actions)
+            .are_allowed_warehouse_actions_vec(deciding, principal, self, &as_response(actions))
             .await?
-            .into_allowed())
+            .into_inner())
     }
 }
 
@@ -156,6 +200,10 @@ impl IntrospectedScope for NamespaceDecisionScope {
         CatalogNamespaceAction::IncludeInList
     }
 
+    fn entity(&self) -> EntityDescriptor {
+        namespace_entity(self.warehouse().warehouse_id, self.requested())
+    }
+
     fn missing(missing: MissingObject<NamespaceIdentOrId>) -> AuthZError {
         AuthZCannotSeeNamespace::new_missing(missing).into()
     }
@@ -171,18 +219,19 @@ impl IntrospectedScope for NamespaceDecisionScope {
     async fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogNamespaceAction],
-    ) -> Result<Vec<bool>, IsAllowedActionError> {
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let namespace = &self.namespace().namespace;
-        let checks: Vec<_> = actions
-            .iter()
-            .map(|action| (namespace, action.clone()))
+        let checks: Vec<(_, AskedAction<A::NamespaceAction>)> = as_response(actions)
+            .into_iter()
+            .map(|asked| (namespace, asked))
             .collect();
+        let deciding = &deciding.on_object_named_unless_set(self.entity());
         Ok(are_allowed_actions_on_namespaces(
             authorizer,
-            metadata,
+            deciding,
             principal,
             self.warehouse(),
             &self.parent_namespaces(),
@@ -190,7 +239,7 @@ impl IntrospectedScope for NamespaceDecisionScope {
             self.tags(),
         )
         .await?
-        .into_allowed())
+        .into_inner())
     }
 }
 
@@ -205,6 +254,14 @@ impl IntrospectedScope for TableDecisionScope {
         CatalogTableAction::IncludeInList
     }
 
+    fn entity(&self) -> EntityDescriptor {
+        UserProvidedTable {
+            warehouse_id: self.warehouse().warehouse_id,
+            table: self.requested().clone(),
+        }
+        .descriptor()
+    }
+
     fn missing(missing: MissingObject<TableIdentOrId>) -> AuthZError {
         AuthZCannotSeeTable::new_missing(missing).into()
     }
@@ -217,14 +274,14 @@ impl IntrospectedScope for TableDecisionScope {
     async fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogTableAction],
-    ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let actions: Vec<A::TableAction> = actions.iter().cloned().map(Into::into).collect();
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        let actions = as_response(actions);
         let principal = ActingPrincipal::for_user(principal);
-        are_allowed_actions_on_scope::<TableKind, A, TableInfo, _>(
-            authorizer, metadata, self, &principal, &actions,
+        decide_actions_on_scope::<TableKind, A, TableInfo>(
+            authorizer, deciding, self, &principal, &actions,
         )
         .await
     }
@@ -241,6 +298,14 @@ impl IntrospectedScope for ViewDecisionScope {
         CatalogViewAction::IncludeInList
     }
 
+    fn entity(&self) -> EntityDescriptor {
+        UserProvidedView {
+            warehouse_id: self.warehouse().warehouse_id,
+            view: self.requested().clone(),
+        }
+        .descriptor()
+    }
+
     fn missing(missing: MissingObject<ViewIdentOrId>) -> AuthZError {
         AuthZCannotSeeView::new_missing(missing).into()
     }
@@ -253,14 +318,14 @@ impl IntrospectedScope for ViewDecisionScope {
     async fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogViewAction],
-    ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let actions: Vec<A::ViewAction> = actions.iter().cloned().map(Into::into).collect();
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        let actions = as_response(actions);
         let principal = ActingPrincipal::for_user(principal);
-        are_allowed_actions_on_scope::<ViewKind, A, ViewInfo, _>(
-            authorizer, metadata, self, &principal, &actions,
+        decide_actions_on_scope::<ViewKind, A, ViewInfo>(
+            authorizer, deciding, self, &principal, &actions,
         )
         .await
     }
@@ -275,6 +340,14 @@ impl IntrospectedScope for GenericTableDecisionScope {
 
     fn can_see() -> CatalogGenericTableAction {
         CatalogGenericTableAction::IncludeInList
+    }
+
+    fn entity(&self) -> EntityDescriptor {
+        UserProvidedGenericTable {
+            warehouse_id: self.warehouse().warehouse_id,
+            generic_table: self.requested().clone(),
+        }
+        .descriptor()
     }
 
     fn missing(missing: MissingObject<GenericTableIdentOrId>) -> AuthZError {
@@ -292,14 +365,14 @@ impl IntrospectedScope for GenericTableDecisionScope {
     async fn decide<'a, A: Authorizer>(
         &'a self,
         authorizer: &'a A,
-        metadata: &'a RequestMetadata,
+        deciding: &'a DecidingRequest<'a>,
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogGenericTableAction],
-    ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let actions: Vec<A::GenericTableAction> = actions.iter().cloned().map(Into::into).collect();
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        let actions = as_response(actions);
         let principal = ActingPrincipal::for_user(principal);
-        are_allowed_actions_on_scope::<GenericTableKind, A, GenericTabularInfo, _>(
-            authorizer, metadata, self, &principal, &actions,
+        decide_actions_on_scope::<GenericTableKind, A, GenericTabularInfo>(
+            authorizer, deciding, self, &principal, &actions,
         )
         .await
     }

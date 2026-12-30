@@ -12,9 +12,10 @@ use crate::{
         require_warehouse_id,
         tables::{validate_table_or_view_ident, validate_table_or_view_ident_creation},
         tabular::{
-            TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
-            commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            TabularRenameEnds, ask_create_at_destination, authorize_tabular_move,
+            claim_no_content_idempotency_key, commit_rename_with_reparent,
+            ensure_authorized_destination, ensure_rename_stays_in_namespace,
+            tabular_move_destination,
         },
     },
     service::{
@@ -23,7 +24,7 @@ use crate::{
         Transaction,
         authz::{
             AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogGenericTableAction, CatalogNamespaceAction, refusal_on,
+            CatalogGenericTableAction, CatalogNamespaceAction, DecidingRequest, refusal_on,
         },
         events::{
             APIEventContext, DecidedAuthorization,
@@ -79,11 +80,11 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
     let authorizer = &state.v1_state.authz;
 
     let decided = authorize_rename_generic_table(
-        &request_metadata,
+        &event_ctx.deciding(),
         warehouse_id,
         &source,
         &destination,
-        move_destination.is_some(),
+        event_ctx.action().clone(),
         &state.v1_state,
     )
     .await;
@@ -158,18 +159,15 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
 /// namespace, then the move checks of [`authorize_tabular_move`]. A refusal before the move
 /// checks is recorded under the action the request named.
 async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
-    is_move: bool,
+    requested: CatalogGenericTableAction,
     state: &State<A, C, S>,
-) -> std::result::Result<
-    DecidedAuthorization<
-        CatalogGenericTableAction,
-        (ArcResolvedWarehouse, NamespaceHierarchy, GenericTableInfo),
-        AuthZError,
-    >,
+) -> DecidedAuthorization<
+    CatalogGenericTableAction,
+    (ArcResolvedWarehouse, NamespaceHierarchy, GenericTableInfo),
     AuthZError,
 > {
     let authorizer = &state.authz;
@@ -193,42 +191,58 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
             TabularListFlags::active(),
         ),
     );
-    // The source first: the check on the destination describes the source generic table.
-    let source = authorizer
-        .require_generic_table_action(request_metadata, source?, CatalogGenericTableAction::Rename)
-        .await?;
-    let source_info =
-        super::load_decided_generic_table::<C>(state.catalog.clone(), &source).await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            create_at_destination(destination, &source_info),
-        )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
-
-    let source_namespace = source.namespace().clone();
-    let ends = TabularRenameEnds {
-        source_namespace: &source_namespace,
-        destination_namespace,
-        is_move,
+    let is_move = matches!(requested, CatalogGenericTableAction::Move { .. });
+    // A rename within one namespace asks for `rename` itself; for a move it is a condition.
+    let rename_step = if is_move {
+        deciding.required()
+    } else {
+        deciding.clone()
     };
-    let decided = authorize_tabular_move(
-        authorizer,
-        request_metadata,
-        ends,
-        source,
-        CatalogGenericTableAction::rename_or_move,
-        |source, action| {
-            authorizer.require_generic_table_action(request_metadata, source.into(), action)
-        },
-    )
+    let mut action = requested;
+    let result = async {
+        // The source first: the check on the destination describes the source generic table.
+        let source = authorizer
+            .require_generic_table_action(&rename_step, source?, CatalogGenericTableAction::Rename)
+            .await?;
+        let source_info =
+            super::load_decided_generic_table::<C>(state.catalog.clone(), &source).await?;
+        let create_at_destination_ns = create_at_destination(destination, &source_info);
+        let destination_namespace = authorizer
+            .require_namespace_action(
+                &deciding.required(),
+                destination_namespace?,
+                ask_create_at_destination(create_at_destination_ns),
+            )
+            .await
+            .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+
+        let source_namespace = source.namespace().clone();
+        let ends = TabularRenameEnds {
+            source_namespace: &source_namespace,
+            destination_namespace,
+            is_move,
+        };
+        let (decided_on, moved) = authorize_tabular_move(
+            authorizer,
+            deciding,
+            ends,
+            source,
+            CatalogGenericTableAction::rename_or_move,
+            |step, source, action| async move {
+                authorizer
+                    .require_generic_table_action(&step, source.into(), action)
+                    .await
+            },
+        )
+        .await;
+        action = decided_on;
+        moved.map(|(destination_namespace, source)| {
+            let (warehouse, _, _) = source.into_parts();
+            (warehouse, destination_namespace, source_info)
+        })
+    }
     .await;
-    Ok(decided.map(|(destination_namespace, source)| {
-        let (warehouse, _, _) = source.into_parts();
-        (warehouse, destination_namespace, source_info)
-    }))
+    DecidedAuthorization::on(action, result)
 }
 
 /// `CreateGenericTable` on the destination namespace, describing the generic table as it

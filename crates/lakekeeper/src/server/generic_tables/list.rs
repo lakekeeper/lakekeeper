@@ -13,19 +13,18 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        UnfilteredPage, fetch_until_full_page, namespace::require_namespace_by_name,
+        UnfilteredPage, fetch_until_full_page, namespace::decide_listing_of_namespace,
         require_warehouse_id,
     },
     service::{
-        CachePolicy, CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry,
-        Result, SecretStore, State, TabularId,
+        CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry, Result,
+        SecretStore, State, TabularId,
         authz::{
-            AuthZGenericTableOps, Authorizer, AuthzNamespaceOps, CatalogGenericTableAction,
-            CatalogNamespaceAction,
+            AuthZGenericTableOps, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
         },
         events::{
             APIEventContext,
-            context::{ResolvedNamespace, authz_to_error_no_audit},
+            context::{ListingRecord, Unresolved, UserProvidedNamespace},
         },
         requested_objects::{ObjectBatchDecisionScope, resolve_listed_tabulars},
     },
@@ -39,50 +38,30 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
 ) -> Result<ListGenericTablesResponse> {
     let NamespaceParameters { namespace, prefix } = &parameters;
     let warehouse_id = require_warehouse_id(prefix.as_ref())?;
-    let authorizer = &state.v1_state.authz;
 
     // ------------------- AUTHZ: namespace-level ListGenericTables -------------------
-    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_namespace(
-        Arc::clone(&request_metadata),
+        Arc::new(request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         namespace.clone(),
         CatalogNamespaceAction::ListGenericTables,
     );
 
-    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
-        require_namespace_by_name(
-            &state.v1_state,
-            &request_metadata,
-            CachePolicy::Use,
-            warehouse_id,
-            namespace,
-            CatalogNamespaceAction::ListGenericTables,
-        )
-        .await,
-    )?;
+    let decided = decide_listing_of_namespace(
+        &state.v1_state,
+        &event_ctx.deciding(),
+        warehouse_id,
+        namespace,
+        event_ctx.action().clone(),
+    )
+    .await;
+    let (record, (namespace_scope, can_list_everything)) = event_ctx.record_listing(decided)?;
     let batch = namespace_scope.to_batch();
-
-    let _event_ctx = event_ctx.resolve(ResolvedNamespace {
-        warehouse: namespace_scope.warehouse().clone(),
-        namespace: namespace_scope.namespace().namespace.clone(),
-    });
 
     let namespace_id = namespace_scope.namespace().namespace.namespace_id();
 
     // ------------------- AUTHZ: per-entry IncludeInList filtering -------------------
-    let [can_list_everything] = authorizer
-        .are_allowed_namespace_actions_arr(
-            &request_metadata,
-            None,
-            &namespace_scope,
-            [CatalogNamespaceAction::ListEverything],
-        )
-        .await
-        .map_err(authz_to_error_no_audit)?
-        .into_inner();
-
     // A missing or empty token starts at the first page, with the default page size.
     let page_token = query
         .page_token
@@ -109,7 +88,7 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         |page_size, page| {
             authorize_page(
                 &v1_state,
-                &request_metadata,
+                &record,
                 &batch,
                 can_list_everything,
                 page_size,
@@ -140,12 +119,13 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
 /// page's entries.
 async fn authorize_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    record: &ListingRecord<UserProvidedNamespace, Unresolved, CatalogNamespaceAction>,
     batch: &ObjectBatchDecisionScope,
     can_list_everything: bool,
     page_size: i64,
     page: PaginatedMapping<GenericTableId, GenericTableListEntry>,
 ) -> Result<UnfilteredPage<GenericTableListEntry, GenericTableId>> {
+    let deciding = record.deciding().listed().step();
     let (ids, entries, tokens): (Vec<_>, Vec<_>, Vec<_>) =
         page.into_iter_with_page_tokens().multiunzip();
     let masks = if can_list_everything {
@@ -158,13 +138,13 @@ async fn authorize_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
         state
             .authz
             .are_allowed_generic_table_actions_in_batch(
-                request_metadata,
+                &deciding,
                 &batch,
                 &entries,
                 CatalogGenericTableAction::IncludeInList,
             )
             .await
-            .map_err(authz_to_error_no_audit)?
+            .map_err(|error| record.record_failure(error))?
             .into_allowed()
     };
     Ok(UnfilteredPage::new(
@@ -176,5 +156,6 @@ async fn authorize_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
             .clamp(0, i64::MAX)
             .try_into()
             .expect("we clamped it"),
+        deciding.listed_page(),
     ))
 }

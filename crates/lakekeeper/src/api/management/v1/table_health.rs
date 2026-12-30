@@ -25,12 +25,16 @@ use crate::{
         Transaction, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogTableAction, CatalogWarehouseAction,
+            CatalogTableAction, CatalogWarehouseAction, DecidingRequest, may_get_tasks_of_table,
+            single_answer,
         },
-        events::{APIEventContext, context::authz_to_error_no_audit},
+        events::{
+            APIEventContext,
+            context::{ListingRecord, Unresolved},
+        },
         requested_objects::{
-            WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_table_by_id,
-            resolve_warehouse_by_id,
+            TableDecisionScope, WarehouseDecisionScope, resolve_parents_of_tabulars,
+            resolve_table_by_id, resolve_warehouse_by_id,
         },
         tasks::{TaskFilter, TaskId, TaskInfo, table_health_queue::QUEUE_NAME},
     },
@@ -360,10 +364,8 @@ where
             WarehouseStatus::active(),
         )
         .await;
-        let (event_ctx, (warehouse, can_list_everything)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (record, (warehouse, can_list_everything)) = event_ctx.record_listing(authz_result)?;
         let v1_state = &context.v1_state;
-        let request_metadata = event_ctx.request_metadata().clone();
 
         // ------------------- Business Logic -------------------
         let ListTableHealthQuery {
@@ -393,21 +395,21 @@ where
                 .boxed()
             },
             |page_size, page| {
-                let request_metadata = request_metadata.clone();
                 let warehouse = &warehouse;
-                let event_ctx = &event_ctx;
+                let record = &record;
                 async move {
+                    let deciding = record.deciding().listed().step();
                     let (ids, summaries, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                         itertools::multiunzip(page.into_iter_with_page_tokens());
                     let allowed = if can_list_everything {
                         vec![true; ids.len()]
                     } else {
-                        may_get_health(v1_state, warehouse, &request_metadata, &ids)
+                        may_get_health(v1_state, warehouse, record, &deciding, &ids)
                             .await?
                             .ok_or_else(|| {
-                                event_ctx.record_late_authorization_failure(
-                                    AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
-                                )
+                                record.record_failure(AuthZCannotUseWarehouseId::new_not_found(
+                                    warehouse_id,
+                                ))
                             })?
                     };
                     Ok(UnfilteredPage::new(
@@ -419,6 +421,7 @@ where
                             .clamp(0, i64::MAX)
                             .try_into()
                             .expect("We clamped."),
+                        deciding.listed_page(),
                     ))
                 }
                 .boxed()
@@ -449,7 +452,7 @@ where
         let authz_result =
             authorize_get_table_health(&context.v1_state, &event_ctx, warehouse_id, table_id).await;
         let (_event_ctx, (warehouse, table, can_see_tasks)) =
-            event_ctx.record_authorization_result(authz_result)?;
+            event_ctx.record_decided(authz_result)?;
         let catalog = context.v1_state.catalog;
 
         // ------------------- Business Logic -------------------
@@ -492,7 +495,7 @@ where
                 CatalogWarehouseAction::ListEverything,
             ],
         );
-        let authz_result = async {
+        let result = async {
             let warehouse = resolve_warehouse_by_id(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -503,16 +506,12 @@ where
             context
                 .v1_state
                 .authz
-                .require_warehouse_actions(
-                    event_ctx.request_metadata(),
-                    warehouse,
-                    event_ctx.action(),
-                )
+                .require_warehouse_actions(&event_ctx.deciding(), warehouse, event_ctx.action())
                 .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_decided(result)?;
 
         // ------------------- Business Logic -------------------
         C::get_warehouse_health_totals(warehouse_id, context.v1_state.catalog).await
@@ -533,7 +532,7 @@ async fn authorize_warehouse_health_action<
         CatalogWarehouseAction,
     >,
     status: &[WarehouseStatus],
-) -> std::result::Result<(WarehouseDecisionScope, bool), AuthZError> {
+) -> Result<(WarehouseDecisionScope, bool), AuthZError> {
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -544,7 +543,7 @@ async fn authorize_warehouse_health_action<
     let (warehouse, [can_list_everything]) = state
         .authz
         .require_warehouse_actions_and_decide(
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse,
             None,
             &[event_ctx.action().clone()],
@@ -559,7 +558,8 @@ async fn authorize_warehouse_health_action<
 async fn may_get_health<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
-    metadata: &RequestMetadata,
+    record: &ListingRecord<WarehouseId, Unresolved, CatalogWarehouseAction>,
+    deciding: &DecidingRequest<'_>,
     ids: &[TableId],
 ) -> Result<Option<Vec<bool>>> {
     let tabular_ids = ids.iter().copied().map(TabularId::from).collect_vec();
@@ -583,13 +583,13 @@ async fn may_get_health<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     let decisions = state
         .authz
         .are_allowed_table_actions_in_batch(
-            metadata,
+            deciding,
             &batch,
             &tables,
             CatalogTableAction::GetHealth,
         )
         .await
-        .map_err(authz_to_error_no_audit)?
+        .map_err(|error| record.record_failure(error))?
         .into_allowed();
     let allowed: HashSet<TableId> = tables
         .iter()
@@ -610,9 +610,9 @@ async fn authorize_get_table_health<A: Authorizer + Clone, C: CatalogStore, S: S
     >,
     warehouse_id: WarehouseId,
     table_id: TableId,
-) -> std::result::Result<(ArcResolvedWarehouse, TableInfo, bool), AuthZError> {
+) -> Result<(ArcResolvedWarehouse, TableInfo, bool), AuthZError> {
     let authorizer = &state.authz;
-    let metadata = event_ctx.request_metadata();
+    let deciding = event_ctx.deciding();
     let table = resolve_table_by_id(
         state,
         CachePolicy::Use,
@@ -622,27 +622,35 @@ async fn authorize_get_table_health<A: Authorizer + Clone, C: CatalogStore, S: S
     )
     .await?;
     let table = authorizer
-        .require_table_action(metadata, table, event_ctx.action().clone())
+        .require_table_action(&deciding, table, event_ctx.action().clone())
         .await?;
 
-    let [can_get_all_tasks] = authorizer
-        .are_allowed_warehouse_actions_arr(
-            metadata,
-            None,
-            &table.to_warehouse_scope(),
-            [CatalogWarehouseAction::GetAllTasks],
-        )
-        .await?
-        .into_inner();
-    let can_see_tasks = can_get_all_tasks || {
-        let [can_get_tasks] = authorizer
-            .are_allowed_table_actions_arr(metadata, None, &table, [CatalogTableAction::GetTasks])
-            .await?
-            .into_inner();
-        can_get_tasks
-    };
+    let can_see_tasks = may_see_tasks(authorizer, &deciding, &table).await?;
     let (warehouse, _namespace, table) = table.into_parts();
     Ok((warehouse, table, can_see_tasks))
+}
+
+/// Whether the caller may see the tasks of `table`: `GetAllTasks` on the warehouse, or else
+/// `GetTasks` on the table. The request does not need it.
+async fn may_see_tasks<A: Authorizer>(
+    authorizer: &A,
+    deciding: &DecidingRequest<'_>,
+    table: &TableDecisionScope,
+) -> Result<bool, AuthZError> {
+    let deciding = deciding.extra();
+    let warehouse = table.to_warehouse_scope();
+    let of_all_tables = authorizer
+        .are_allowed_warehouse_actions_vec(
+            &deciding,
+            None,
+            &warehouse,
+            &[CatalogWarehouseAction::GetAllTasks],
+        )
+        .await;
+    if single_answer(of_all_tables)? {
+        return Ok(true);
+    }
+    Ok(may_get_tasks_of_table(authorizer, &deciding, table).await?)
 }
 
 #[cfg(test)]

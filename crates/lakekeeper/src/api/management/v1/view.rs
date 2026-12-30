@@ -38,8 +38,7 @@ where
             view_id,
             CatalogViewAction::SetProtection,
         );
-
-        let authz_result = async {
+        let result = async {
             let view = resolve_view_by_id(
                 &state.v1_state,
                 CachePolicy::Use,
@@ -51,16 +50,12 @@ where
             state
                 .v1_state
                 .authz
-                .require_view_action(
-                    event_ctx.request_metadata(),
-                    view,
-                    event_ctx.action().clone(),
-                )
+                .require_view_action(&event_ctx.deciding(), view, event_ctx.action().clone())
                 .await
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, _view) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, _view) = event_ctx.record_decided(result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -92,8 +87,7 @@ where
             view_id,
             CatalogViewAction::GetMetadata,
         );
-
-        let authz_result = async {
+        let result = async {
             let view = resolve_view_by_id(
                 &state.v1_state,
                 CachePolicy::Use,
@@ -105,16 +99,12 @@ where
             state
                 .v1_state
                 .authz
-                .require_view_action(
-                    event_ctx.request_metadata(),
-                    view,
-                    event_ctx.action().clone(),
-                )
+                .require_view_action(&event_ctx.deciding(), view, event_ctx.action().clone())
                 .await
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, view) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, view) = event_ctx.record_decided(result)?;
         let (_, _, view) = view.into_parts();
 
         Ok(ProtectionResponse {

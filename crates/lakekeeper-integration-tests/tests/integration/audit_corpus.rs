@@ -23,7 +23,9 @@
 //! and after authorization, and through a register, which records its warehouse right. A
 //! second test refuses that right with a blocking test authorizer, for the denied form. A
 //! storage profile change records two actions on one warehouse, and a storage settings change
-//! records one.
+//! records one. A third test lists tables with a blocking test authorizer, for the count of
+//! hidden objects and for policies in an entry. A fourth asks for the actions of another user,
+//! allowed and refused, for `for_principal` and the entry that says whether the caller may ask.
 //! Not yet reached, cheapest to add first: table commits; several entities in one record;
 //! per-decision `id`/`for_principal`/`determined_by`, which need a batch-style check;
 //! and a real authorizer with an authenticated actor (`AllowAllAuthorizer` and
@@ -63,11 +65,14 @@ use iceberg::NamespaceIdent;
 use lakekeeper::{
     api::{
         RequestMetadata, RequestMetadataTestBuilder,
-        iceberg::v1::{
-            CommitViewRequest, DataAccess, NamespaceParameters, ViewParameters,
-            namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
-            tables::TablesService as _,
-            views::ViewService as _,
+        iceberg::{
+            types::Prefix,
+            v1::{
+                CommitViewRequest, DataAccess, NamespaceParameters, ViewParameters,
+                namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
+                tables::TablesService as _,
+                views::ViewService as _,
+            },
         },
         management::v1::{
             check::{
@@ -75,7 +80,9 @@ use lakekeeper::{
                 CatalogActionsBatchCheckRequest, RoleAssignee, TabularIdentOrUuid, UserOrRole,
                 check_internal,
             },
-            grant::{ApplyGrantsRequest, GrantEntry, ListGrantsQuery, Service as _},
+            grant::{
+                ApplyGrantsRequest, GetGrantAccessQuery, GrantEntry, ListGrantsQuery, Service as _,
+            },
             role::Service as _,
             server::{BootstrapRequest, Service as _},
             warehouse::{
@@ -99,8 +106,8 @@ use lakekeeper_integration_tests::{
     audit_log::{
         CAPTURE_DEADLINE, SETTLE_WINDOW, committed_schema, settled_records, wait_for_records,
     },
-    create_table_request, create_view_request, memory_io_profile, random_request_metadata,
-    trino_engine_request, user_request,
+    create_ns, create_table, create_table_request, create_view_request, memory_io_profile,
+    random_request_metadata, trino_engine_request, user_request,
 };
 use sqlx::PgPool;
 
@@ -113,7 +120,7 @@ use sqlx::PgPool;
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 41;
+const EXPECTED_RECORDS: usize = 44;
 
 #[lakekeeper_storage_postgres::db_test]
 async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: PgPool) {
@@ -588,6 +595,15 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     )
     .await;
 
+    // The privileges the caller may grant, an entry for each.
+    let _ = lakekeeper::api::management::v1::ApiServer::get_warehouse_grantable_privileges(
+        warehouse_response.warehouse_id,
+        ctx.clone(),
+        random_request_metadata(),
+        GetGrantAccessQuery::default(),
+    )
+    .await;
+
     // A bootstrap of a server that is already bootstrapped is recorded as refused.
     let _ = lakekeeper::api::management::v1::ApiServer::bootstrap(
         ctx.clone(),
@@ -970,6 +986,273 @@ async fn audit_records_of_a_view_register_refused_on_the_warehouse_satisfy_the_c
         "refused records:\n{}",
         describe(&records)
     );
+}
+
+/// A batch check whose decisions do not fit one record writes several, each complete on its own.
+/// Together they hold every check once, in request order.
+#[lakekeeper_storage_postgres::db_test]
+async fn audit_records_of_a_long_batch_check_satisfy_the_contract(pool: PgPool) {
+    const CHECKS: usize = 100;
+
+    let logs = CapturedLogs::install();
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    ctx.v1_state
+        .events
+        .append(Arc::new(AuditEventListener::default()))
+        .await;
+
+    let checks = (0..CHECKS)
+        .map(|i| CatalogActionCheckItem {
+            id: Some(format!("check-{i}")),
+            identity: None,
+            operation: CatalogActionCheckOperation::ViewReplace {
+                view: TabularIdentOrUuid::Name {
+                    namespace: NamespaceIdent::new("missing".to_string()),
+                    table: format!("view_{i}"),
+                    warehouse_id: warehouse.warehouse_id,
+                },
+            },
+        })
+        .collect();
+    check_internal(
+        ctx,
+        random_request_metadata(),
+        CatalogActionsBatchCheckRequest {
+            checks,
+            error_on_not_found: false,
+        },
+    )
+    .await
+    .expect("the check answers");
+
+    let total = usize::try_from(
+        wait_for_records(1, || logs.audit_records()).await[0]["split"]["total"]
+            .as_u64()
+            .expect("the record is split"),
+    )
+    .unwrap();
+    let mut records = settled_records(total, || logs.audit_records()).await;
+    assert_eq!(records.len(), total, "records:\n{}", describe(&records));
+    let schema = committed_schema();
+    for (index, record) in records.iter().enumerate() {
+        lakekeeper::audit::validate::assert_valid_record(
+            &schema,
+            record,
+            &format!("record {index}"),
+        );
+        assert_eq!(record["split"]["id"], records[0]["split"]["id"]);
+        assert_eq!(record["request_id"], records[0]["request_id"]);
+        assert_eq!(record["decision"], records[0]["decision"]);
+    }
+    records.sort_by_key(|record| record["split"]["index"].as_u64());
+    let ids = records
+        .iter()
+        .flat_map(|record| record["authorizations"].as_array().unwrap())
+        .filter(|entry| entry["purpose"] == "requested")
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let expected = (0..CHECKS)
+        .map(|i| format!("check-{i}"))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
+/// A listing that hides a table, with a policy that decides and one that fails.
+#[lakekeeper_storage_postgres::db_test]
+async fn audit_records_of_a_filtered_listing_satisfy_the_contract(pool: PgPool) {
+    use lakekeeper::{api::iceberg::v1::ListTablesQuery, service::authz::tests::HidingAuthorizer};
+
+    let logs = CapturedLogs::install();
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(authz.clone())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let prefix = warehouse.warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "sales".to_string()).await;
+    let mut objects = Vec::new();
+    for name in ["shown", "hidden"] {
+        let table = create_table(ctx.clone(), &prefix, "sales", name, false)
+            .await
+            .unwrap();
+        objects.push(format!("table:{prefix}/{}", table.metadata.uuid()));
+    }
+    ctx.v1_state
+        .events
+        .append(Arc::new(AuditEventListener::default()))
+        .await;
+    authz.hide(&objects[1]);
+    authz.block_action("namespace:ListEverything");
+    authz.name_policies(true);
+    authz.fail_policy_in(&format!("{} IncludeInList", objects[0]));
+
+    CatalogServer::list_tables(
+        NamespaceParameters {
+            prefix: Some(Prefix(prefix)),
+            namespace: NamespaceIdent::new("sales".to_string()),
+        },
+        ListTablesQuery::default(),
+        ctx,
+        random_request_metadata(),
+    )
+    .await
+    .expect("the caller may list the tables");
+
+    let records = settled_records(1, || logs.audit_records()).await;
+    assert_eq!(records.len(), 1, "records:\n{}", describe(&records));
+    let record = &records[0];
+    lakekeeper::audit::validate::assert_valid_record(&committed_schema(), record, "the listing");
+    assert_eq!(record["hidden_objects"], 1);
+    let shown = record["authorizations"].as_array().unwrap().last().unwrap();
+    assert_eq!(shown["action"]["action_name"], "include_in_list");
+    assert_eq!(shown["determined_by"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["evaluation_errors"].as_array().unwrap().len(), 1);
+}
+
+/// The actions of another user, once for a caller who may ask and once for one who may not.
+#[lakekeeper_storage_postgres::db_test]
+async fn audit_records_about_another_user_satisfy_the_contract(pool: PgPool) {
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let logs = CapturedLogs::install();
+    let authz = HidingAuthorizer::new();
+    let (ctx, _) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(authz.clone())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    ctx.v1_state
+        .events
+        .append(Arc::new(AuditEventListener::default()))
+        .await;
+    // The server has few actions, so each answer fits in one record.
+    let uri = "/management/v1/server/actions?principalUser=oidc~alice".to_string();
+
+    for may_ask in [true, false] {
+        if !may_ask {
+            authz.block_action("server:ReadGrants");
+        }
+        let answer =
+            crate::action_introspection::actions(&ctx, random_request_metadata(), uri.clone())
+                .await;
+        assert_eq!(answer.is_ok(), may_ask);
+    }
+
+    let records = settled_records(2, || logs.audit_records()).await;
+    assert_eq!(records.len(), 2, "records:\n{}", describe(&records));
+    for (record, may_ask) in records.iter().zip([true, false]) {
+        let what = "the actions of another user";
+        lakekeeper::audit::validate::assert_valid_record(&committed_schema(), record, what);
+        let entries = record["authorizations"].as_array().unwrap();
+        let inspection = &entries[0];
+        assert_eq!(inspection["purpose"], "requested");
+        assert_eq!(
+            inspection["action"]["action_name"],
+            "introspect_permissions"
+        );
+        assert_eq!(inspection["for_principal"]["user"], "oidc~alice");
+        assert_eq!(inspection["allowed"], may_ask);
+        assert_eq!(entries.len() > 1, may_ask);
+    }
+}
+
+/// A batch check about another user on two namespaces, where the right to ask is the same, and a
+/// question whose answer is the same for everyone.
+#[lakekeeper_storage_postgres::db_test]
+async fn audit_records_of_equal_answers_satisfy_the_contract(pool: PgPool) {
+    use lakekeeper::{
+        api::management::v1::check::NamespaceIdentOrUuid,
+        service::authz::{CatalogNamespaceAction, tests::HidingAuthorizer},
+    };
+
+    let logs = CapturedLogs::install();
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(HidingAuthorizer::new())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    for name in ["one", "two"] {
+        create_ns(ctx.clone(), warehouse_id.to_string(), name.to_string()).await;
+    }
+    ctx.v1_state
+        .events
+        .append(Arc::new(AuditEventListener::default()))
+        .await;
+
+    let alice = UserId::new_unchecked("oidc", "alice");
+    let checks = ["one", "two"]
+        .map(|name| CatalogActionCheckItem {
+            id: Some(name.to_string()),
+            identity: Some(UserOrRole::User(alice.clone())),
+            operation: CatalogActionCheckOperation::Namespace {
+                action: CatalogNamespaceAction::GetMetadata,
+                namespace: NamespaceIdentOrUuid::Name {
+                    namespace: NamespaceIdent::new(name.to_string()),
+                    warehouse_id,
+                },
+            },
+        })
+        .to_vec();
+    let request = CatalogActionsBatchCheckRequest {
+        checks,
+        error_on_not_found: false,
+    };
+    check_internal(ctx.clone(), random_request_metadata(), request)
+        .await
+        .unwrap();
+    // This authorizer has no privileges to grant.
+    let grantable = lakekeeper::api::management::v1::ApiServer::get_warehouse_grantable_privileges(
+        warehouse_id,
+        ctx.clone(),
+        random_request_metadata(),
+        GetGrantAccessQuery::default(),
+    )
+    .await
+    .unwrap();
+    assert!(grantable.privileges.is_empty());
+
+    let records = settled_records(2, || logs.audit_records()).await;
+    assert_eq!(records.len(), 2, "records:\n{}", describe(&records));
+    for record in &records {
+        let what = "an equal answer";
+        lakekeeper::audit::validate::assert_valid_record(&committed_schema(), record, what);
+    }
+    let purposes = |record: &serde_json::Value| -> Vec<String> {
+        let entries = record["authorizations"].as_array().unwrap();
+        entries
+            .iter()
+            .map(|entry| entry["purpose"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        purposes(&records[0]),
+        ["requested", "requested", "required"]
+    );
+    assert_eq!(records[0]["repeated_decisions"], 1);
+    assert_eq!(records[1].get("repeated_decisions"), None);
+    assert_eq!(purposes(&records[1]), ["requested"]);
+    let everyone = serde_json::json!([
+        {"type": "catalog-rule", "rule": "same_answer_for_everyone"}
+    ]);
+    assert_eq!(records[1]["authorizations"][0]["determined_by"], everyone);
 }
 
 /// One line per record, enough to tell which call produced it. For failure messages: a raw

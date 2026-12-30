@@ -21,8 +21,9 @@ use crate::{
             CatalogRoleAction, CatalogRoleActionKind, CatalogServerAction, CatalogServerActionKind,
             CatalogTableAction, CatalogTableActionKind, CatalogTagAction, CatalogUserAction,
             CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
-            CatalogWarehouseActionKind, RequireProjectActionError, RequireRoleActionError,
-            RequireTagActionError, RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
+            CatalogWarehouseActionKind, DecidingRequest, Introspection, MustUse,
+            RequireProjectActionError, RequireRoleActionError, RequireTagActionError, RoleAssignee,
+            UserOrRole, UserOrRoleId, allowed_actions, as_response,
         },
         events::{
             APIEventContext,
@@ -97,7 +98,7 @@ macro_rules! action_response {
 }
 
 /// Records the on-behalf-of principal on an introspection event so the
-/// audit log's synthesised `authorizations[]` entries carry it as
+/// audit log's `authorizations[]` entries carry it as
 /// `for_principal`. The top-level `actor` field continues to reflect the API
 /// caller, so audit consumers see both: who asked, and whose permissions
 /// were evaluated.
@@ -163,7 +164,7 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
     let authz_result = authorize_get_tag_actions::<C>(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         context.v1_state.authz,
         for_user_api,
         &project_id,
@@ -171,13 +172,13 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions)
 }
 
 async fn authorize_get_tag_actions<C: CatalogStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     project_id: &ProjectId,
@@ -185,51 +186,27 @@ async fn authorize_get_tag_actions<C: CatalogStore>(
     catalog_state: C::State,
 ) -> Result<Vec<CatalogTagAction>, AuthZError> {
     let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogTagAction::variants();
-    // Reading the definition at all is the visibility action here; tags have no
-    // `IncludeInList`.
-    let can_see_permission = CatalogTagAction::Read;
-
     // Fetched within the request's project, so a definition in another project is
     // simply absent — no separate cross-project check needed.
     let tag = C::get_tag_definition(project_id, tag_definition_id, catalog_state).await;
     let tag = authorizer.require_tag_presence(tag_definition_id, tag)?;
-
-    let results = authorizer
-        .are_allowed_tag_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (&tag, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
+    let actions = CatalogTagAction::variants().to_vec();
+    let asked: Vec<_> = as_response(&actions)
+        .into_iter()
+        .map(|action| (&tag, action))
         .collect();
-
-    if !can_see {
-        return Err(
+    // Reading the definition at all is the visibility action here; tags have no
+    // `IncludeInList`.
+    let decisions = authorizer
+        .are_allowed_tag_actions_vec(deciding, for_user.as_ref(), &asked)
+        .await;
+    Introspection {
+        can_see: Some((
+            CatalogTagAction::Read,
             RequireTagActionError::from(AuthZCannotSeeTag::new_forbidden(tag_definition_id)).into(),
-        );
+        )),
     }
-
-    Ok(allowed_actions)
+    .answered(deciding, actions, decisions.map(MustUse::into_inner))
 }
 
 /// Resolve an API-level principal (which may contain only a `RoleId`) into the authz `UserOrRole`
@@ -273,35 +250,28 @@ pub(super) async fn get_allowed_server_actions<C: CatalogStore, A: Authorizer, S
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result: Result<_, AuthZError> = async {
-        let for_user = resolve_principal::<C>(for_user_api, state.v1_state.catalog.clone()).await?;
-        Ok(state
-            .v1_state
-            .authz
-            .are_allowed_server_actions_vec(
-                event_ctx.request_metadata(),
-                for_user.as_ref(),
-                actions,
+    let authorizer = &state.v1_state.authz;
+    let for_user = resolve_principal::<C>(for_user_api, state.v1_state.catalog.clone()).await;
+    let decided = match for_user {
+        Ok(for_user) => {
+            let deciding = event_ctx.deciding();
+            let decisions = authorizer
+                .are_allowed_server_actions_vec(&deciding, for_user.as_ref(), &as_response(actions))
+                .await;
+            Introspection { can_see: None }.answered(
+                &deciding,
+                actions.to_vec(),
+                decisions.map(MustUse::into_inner),
             )
-            .await?
-            .into_allowed())
-    }
-    .await;
-    let (_event_ctx, results) = event_ctx.record_authorization_result(authz_result)?;
+        }
+        Err(error) => Err(error),
+    };
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(decided)?;
 
-    let allowed_actions = results
+    Ok(allowed_actions
         .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                Some(CatalogServerActionKind::from(action))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    Ok(allowed_actions)
+        .map(CatalogServerActionKind::from)
+        .collect())
 }
 
 pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: SecretStore>(
@@ -321,7 +291,7 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
     let allowed_actions = authorize_get_user_actions::<C>(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         state.v1_state.authz,
         for_user_api,
         event_ctx.user_provided_entity(),
@@ -329,55 +299,34 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
     )
     .await;
 
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(allowed_actions)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(allowed_actions)?;
 
     Ok(allowed_actions)
 }
 
 async fn authorize_get_user_actions<C: CatalogStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     object: &UserId,
     catalog_state: C::State,
 ) -> Result<Vec<CatalogUserAction>, AuthZError> {
     let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
-    let actions = CatalogUserAction::VARIANTS;
-    let can_see_permission = CatalogUserAction::Read;
-
-    let results = authorizer
-        .are_allowed_user_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (object, *action))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(*action)
-            } else {
-                None
-            }
-        })
+    let actions = CatalogUserAction::VARIANTS.to_vec();
+    let asked: Vec<_> = as_response(&actions)
+        .into_iter()
+        .map(|action| (object, action))
         .collect();
-
-    if !can_see {
-        return Err(AuthZUserActionForbidden::new(can_see_permission).into());
+    let decisions = authorizer
+        .are_allowed_user_actions_vec(deciding, for_user.as_ref(), &asked)
+        .await;
+    Introspection {
+        can_see: Some((
+            CatalogUserAction::Read,
+            AuthZUserActionForbidden::new(CatalogUserAction::Read).into(),
+        )),
     }
-
-    Ok(allowed_actions)
+    .answered(deciding, actions, decisions.map(MustUse::into_inner))
 }
 
 pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -399,7 +348,7 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
     let authz_result = authorize_get_role_actions::<C>(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         authorizer,
         for_user_api,
         project_id,
@@ -407,13 +356,13 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_role_actions<C: CatalogStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     project_id: ArcProjectId,
@@ -421,9 +370,6 @@ async fn authorize_get_role_actions<C: CatalogStore>(
     catalog_state: C::State,
 ) -> Result<Vec<CatalogRoleAction>, AuthZError> {
     let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogRoleAction::variants();
-    let can_see_permission = CatalogRoleAction::Read;
-
     // Short-circuit: if resolve_principal already fetched the target role (i.e.
     // for_user_api was APIUserOrRole::Role with the same id and project), reuse
     // that role instead of calling C::get_role_by_id_cache_aware again.
@@ -438,42 +384,27 @@ async fn authorize_get_role_actions<C: CatalogStore>(
                 .await;
         authorizer.require_role_presence(fetched)?
     };
-
-    let results = authorizer
-        .are_allowed_role_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (&*role, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
+    let actions = CatalogRoleAction::variants().to_vec();
+    let asked: Vec<_> = as_response(&actions)
+        .into_iter()
+        .map(|action| (&*role, action))
         .collect();
-
-    if !can_see {
-        let err: RequireRoleActionError =
-            AuthZCannotSeeRole::new(project_id, role_id, false, vec![]).into();
-        return Err(err.into());
+    let decisions = authorizer
+        .are_allowed_role_actions_vec(deciding, for_user.as_ref(), &asked)
+        .await;
+    Introspection {
+        can_see: Some((
+            CatalogRoleAction::Read,
+            RequireRoleActionError::from(AuthZCannotSeeRole::new(
+                project_id,
+                role_id,
+                false,
+                vec![],
+            ))
+            .into(),
+        )),
     }
-
-    Ok(allowed_actions)
+    .answered(deciding, actions, decisions.map(MustUse::into_inner))
 }
 
 pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, S: SecretStore>(
@@ -493,20 +424,20 @@ pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, 
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
     let authz_result = authorize_get_project_actions::<C>(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         state.v1_state.authz,
         for_user_api,
         object,
         state.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_project_actions<C: CatalogStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     object: &ArcProjectId,
@@ -523,43 +454,24 @@ async fn authorize_get_project_actions<C: CatalogStore>(
         })
         .cloned()
         .collect();
-    let can_see_permission = CatalogProjectAction::GetMetadata;
-
-    let results = authorizer
-        .are_allowed_project_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (object, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(&actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
+    let asked: Vec<_> = as_response(&actions)
+        .into_iter()
+        .map(|action| (object, action))
         .collect();
-
-    if !can_see {
-        let err: RequireProjectActionError =
-            AuthZProjectActionForbidden::new(object.clone(), &can_see_permission).into();
-        return Err(err.into());
+    let decisions = authorizer
+        .are_allowed_project_actions_vec(deciding, for_user.as_ref(), &asked)
+        .await;
+    Introspection {
+        can_see: Some((
+            CatalogProjectAction::GetMetadata,
+            RequireProjectActionError::from(AuthZProjectActionForbidden::new(
+                object.clone(),
+                &CatalogProjectAction::GetMetadata,
+            ))
+            .into(),
+        )),
     }
-
-    Ok(allowed_actions)
+    .answered(deciding, actions, decisions.map(MustUse::into_inner))
 }
 
 pub(super) async fn get_allowed_warehouse_actions<
@@ -584,19 +496,19 @@ pub(super) async fn get_allowed_warehouse_actions<
 
     let authz_result = authorize_get_warehouse_actions(
         &context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         for_user_api,
         object,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_warehouse_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
 ) -> Result<Vec<CatalogWarehouseAction>, AuthZError> {
@@ -608,7 +520,7 @@ async fn authorize_get_warehouse_actions<A: Authorizer, C: CatalogStore, S: Secr
         warehouse_id,
     )
     .await?;
-    allowed_actions(&state.authz, request_metadata, warehouse, for_user.as_ref()).await
+    allowed_actions(&state.authz, deciding, warehouse, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_namespace_actions<
@@ -635,20 +547,20 @@ pub(super) async fn get_allowed_namespace_actions<
 
     let authz_result = authorize_get_namespace_actions(
         &context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         for_user_api,
         warehouse_id,
         provided_namespace_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_namespace_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
@@ -656,7 +568,7 @@ async fn authorize_get_namespace_actions<A: Authorizer, C: CatalogStore, S: Secr
     let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
     let namespace =
         resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
-    allowed_actions(&state.authz, request_metadata, namespace, for_user.as_ref()).await
+    allowed_actions(&state.authz, deciding, namespace, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -679,20 +591,20 @@ pub(super) async fn get_allowed_table_actions<A: Authorizer, C: CatalogStore, S:
 
     let authz_result = authorize_get_table_actions(
         &context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         for_user_api,
         warehouse_id,
         table_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     table_id: TableId,
@@ -706,7 +618,7 @@ async fn authorize_get_table_actions<A: Authorizer, C: CatalogStore, S: SecretSt
         TabularListFlags::all(),
     )
     .await?;
-    allowed_actions(&state.authz, request_metadata, table, for_user.as_ref()).await
+    allowed_actions(&state.authz, deciding, table, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_view_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -729,20 +641,20 @@ pub(super) async fn get_allowed_view_actions<A: Authorizer, C: CatalogStore, S: 
 
     let authz_result = authorize_get_view_actions(
         &context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         for_user_api,
         warehouse_id,
         view_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_view_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     view_id: ViewId,
@@ -756,7 +668,7 @@ async fn authorize_get_view_actions<A: Authorizer, C: CatalogStore, S: SecretSto
         TabularListFlags::all(),
     )
     .await?;
-    allowed_actions(&state.authz, request_metadata, view, for_user.as_ref()).await
+    allowed_actions(&state.authz, deciding, view, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_generic_table_actions<
@@ -783,20 +695,20 @@ pub(super) async fn get_allowed_generic_table_actions<
 
     let authz_result = authorize_get_generic_table_actions(
         &context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         for_user_api,
         warehouse_id,
         generic_table_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_decided(authz_result)?;
 
     Ok(allowed_actions)
 }
 
 async fn authorize_get_generic_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
@@ -810,11 +722,5 @@ async fn authorize_get_generic_table_actions<A: Authorizer, C: CatalogStore, S: 
         TabularListFlags::all(),
     )
     .await?;
-    allowed_actions(
-        &state.authz,
-        request_metadata,
-        generic_table,
-        for_user.as_ref(),
-    )
-    .await
+    allowed_actions(&state.authz, deciding, generic_table, for_user.as_ref()).await
 }

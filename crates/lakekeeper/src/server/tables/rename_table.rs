@@ -11,9 +11,10 @@ use crate::{
         require_warehouse_id,
         tables::{validate_table_or_view_ident, validate_table_or_view_ident_creation},
         tabular::{
-            TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
-            commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            TabularRenameEnds, ask_create_at_destination, authorize_tabular_move,
+            claim_no_content_idempotency_key, commit_rename_with_reparent,
+            ensure_authorized_destination, ensure_rename_stays_in_namespace,
+            tabular_move_destination,
         },
     },
     service::{
@@ -22,7 +23,7 @@ use crate::{
         TabularListFlags, Transaction,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogTableAction, refusal_on,
+            CatalogTableAction, DecidingRequest, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
@@ -77,11 +78,11 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
     let decided = authorize_rename_table(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         &source,
         &destination,
-        move_destination.is_some(),
+        event_ctx.action().clone(),
         &state.v1_state,
     )
     .await;
@@ -163,20 +164,17 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
 
 /// `Rename` on the source table, then `CreateTable` on the destination namespace, then the
 /// move checks of [`authorize_tabular_move`]. A refusal before the move checks is recorded
-/// under the action the request named.
+/// under `requested`, the action the request named.
 async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
-    is_move: bool,
+    requested: CatalogTableAction,
     state: &State<A, C, S>,
-) -> std::result::Result<
-    DecidedAuthorization<
-        CatalogTableAction,
-        (ArcResolvedWarehouse, NamespaceHierarchy, TableInfo),
-        AuthZError,
-    >,
+) -> DecidedAuthorization<
+    CatalogTableAction,
+    (ArcResolvedWarehouse, NamespaceHierarchy, TableInfo),
     AuthZError,
 > {
     let authorizer = &state.authz;
@@ -200,40 +198,58 @@ async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: Secre
             TabularListFlags::active(),
         ),
     );
-    // The source first: the check on the destination names the source table.
-    let source = authorizer
-        .require_table_action(request_metadata, source?, CatalogTableAction::Rename)
-        .await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            CatalogNamespaceAction::CreateTable {
-                name: Some(destination.name.clone()),
-                table_id: Some(source.tabular().table_id()),
-                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+    let is_move = matches!(requested, CatalogTableAction::Move { .. });
+    // A rename within one namespace asks for `rename` itself; for a move it is a condition.
+    let rename_step = if is_move {
+        deciding.required()
+    } else {
+        deciding.clone()
+    };
+    let mut action = requested;
+    let result = async {
+        // The source first: the check on the destination names the source table.
+        let source = authorizer
+            .require_table_action(&rename_step, source?, CatalogTableAction::Rename)
+            .await?;
+        let create_at_destination_ns = CatalogNamespaceAction::CreateTable {
+            name: Some(destination.name.clone()),
+            table_id: Some(source.tabular().table_id()),
+            properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+        };
+        let destination_namespace = authorizer
+            .require_namespace_action(
+                &deciding.required(),
+                destination_namespace?,
+                ask_create_at_destination(create_at_destination_ns),
+            )
+            .await
+            .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+
+        let source_namespace = source.namespace().clone();
+        let ends = TabularRenameEnds {
+            source_namespace: &source_namespace,
+            destination_namespace,
+            is_move,
+        };
+        let (decided_on, moved) = authorize_tabular_move(
+            authorizer,
+            deciding,
+            ends,
+            source,
+            CatalogTableAction::rename_or_move,
+            |step, source, action| async move {
+                authorizer
+                    .require_table_action(&step, source.into(), action)
+                    .await
             },
         )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
-
-    let source_namespace = source.namespace().clone();
-    let ends = TabularRenameEnds {
-        source_namespace: &source_namespace,
-        destination_namespace,
-        is_move,
-    };
-    let decided = authorize_tabular_move(
-        authorizer,
-        request_metadata,
-        ends,
-        source,
-        CatalogTableAction::rename_or_move,
-        |source, action| authorizer.require_table_action(request_metadata, source.into(), action),
-    )
+        .await;
+        action = decided_on;
+        moved.map(|(destination_namespace, source)| {
+            let (warehouse, _, source_table_info) = source.into_parts();
+            (warehouse, destination_namespace, source_table_info)
+        })
+    }
     .await;
-    Ok(decided.map(|(destination_namespace, source)| {
-        let (warehouse, _, source_table_info) = source.into_parts();
-        (warehouse, destination_namespace, source_table_info)
-    }))
+    DecidedAuthorization::on(action, result)
 }

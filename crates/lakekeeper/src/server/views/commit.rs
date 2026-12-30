@@ -181,15 +181,15 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
     ViewInfo,
     SecurityModeSwitches,
 )> {
-    let authz_result = super::require_view_by_name(
+    let decided = super::require_view_by_name(
         state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         event_ctx.user_provided_entity().warehouse_id,
         view,
         event_ctx.action().clone(),
     )
     .await;
-    let authz_result = match authz_result {
+    let result = match decided {
         Ok(view) => decide_security_mode_switches::<C>(
             request,
             rules,
@@ -201,7 +201,7 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
         Err(e) => Err(e),
     };
 
-    let (event_ctx, (view, switches)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (view, switches)) = event_ctx.record_decided(result)?;
     security_mode::authorize_security_mode_switches(
         &state.authz,
         SwitchRecords {

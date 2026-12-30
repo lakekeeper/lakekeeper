@@ -136,7 +136,7 @@ Every record carries two kinds of version, and they answer different questions.
 ```json
 {
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "2.1"
@@ -237,7 +237,8 @@ Written for every authorization check. Every one carries `actions`, `entities`, 
 | `record_type`          | String          | Always `"authorization"` for this shape. Route on this field. |
 | `emitters`             | Object          | Every product that contributed to the record, with the version of its contribution: `{"lakekeeper": "1.2"}`. See [Two version numbers](#audit-emitter). |
 | `event_id`             | String          | This record's id, unique to it. Every copy of the line carries the same `event_id`, so you can use it to remove duplicates. It is a UUIDv7, so ids sort roughly by time. |
-| `request_id`           | String          | The request this record belongs to: the `x-request-id` the caller sent, in whatever form, or the id Lakekeeper generated and returned in that response header. The same value is on the request's other log lines and on the CloudEvents it publishes. |
+| `split`                | Object          | Only on a part of a record that was too long for one line: `id`, `index` and `total`. See [Long records](#audit-split-records). |
+| `request_id`           | String          | The request this record belongs to: the `x-request-id` the caller sent, cut to 256 bytes, or the id Lakekeeper generated and returned in that response header. The same value is on the request's other log lines and on the CloudEvents it publishes. |
 | `time`                 | String          | When the request was decided, in UTC, RFC 3339 with microseconds: `2026-02-15T14:20:50.758690Z`. It can be earlier than the subscriber's `timestamp`, which is when the line was written. |
 | `actions`              | Array           | The operations attempted. Always an array, even with one entry. Each entry has an `action_name` (e.g. `"read_data"`, `"drop"`, `"create_namespace"`) and optional fields describing what the caller asked for. See [Action Format](#action-format). |
 | `entities`             | Array           | The resources accessed. Always an array, even with one entry. Each entry has an `entity_type` and fields for that type (e.g. `warehouse_id`, `namespace`, `table`). See [Entity Format](#entity-format). |
@@ -246,7 +247,9 @@ Written for every authorization check. Every one carries `actions`, `entities`, 
 | `user_agent`           | String          | The caller's `User-Agent` request header, as sent, cut to 256 bytes. Absent when the request had no `User-Agent`, or one that was not valid text (for example an in-process call from a background worker). **Set by the client and not verified.** See below. |
 | `break_glass`          | String          | Present only when the caller sent the `x-break-glass` header with a non-empty value (after trimming). Almost no request does. The reason the caller gave for marking the request an emergency override, as sent (invalid bytes replaced), cut to 256 bytes. **Set by the client and not verified.** See below. |
 | `decision`             | String          | `"allowed"` or `"denied"`: the overall decision for the whole record. |
-| `authorizations`       | Array           | One entry per decision. Always present. Empty only when the request named nothing to check, such as an empty batch check. See [Per-decision breakdown](#per-decision-breakdown-authorizations). |
+| `authorizations`       | Array           | One entry per decision. Always present. Empty when the request named nothing to check, such as an empty batch check, or when it ended before any decision was reached. See [Per-decision breakdown](#per-decision-breakdown-authorizations). |
+| `hidden_objects`       | Integer         | Only on a request that lists objects and checks each of them: how many it left out because the caller may not see them. See [Listings](#audit-listings). |
+| `repeated_decisions`   | Integer         | Only on a batch check about another principal: how many decisions `authorizations` leaves out because they equal a listed one but for their object. See [Per-decision breakdown](#per-decision-breakdown-authorizations). |
 | `idempotency_key`      | String          | The request's `Idempotency-Key`. Absent when the caller sent none. Use it to link a retry to the request that did the work. See [Idempotent Replay Events](#replay-events). |
 | `context`              | Object          | Optional. Extra facts about the request that are not an action or an entity. Absent when there are none. See [Context fields](#audit-context-fields). |
 | `failure_reason`       | String          | Only on failed records. One of `action_forbidden`, `resource_not_found`, `cannot_see_resource`, `internal_authorization_error`, `internal_catalog_error`, `invalid_request_data`. |
@@ -259,22 +262,22 @@ The header is recorded as sent, not parsed into a client name. Values are free-f
 
 **`break_glass` records a claim, not a grant.** Any caller can send `x-break-glass`. Lakekeeper's built-in authorizers ignore it, so its presence does not mean the request got anything extra. What the request actually got is in `decision` and `authorizations`. A pluggable Authorizer that does act on the header reports this in `determined_by` (see [Per-decision breakdown](#per-decision-breakdown-authorizations)). The value is free text from the caller: match it against a ticket, never trust it as fact. Because it is easy to send, `break_glass` on an unexpected principal is worth an alert.
 
-**An authorization record records the attempt.** It is written before the operation makes its change. `"allowed"` means the caller was permitted to try, not that the change succeeded. If the operation fails afterwards, the request returns an error and the `"allowed"` record stays in the log. Records are written in the background, on a best-effort basis. The log is not a write-ahead log, and a missing operation record does not prove a change was rolled back.
+**An authorization record records the attempt.** A request that changes something writes it before the change. A request that only reads writes it after its last decision. `"allowed"` means the caller was permitted to try, not that the change succeeded. If the operation fails afterwards, the request returns an error and the `"allowed"` record stays in the log. Records are written in the background, on a best-effort basis. The log is not a write-ahead log, and a missing operation record does not prove a change was rolled back.
 
 **What counts as a denial.** A request can be refused by the authorizer, or by a rule outside the authorizer. Both are recorded the same way when the refusal is a *decision about this action on this resource*:
 
-- **Refusals by rule are denials.** For example: a catalog-managed (`system`) or provider-managed role that cannot be changed, a reserved tag definition, or a warehouse whose spec is locked. These are recorded as `decision: "denied"` with `failure_reason: action_forbidden`, like a missing permission. Some of these can never be allowed for anyone; `action_forbidden` still applies, because it means "not permitted", not "missing grant". The role and tag-definition rules are checked together with the authorizer, so the request gets one record. The warehouse spec lock can only be checked later, so the request gets an `"allowed"` record followed by a `"denied"` one. The same holds for a view commit that changes the version of a view with a protected owner property, such as `trino.run-as-owner`, and does not come from the owning trusted engine: an `"allowed"` `commit` record, then a `"denied"` one with error type `ProtectedViewVersionChange` (see [Property Protection](./view-security.md#property-protection)). A bootstrap that loses to a concurrent bootstrap gets an `"allowed"` `bootstrap` record, then a `"denied"` one with error type `ConcurrentBootstrap`. A call that [skips the soft-deletion window](./concepts.md#skipping-soft-deletion) of a warehouse, such as a drop with `force`, gets an `"allowed"` record for its own action, then a record of its own for `modify_soft_deletion` on the warehouse. That record is `"denied"` if the caller may not change the soft-deletion settings of the warehouse. Both records have the same `request_id`.
-- **A vague answer keeps a precise record.** So that a caller cannot learn whether something exists, some refusals answer "not found". The record keeps what happened: `resource_not_found` for an object that does not exist, `cannot_see_resource` for one the caller may not see, and `action_forbidden` for an action the caller may not take on an object it may see. A request for an object whose warehouse or namespace does not exist answers "not found" for the object it names, such as "table not found". Its record names that object, and `failure_entity_type` names what is missing, such as `"warehouse"`. A grant or tag request for an object in a warehouse of another project answers the same way, and its record carries `cannot_see_resource`. So do a register, a list of the namespaces below a parent, an undrop, and a task schedule or task list for a table, view or generic table, in a warehouse the caller may not use. A register by a caller who may not see the new table also answers "table not found", after the table is registered. After its `"allowed"` records, it gets a `"denied"` `get_metadata` record on the table with `cannot_see_resource`. The table stays. A request that names a task answers "task not found" when the task's warehouse, or its table, view or generic table, is missing or the caller may not see it; `failure_entity_type` names the entity that failed when the record does not name it. When a rename of a table, view or generic table is answered with the refusal of its destination namespace, the record is on the renamed object, with `failure_entity_type: "namespace"`. The record's `error` is the answer the caller got.
+- **Refusals by rule are denials.** For example: a catalog-managed (`system`) or provider-managed role that cannot be changed, a reserved tag definition, or a warehouse whose spec is locked. These are recorded as `decision: "denied"` with `failure_reason: action_forbidden`, like a missing permission. If the authorizer allowed the action, its entry stays, and the rule has an entry of its own that names it (see `catalog-rule` [below](#per-decision-breakdown-authorizations)). Some of these can never be allowed for anyone; `action_forbidden` still applies, because it means "not permitted", not "missing grant". The role and tag-definition rules are checked together with the authorizer, so the request gets one record. The warehouse spec lock can only be checked later, so the request gets an `"allowed"` record followed by a `"denied"` one. The same holds for a view commit that changes the version of a view with a protected owner property, such as `trino.run-as-owner`, and does not come from the owning trusted engine: an `"allowed"` `commit` record, then a `"denied"` one with error type `ProtectedViewVersionChange` (see [Property Protection](./view-security.md#property-protection)). A bootstrap that loses to a concurrent bootstrap gets an `"allowed"` `bootstrap` record, then a `"denied"` one with error type `ConcurrentBootstrap`. A call that [skips the soft-deletion window](./concepts.md#skipping-soft-deletion) of a warehouse, such as a drop with `force`, gets an `"allowed"` record for its own action, then a record of its own for `modify_soft_deletion` on the warehouse. That record is `"denied"` if the caller may not change the soft-deletion settings of the warehouse. Both records have the same `request_id`.
+- **A vague answer keeps a precise record.** So that a caller cannot learn whether something exists, some refusals answer "not found". The record keeps what happened: `resource_not_found` for an object that does not exist, `cannot_see_resource` for one the caller may not see, and `action_forbidden` for an action the caller may not take on an object it may see. A request for an object whose warehouse or namespace does not exist answers "not found" for the object it names, such as "table not found". Its record names that object, and `failure_entity_type` names what is missing, such as `"warehouse"`. A grant or tag request for an object in a warehouse of another project answers the same way, and its record carries `cannot_see_resource`. So do a register, a list of the namespaces below a parent, an undrop, and a task schedule or task list for a table, view or generic table, in a warehouse the caller may not use. A register by a caller who may not see the new table also answers "table not found", after the table is registered. After its `"allowed"` record, it gets a second record for the same action, `"denied"` with `cannot_see_resource`. The table stays. A request that names a task answers "task not found" when the task's warehouse, or its table, view or generic table, is missing or the caller may not see it; `failure_entity_type` names the entity that failed when the record does not name it. When a rename of a table, view or generic table is answered with the refusal of its destination namespace, the record is on the renamed object, with `failure_entity_type: "namespace"`. The record's `error` is the answer the caller got.
 - **Write failures are not denials.** A duplicate name, a tag definition still in use, a failed database or storage write: these happen *after* authorization succeeded. The `"allowed"` record stays, and no second authorization record is written. The missing operation record for the change shows that it did not happen.
 
-`decision` alone does not separate refusals from outages. Every failed authorization is marked `"denied"`, including when no verdict was reached; for example, an outage of the catalog or authorizer during the check gives `decision: "denied"` with a `5xx` code. If the catalog or authorizer cannot be reached after a create or a register has committed the new table, the request gets a `"denied"` `get_metadata` record on the table after its `"allowed"` records. The table stays. To select real refusals, also filter on the reason:
+`decision` alone does not separate refusals from outages. Every failed authorization is marked `"denied"`, including when no verdict was reached; for example, an outage of the catalog or authorizer during the check gives `decision: "denied"` with a `5xx` code. If the catalog or authorizer cannot be reached after a create or a register has committed the new table, the request gets a second record for the same action, `"denied"`, after its `"allowed"` one. The table stays. To select real refusals, also filter on the reason:
 
 ```jq
 select(.decision == "denied" and .failure_reason as $r
        | $r == "action_forbidden" or $r == "resource_not_found" or $r == "cannot_see_resource")
 ```
 
-The same set is selected by `authorizations[].allowed == false`. Because one request can produce both an `"allowed"` and a `"denied"` record (see the warehouse spec lock, the view version change, the soft-deletion window and the register of a table the caller may not see above), count denials per request, not per record.
+The same set is selected by an entry in `authorizations[]` with `allowed: false` and a `purpose` other than `response`. Because one request can produce both an `"allowed"` and a `"denied"` record (see the warehouse spec lock, the view version change, the soft-deletion window and the register of a table the caller may not see above), count denials per request, not per record.
 
 **Actor Types** {#actor-types}
 
@@ -458,29 +461,62 @@ Six fields describe the **scope**, plus `principal` when the scope names one pri
 
 Every authorization record has an `authorizations` array:
 
-- A normal single-check API call: one entry, built from the record's top-level fields.
-- `/management/v1/action/batch-check`: one entry per check, in request order.
+- An API call: one entry for the action the request asked for, on each object it named. After it come the other decisions behind the answer, for example whether the caller may see the object. The `purpose` of an entry says which kind it is. A requested action that was never checked, because the request was refused before, has no entry. It is in the top-level `actions`.
+- A listing: an entry for each object it shows. See [Listings](#audit-listings).
+- A create or a register of a table: a second record, written once the table exists, with the same `request_id` and action. Its entries are `response` decisions on the new table: what the response may show, such as storage credentials. Only the first record has the `requested` entry.
+- `/management/v1/action/batch-check`: one entry per check, in request order, with `purpose: requested`. A check whose action names a namespace, such as the destination of a `move`, also has a `required` entry with the same `id`: whether the caller may see that namespace. A request about another principal also has `required` entries without an `id` for the action `introspect_permissions`: whether the caller may ask about that principal on an object. The answer is often the same for all objects. So if the same policies allow it for the same principal, only the first object has an entry, and `repeated_decisions` counts the others. A refusal and a decision in which a policy failed always have their own entry. If the caller may not ask, the request fails. The checks that were answered still have their `allowed` and their policies; the others have no `allowed`. If a named object does not exist and the request sets `error-on-not-found`, no check is made, no entry has an `allowed`, and `error` says why the request failed.
+- The `get_*_actions` endpoints: a `response` entry for each action the answer reports, with its result. A request about another principal starts with a `requested` entry for `introspect_permissions`: whether the caller may ask about that principal, and which policies decided it. If the caller may not ask, it is the only entry.
+- The `grantable-privileges` endpoints of a resource: a `response` entry for each privilege, with the action `apply_grants` and the privilege in `privileges`. It says whether the caller could grant the privilege. Nothing is granted. A request about another principal starts with the same `requested` entry as the `get_*_actions` endpoints.
+- A grant request: one entry for the whole grant, with the policies of all its decisions together. If parts of it are refused, `refused_grants` names them.
 - A request with nothing to check, such as a batch check with `checks: []` or a transaction commit with no table changes: an empty array. `decision` still holds the result.
-- The `get_*_actions` endpoints: one entry for the `introspect_permissions` action. The actions the principal holds are in the response body, not in this array.
 
-So one query works for single and batch records: go through `authorizations[]` and read each entry's `allowed`.
+To read only what the caller asked for, go through `authorizations[]` and keep the entries with `purpose: requested`. This works for single and batch records.
 
 Each entry stands on its own; you do not need to combine it with the top-level fields:
 
 | Field           | Type    | Description                                                                          |
 |-----------------|---------|--------------------------------------------------------------------------------------|
 | `id`            | String  | Identifier of this entry. When the client gives an `id` on a batch-check input, it appears here as sent, and the API response returns the same value. When the client gives none, the API response has no id, and the audit entry uses the item's zero-based position instead. **The API response never carries position-based ids; only the audit entry does.** Absent on single-check entries. |
-| `for_principal` | Object  | Optional. The principal whose permission was checked, when it is not the caller: `{"user": "..."}` or `{"role": "..."}`, the user form with `email` when [user emails](#audit-user-emails) are enabled and it is known. Absent means the caller. |
+| `purpose`       | String  | Why the record lists this decision. `requested`: the action the request asked for, or one check of a batch check. `required`: another decision the request also needed, for example whether the caller may see the object. `response`: a question whose answer only shapes what the caller gets back, for example `write_data` when a table is loaded. The action of the entry was not carried out: `apply_grants` here says that the caller could grant the privilege, not that a grant was made. A refusal here does not refuse the request. For what a request did, read the top-level `actions`. When two fit, the first in this order is used. A later version may add a value. |
+| `for_principal` | Object  | Optional. The principal whose permission was checked, when it is not the caller: `{"user": "..."}` or `{"role": "..."}`, the user form with `email` when [user emails](#audit-user-emails) are enabled and it is known. Absent means the caller. A check of a batch check that names an `identity` always has it, also when that is the caller. On a `requested` entry for `introspect_permissions` or `introspect_authorization`, and on a `required` one for `introspect_permissions`, the permission is the caller's and `for_principal` names the principal the caller asks about. |
 | `action`        | Object  | One action, in the same shape as an entry of `actions`.                              |
 | `entity`        | Object  | One entity, in the same shape as an entry of `entities`.                             |
-| `allowed`       | Boolean | Whether this check was permitted. `false` means a definite refusal, by the authorizer or by a rule outside it (see [What counts as a denial](#authorization-events)); `error.type` tells which, and a refusal by rule has an empty `determined_by`. Absent when no verdict was reached, as with `internal_authorization_error`, `internal_catalog_error` or `invalid_request_data`. On a record denied with `action_forbidden`, `resource_not_found` or `cannot_see_resource`, every entry is normally `false`; an endpoint that records its own checks gives each entry its own verdict, so a denied record can have an entry with `true`. |
+| `allowed`       | Boolean | Whether this check was permitted. `false` means a definite refusal, by the authorizer or by a rule outside it (see [What counts as a denial](#authorization-events)); `error.type` tells which. Absent when no verdict was reached, as with `internal_authorization_error`, `internal_catalog_error` or `invalid_request_data`. Each entry has the verdict of its own decision, so a denied record can have an entry with `true`, also the `requested` one: another decision then refused the request. The `requested` entry has no `allowed` when the check gave no answer. |
 | `determined_by` | Array   | What decided this entry. Always present; `[]` when the authorizer reports nothing (OpenFGA and allow-all never do). Each element is one of the kinds below. This is about one decision; `privilege_source` is about the caller. `POST /management/v1/action/batch-check` returns the same elements, under the name `determined-by`. |
-| `evaluation_errors` | Array | The policies the authorizer skipped while deciding this entry's `action`, because evaluating them failed. Always present. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]` when the authorizer reports none (OpenFGA and allow-all never do); every other entry carries `[]`. A non-empty list means a policy is broken: a skipped `forbid` policy can let requests through. |
+| `evaluation_errors` | Array | The policies the authorizer skipped while deciding this entry's `action`, because evaluating them failed. Always present; `[]` when the authorizer reports none (OpenFGA and allow-all never do). A non-empty list means a policy is broken: a skipped `forbid` policy can let requests through. |
+| `refused_grants` | Array | Only on an `apply_grants` entry that is refused: the parts of the request the caller may not apply. Each has the `operation` (`grant` or `revoke`), the `privilege`, and the `principal` who would get or lose it, in the same shape as `for_principal`. |
+
+A record leaves out these decisions, unless a policy failed in them:
+
+- The answer to a question that was asked at the same time as the one that refused the request, because it had no effect. The requested action keeps its entry. If a request names several objects, the record goes through them in the order of the request, up to the object that refused it. Whether the caller may see the objects after it is left out.
+- The decision on an object that a listing hides. The record counts these objects in `hidden_objects`.
+- The `use` check on the warehouse and the check whether the caller may see the table, when a request to the S3 signer passes them. An engine sends such a request for every file it reads. The record of the table load before it has both checks.
+
+An action checked more than once for the same object and principal in one request has one entry.
+
+**Listings** {#audit-listings}
+
+A request that lists tables, views, namespaces, projects or warehouses checks each object, if the caller may not list everything. The record then has a `response` entry for each object the answer shows, with the policies that allowed it. `hidden_objects` is the number of objects that were left out because the caller may not see them. The record does not name them, unless a policy failed while it was checked: that entry is there, with its `evaluation_errors`.
+
+To find out why a caller does not see an object, ask `POST /management/v1/action/batch-check` for the action `include_in_list` on it. The answer names the policies.
+
+**Long records** {#audit-split-records}
+
+Many log systems cut or drop long lines. Lakekeeper therefore writes an authorization record whose line would be longer than 8 KiB as several records, called parts. Each part is a complete JSON record with its own `event_id`. The `split` object links the parts:
+
+| Field   | Type    | Description                                            |
+|---------|---------|--------------------------------------------------------|
+| `id`    | String  | The same on all parts of one record.                   |
+| `index` | Integer | The place of this part in the record, starting at `1`. |
+| `total` | Integer | The number of parts.                                   |
+
+Each part holds whole entries of `authorizations`, and names in `entities` those its entries are about. `actions` is the same on every part if the list is up to 1 KiB long. If it is longer, a part has in full the actions its entries are about, and only the `action_name` of the others. The other fields, such as `decision`, `actor` and `request_id`, are the same on every part and describe the whole record. To get the whole record, collect the parts with the same `split.id` and join their `authorizations` in the order of `index`. To count records, count each `split.id` once. A record that is not split has no `split` object. An entry is never cut, so a part with one very long entry can be longer than 8 KiB. A record is not split either if the fields that every part repeats take more than half of a line.
 
 Each `determined_by` element is a flat object. Its `type` names the kind:
 
 - `policy`: a matched policy.
 - `system-authority`: a built-in authority, not a configured policy, decided the allow. For example, a recovery grant that lets a privileged system role act despite a policy that would forbid it.
+- `catalog-rule`: a fixed rule decided, not a policy. Most of these rules refuse, whatever the authorizer says. For example, no one can delete a `system` role, and a tag that does not exist cannot be set on a table. One rule allows: `same_answer_for_everyone`, on an `introspect_permissions` entry. The caller needs no right to ask, because everyone gets the same answer.
 - `admission-gate`: an admission gate would refuse this user, so the request is denied whatever the policies say.
 
 | `type`             | Field       | Type   | Description                                                                               |
@@ -491,6 +527,7 @@ Each `determined_by` element is a flat object. Its `type` names the kind:
 | `policy`           | `source`    | String | Opaque origin of the policy. Absent when unknown.                                         |
 | `system-authority` | `source`    | String | Opaque identifier of the built-in authority. Absent when unknown.                         |
 | `system-authority` | `reason`    | String | Readable reason the authority applied. Absent when none is given.                         |
+| `catalog-rule`     | `rule`      | String | The rule. A rule that refuses has the type of the error it answers with, such as `SystemRoleImmutable`. The rule that allows is `same_answer_for_everyone`. Always present. |
 | `admission-gate`   | `gate`      | String | Name of the admission gate that would refuse the user. Always present.                    |
 | `admission-gate`   | `check`     | String | The check within that gate that decided. Absent when the gate names none.                 |
 
@@ -524,7 +561,7 @@ A field with no value is left out, never written as `null`. This holds everywher
   "message": "Authorization succeeded event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "authorization",
   "emitters": {
     "lakekeeper": "1.2"
@@ -553,6 +590,7 @@ A field with no value is left out, never written as `null`. This holds everywher
   "decision": "allowed",
   "authorizations": [
     {
+      "purpose": "requested",
       "action": {
         "action_name": "create_warehouse",
         "name": "demo"
@@ -581,7 +619,7 @@ A field with no value is left out, never written as `null`. This holds everywher
   "message": "Authorization failed event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "authorization",
   "emitters": {
     "lakekeeper": "1.2"
@@ -611,6 +649,7 @@ A field with no value is left out, never written as `null`. This holds everywher
   "decision": "denied",
   "authorizations": [
     {
+      "purpose": "requested",
       "action": {
         "action_name": "drop"
       },
@@ -650,7 +689,7 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
   "message": "Authorization succeeded event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "authorization",
   "emitters": {
     "lakekeeper": "1.2"
@@ -685,6 +724,7 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
   "authorizations": [
     {
       "id": "warehouse-delete",
+      "purpose": "requested",
       "for_principal": {
         "user": "oidc~cfb55bf6-fcbb-4a1e-bfec-30c6649b52f8"
       },
@@ -701,6 +741,7 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
     },
     {
       "id": "1",
+      "purpose": "requested",
       "for_principal": {
         "user": "oidc~cfb55bf6-fcbb-4a1e-bfec-30c6649b52f8"
       },
@@ -889,7 +930,7 @@ The record never holds a secret: no secret key, no session token, no SAS token a
   "message": "Storage credentials vended",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper": "1.2"
@@ -959,7 +1000,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP role resolution complete",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -992,7 +1033,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP user not found; returning empty role list",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1025,7 +1066,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP search matched multiple entries; cannot resolve principal unambiguously",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1059,7 +1100,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "branching DN regex did not match; explicit no-roles outcome",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1107,7 +1148,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "No role provider handled user; user will have no provider-assigned roles",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1140,7 +1181,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "Resolved role assignments for user",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1193,7 +1234,7 @@ Many records for one `provider_id` usually mean that the subject claim does not 
   "message": "the directory has no entry for the user; they get none of its groups",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.1"
@@ -1232,7 +1273,7 @@ A `WARN` line without PII is also written to the general log. This outcome point
   "message": "stale provider(s) failed to refresh; serving cached roles",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1389,7 +1430,7 @@ cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and .actor.pr
 cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.entities // [])[]; .table == "my_table"))'
 
 # Any denied decision, single check or inside a batch
-cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.authorizations // [])[]; .allowed == false))'
+cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.authorizations // [])[]; .allowed == false and .purpose != "response"))'
 
 # Permissions checked for a specific user (introspection / batch-check)
 cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.authorizations // [])[]; .["for_principal"].user == "oidc~cfb55bf6-fcbb-4a1e-bfec-30c6649b52f8"))'
@@ -1401,7 +1442,7 @@ cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.act
 cat logs.json | jq -R -r 'fromjson? | select(.event_source == "audit") | .user_agent // "(none sent)"' | sort | uniq -c | sort -rn
 
 # Refused attempts to grant privileges TO a specific principal
-cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.actions // [])[]; .action_name == "apply_grants" and any((.principals // [])[]; .user == "oidc~alice")) and any((.authorizations // [])[]; .allowed == false))'
+cat logs.json | jq -R 'fromjson? | select(.event_source == "audit" and any((.actions // [])[]; .action_name == "apply_grants" and any((.principals // [])[]; .user == "oidc~alice")) and any((.authorizations // [])[]; .allowed == false and .purpose != "response"))'
 ```
 
 ## Best Practices

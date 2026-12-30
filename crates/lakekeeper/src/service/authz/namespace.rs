@@ -5,24 +5,27 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
     WarehouseId,
-    api::RequestMetadata,
     service::{
         AuthZNamespaceInfo, CatalogBackendError, CatalogGetNamespaceError,
         InvalidNamespaceIdentifier, NamespaceId, NamespaceIdentOrId, NamespaceNotFound,
         NamespaceWithParent, ResolvedWarehouse, SerializationError,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AskedAction, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
-            CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError, MustUse,
-            UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
-            decided_together,
-            hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
+            CatalogNamespaceAction, CatalogWarehouseAction, DecidingRequest, IsAllowedActionError,
+            MustUse, UserOrRole,
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
+            },
+            both_allowed,
+            guard::RequiredActions,
+            hiding_rules::{ObjectAccessOutcome, ReadsGrants},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, DecidedAuthorization,
-            context::EntityType, delegate_authorization_failure_source,
+            context::{EntityDescriptor, EntityField, EntityType, UserProvidedNamespace},
+            delegate_authorization_failure_source,
         },
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, MissingObject, NamespaceDecisionScope,
@@ -319,84 +322,84 @@ delegate_authorization_failure_source!(RequireNamespaceActionError => {
 
 #[async_trait::async_trait]
 pub trait AuthzNamespaceOps: Authorizer {
+    /// Requires `action` on the namespace, as [`Self::require_namespace_actions`] does.
     async fn require_namespace_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         namespace: AwaitingAuthorization<NamespaceDecisionScope>,
-        action: impl Into<Self::NamespaceAction> + Send,
+        action: impl Into<AskedAction<Self::NamespaceAction>> + Send,
     ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
-        let action: Self::NamespaceAction = action.into();
-        self.require_namespace_actions(metadata, namespace, &[action])
+        let action: AskedAction<Self::NamespaceAction> = action.into();
+        self.require_namespace_actions(deciding, namespace, &[action])
             .await
     }
 
     /// Requires every one of `actions` on the namespace, and in the same call whether the
     /// caller can see it. A refusal names the first refused action in the order given, and
     /// names the namespace as the request named it.
-    async fn require_namespace_actions<A: Into<Self::NamespaceAction> + Clone + Send + Sync>(
+    async fn require_namespace_actions<
+        A: Into<AskedAction<Self::NamespaceAction>> + Clone + Send + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         namespace: AwaitingAuthorization<NamespaceDecisionScope>,
         actions: &[A],
     ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
-        let scope = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
-        let actions: Vec<Self::NamespaceAction> = actions.iter().cloned().map(Into::into).collect();
-        let can_see: Self::NamespaceAction = CAN_SEE_PERMISSION.into();
-        let can_see_is_required = actions.contains(&can_see);
-        let asked = require_asks(&can_see, &actions);
-        let namespace = &scope.namespace().namespace;
-        let checks: Vec<(&NamespaceWithParent, Self::NamespaceAction)> = asked
-            .iter()
-            .map(|action| (namespace, action.clone()))
-            .collect();
-        let allowed = are_allowed_actions_on_namespaces(
-            self,
-            metadata,
-            None,
-            scope.warehouse(),
-            &scope.parent_namespaces(),
-            &checks,
-            scope.tags(),
-        )
-        .await?
-        .into_allowed();
-        let warehouse_id = scope.warehouse().warehouse_id;
-        match conclude_require(asked.into_iter().zip(allowed), can_see_is_required) {
-            ObjectAccessOutcome::Allowed => Ok(scope),
-            ObjectAccessOutcome::Forbidden(action) => Err(AuthZNamespaceActionForbidden::new(
-                warehouse_id,
-                scope.requested().clone(),
-                &action,
-            )
-            .into()),
-            ObjectAccessOutcome::Hidden => Err(AuthZCannotSeeNamespace::new_forbidden(
-                warehouse_id,
-                scope.requested().clone(),
-            )
-            .into()),
-        }
+        let required: Vec<AskedAction<Self::NamespaceAction>> =
+            actions.iter().cloned().map(Into::into).collect();
+        let scope = match namespace.open_for_decision() {
+            FoundOrMissing::Found(scope) => scope,
+            FoundOrMissing::Missing(missing) => {
+                let entity = namespace_entity(missing.warehouse_id(), missing.requested());
+                deciding.refused_by_rule(&required, &entity);
+                return Err(AuthZCannotSeeNamespace::new_missing(missing).into());
+            }
+        };
+        let question = RequiredActions::new(CAN_SEE_PERMISSION.into(), &required);
+        let step = deciding.step();
+        let decisions = decide_on_namespace(self, &step, &scope, question.asked()).await?;
+        let outcome = question.conclude(&step, &decisions);
+        answer_for_namespace(scope, outcome)
+    }
+
+    /// Requires `action`, a listing of what is in the namespace, and decides whether the caller
+    /// may list everything there. That is an extra: a refusal only means that each listed object
+    /// is decided on.
+    async fn require_namespace_listing(
+        &self,
+        deciding: &DecidingRequest<'_>,
+        namespace: AwaitingAuthorization<NamespaceDecisionScope>,
+        action: impl Into<AskedAction<Self::NamespaceAction>> + Send,
+    ) -> Result<(NamespaceDecisionScope, bool), RequireNamespaceActionError> {
+        let scope = self
+            .require_namespace_action(deciding, namespace, action)
+            .await?;
+        let everything = AskedAction::from(CatalogNamespaceAction::ListEverything).extra();
+        let decisions = decide_on_namespace(self, deciding, &scope, &[everything]).await?;
+        let can_list_everything = decisions.first().is_some_and(|decision| decision.allowed);
+        Ok((scope, can_list_everything))
     }
 
     /// Decides each of `actions` on the namespace for `for_user`, or for the caller if `None`,
     /// and requires none of them.
     async fn are_allowed_namespace_actions_arr<
         const N: usize,
-        A: Into<Self::NamespaceAction> + Send,
+        A: Into<AskedAction<Self::NamespaceAction>> + Send,
     >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         namespace: &NamespaceDecisionScope,
         actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
         let info = &namespace.namespace().namespace;
-        let checks: Vec<(&NamespaceWithParent, Self::NamespaceAction)> = actions
+        let checks: Vec<(&NamespaceWithParent, AskedAction<Self::NamespaceAction>)> = actions
             .into_iter()
             .map(|action| (info, action.into()))
             .collect();
         let allowed = are_allowed_actions_on_namespaces(
             self,
-            metadata,
+            deciding,
             for_user,
             namespace.warehouse(),
             &namespace.parent_namespaces(),
@@ -417,21 +420,28 @@ pub trait AuthzNamespaceOps: Authorizer {
     /// namespace that is not in `batch` is refused.
     async fn are_allowed_namespace_actions_in_batch<T: AuthZNamespaceInfo>(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
         namespaces: &[T],
-        action: impl Into<Self::NamespaceAction> + Send,
+        action: impl Into<AskedAction<Self::NamespaceAction>> + Send,
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let action: Self::NamespaceAction = action.into();
+        let action: AskedAction<Self::NamespaceAction> = action.into();
         let in_batch = |namespace: &T| batch.namespaces().contains_key(&namespace.namespace_id());
-        let checks: Vec<(&T, Self::NamespaceAction)> = namespaces
+        let checks: Vec<(&T, AskedAction<Self::NamespaceAction>)> = namespaces
             .iter()
-            .filter(|namespace| in_batch(namespace))
+            .filter(|namespace| {
+                let in_batch = in_batch(namespace);
+                if !in_batch {
+                    let entity = listed_namespace_entity(*namespace);
+                    deciding.refused_by_rule(std::slice::from_ref(&action), &entity);
+                }
+                in_batch
+            })
             .map(|namespace| (namespace, action.clone()))
             .collect();
         let mut decided = are_allowed_actions_on_namespaces(
             self,
-            metadata,
+            deciding,
             None,
             batch.warehouse(),
             batch.namespaces(),
@@ -454,36 +464,117 @@ pub trait AuthzNamespaceOps: Authorizer {
 
 impl<T> AuthzNamespaceOps for T where T: Authorizer {}
 
+/// The namespace as an entry of a record names it.
+pub(super) fn namespace_entity(
+    warehouse_id: WarehouseId,
+    requested: &NamespaceIdentOrId,
+) -> EntityDescriptor {
+    UserProvidedNamespace::new(warehouse_id, requested.clone()).descriptor()
+}
+
+/// The namespace as a listing names it: by its stored path and its id.
+fn listed_namespace_entity(namespace: &impl AuthZNamespaceInfo) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::Namespace)
+        .field(EntityField::WarehouseId, &namespace.warehouse_id())
+        .field(
+            EntityField::Namespace,
+            &namespace.namespace().namespace_ident,
+        )
+        .field(EntityField::NamespaceId, &namespace.namespace_id())
+}
+
+/// The authorizer's decision on each of `actions` on the namespace of `scope`, for the caller, in
+/// order.
+async fn decide_on_namespace<Z: Authorizer>(
+    authorizer: &Z,
+    deciding: &DecidingRequest<'_>,
+    scope: &NamespaceDecisionScope,
+    actions: &[AskedAction<Z::NamespaceAction>],
+) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+    let namespace = &scope.namespace().namespace;
+    let checks: Vec<_> = actions
+        .iter()
+        .map(|action| (namespace, action.clone()))
+        .collect();
+    let entity = namespace_entity(scope.warehouse().warehouse_id, scope.requested());
+    let deciding = &deciding.on_object_named_unless_set(entity);
+    are_allowed_actions_on_namespaces(
+        authorizer,
+        deciding,
+        None,
+        scope.warehouse(),
+        &scope.parent_namespaces(),
+        &checks,
+        scope.tags(),
+    )
+    .await
+    .map(MustUse::into_inner)
+}
+
+/// The scope, or the refusal that answers for `outcome`.
+fn answer_for_namespace<A: NamespaceAction>(
+    scope: NamespaceDecisionScope,
+    outcome: ObjectAccessOutcome<AskedAction<A>>,
+) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
+    let warehouse_id = scope.warehouse().warehouse_id;
+    match outcome {
+        ObjectAccessOutcome::Allowed => Ok(scope),
+        // The error names the action as the record does, without stored data that the authorizer
+        // got with it.
+        ObjectAccessOutcome::Forbidden(asked) => Err(AuthZNamespaceActionForbidden {
+            warehouse_id,
+            namespace: scope.requested().clone(),
+            action: asked.recorded_as.log_string(),
+        }
+        .into()),
+        ObjectAccessOutcome::Hidden => Err(AuthZCannotSeeNamespace::new_forbidden(
+            warehouse_id,
+            scope.requested().clone(),
+        )
+        .into()),
+    }
+}
+
 /// The authorizer's decision on each action of `actions` on its namespace, all of them in
 /// `warehouse`, for `for_user`, or for the caller if `None`, in order. Handlers decide on
 /// decision scopes, through the methods of [`AuthzNamespaceOps`].
 pub(super) async fn are_allowed_actions_on_namespaces<
     Z: Authorizer,
-    A: Into<Z::NamespaceAction> + Send + Clone + Sync,
+    A: Into<AskedAction<Z::NamespaceAction>> + Send + Clone + Sync,
 >(
     authorizer: &Z,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     for_user: Option<&UserOrRole>,
     warehouse: &ResolvedWarehouse,
     parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
     actions: &[(&impl AuthZNamespaceInfo, A)],
     tags: &TagsOfRequestedObjects,
 ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-    let actions: Vec<((_, Z::NamespaceAction), _)> = actions
+    let actions: Vec<ActionToDecide<_, Z::NamespaceAction>> = actions
         .iter()
         .map(|(namespace, action)| {
             let facts = AccessCheckFacts {
                 warehouse_id: Some(namespace.warehouse_id()),
                 data_plane: false,
             };
-            ((*namespace, action.clone().into()), facts)
+            let asked: AskedAction<Z::NamespaceAction> = action.clone().into();
+            let question = deciding.question(&asked, || listed_namespace_entity(*namespace));
+            ActionToDecide {
+                object: *namespace,
+                action: asked.action,
+                facts,
+                question,
+            }
         })
         .collect();
     are_allowed_actions(
-        metadata,
+        deciding,
         Some(warehouse.warehouse_id),
         ActingPrincipal::for_user(for_user),
-        "namespace",
+        ObjectKind {
+            name: "namespace",
+            id: |namespace: &&_| AuthZNamespaceInfo::namespace_id(*namespace).to_string(),
+        },
         actions,
         |undecided, principal| {
             Box::pin(async move {
@@ -493,7 +584,7 @@ pub(super) async fn are_allowed_actions_on_namespaces<
                 require_decision_tags(authorizer, tags, targets)?;
                 authorizer
                     .are_allowed_namespace_actions_impl(
-                        metadata,
+                        deciding,
                         principal.user.as_ref(),
                         warehouse,
                         parent_namespaces,
@@ -508,39 +599,18 @@ pub(super) async fn are_allowed_actions_on_namespaces<
     .map(MustUse::from)
 }
 
-/// Whether the caller may list everything in the namespace of `namespace`, for a listing that
-/// a request narrows to that namespace. "Not found" for a missing namespace, or one the caller
-/// may not see, is the outer error; the authorizer's error is the inner one.
+/// Whether the caller may list everything in the namespace of `namespace`, for a listing that a
+/// request narrows to that namespace. A missing namespace, or one the caller may not see, answers
+/// "not found".
 pub(crate) async fn may_list_everything_in<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     namespace: AwaitingAuthorization<NamespaceDecisionScope>,
-) -> Result<Result<bool, IsAllowedActionError>, AuthZCannotSeeNamespace> {
-    let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
-    let allowed = authorizer
-        .are_allowed_namespace_actions_arr(
-            metadata,
-            None,
-            &namespace,
-            [
-                CatalogNamespaceAction::GetMetadata,
-                CatalogNamespaceAction::ListEverything,
-            ],
-        )
-        .await;
-    let [can_see, can_list_everything] = match allowed {
-        Ok(allowed) => allowed.into_inner(),
-        Err(error) => return Ok(Err(error)),
-    };
-    if !can_see {
-        let warehouse_id = namespace.warehouse().warehouse_id;
-        let requested = namespace.requested().clone();
-        return Err(AuthZCannotSeeNamespace::new_forbidden(
-            warehouse_id,
-            requested,
-        ));
-    }
-    Ok(Ok(can_list_everything))
+) -> Result<bool, RequireNamespaceActionError> {
+    let (_, can_list_everything) = authorizer
+        .require_namespace_listing(&deciding.required(), namespace, CAN_SEE_PERMISSION)
+        .await?;
+    Ok(can_list_everything)
 }
 
 /// Decides the move of `namespace` under the name `name` into `parent`, or into the warehouse
@@ -557,46 +627,53 @@ pub(crate) async fn may_list_everything_in<A: Authorizer>(
 ///
 /// The `Move` it decides on has the parent's stored path and `name` as its destination.
 /// `AcceptMovedNamespace` names the namespace's stored path. The errors answer as
-/// [`decided_together`] orders them, the moved namespace first. A 403 prints the action with
+/// [`both_allowed`] orders them, the moved namespace first. A 403 prints the action with
 /// its paths, so this order keeps it from printing the stored path of an end the caller may
 /// not see.
 ///
 /// A missing namespace answers before anything is asked. With a missing parent, only whether
 /// the caller may see the namespace is asked, so that a namespace the caller may not see still
-/// answers first. Neither decides on a `Move`: the `Err` is recorded under the action the
-/// request named.
+/// answers first. Neither decides on a `Move`: they are recorded under the action the request
+/// named.
 ///
 /// Returns the namespace, and the destination the move was decided on.
 pub(crate) async fn require_namespace_move<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     namespace: AwaitingAuthorization<NamespaceDecisionScope>,
     parent: Option<AwaitingAuthorization<NamespaceDecisionScope>>,
     name: &str,
     force: bool,
-) -> Result<
-    DecidedAuthorization<
-        CatalogNamespaceAction,
-        (NamespaceDecisionScope, DecidedNamespaceDestination),
-        AuthZError,
-    >,
+) -> DecidedAuthorization<
+    CatalogNamespaceAction,
+    (NamespaceDecisionScope, DecidedNamespaceDestination),
     AuthZError,
 > {
-    let namespace = namespace
-        .open_or(AuthZCannotSeeNamespace::new_missing)
-        .map_err(RequireNamespaceActionError::from)?;
+    let namespace = match namespace.open_or(AuthZCannotSeeNamespace::new_missing) {
+        Ok(namespace) => namespace,
+        Err(missing) => {
+            let missing = RequireNamespaceActionError::from(missing).into();
+            return DecidedAuthorization::on_named_action(Err(missing));
+        }
+    };
     let parent = match parent.map(AwaitingAuthorization::open_for_decision) {
         None => None,
         Some(FoundOrMissing::Found(parent)) => Some(parent),
         Some(FoundOrMissing::Missing(missing)) => {
+            let deciding = deciding.required();
             let seen = authorizer
-                .require_namespace_action(metadata, namespace.into(), CAN_SEE_PERMISSION)
+                .require_namespace_action(&deciding, namespace.into(), CAN_SEE_PERMISSION)
                 .await;
             let error = match seen {
-                Ok(_) => AuthZCannotSeeNamespace::new_missing(missing).into(),
+                Ok(_) => {
+                    let entity = namespace_entity(missing.warehouse_id(), missing.requested());
+                    let can_see = AskedAction::<A::NamespaceAction>::from(CAN_SEE_PERMISSION);
+                    deciding.refused_by_rule(&[can_see], &entity);
+                    AuthZCannotSeeNamespace::new_missing(missing).into()
+                }
                 Err(hidden) => hidden,
             };
-            return Err(error.into());
+            return DecidedAuthorization::on_named_action(Err(error.into()));
         }
     };
 
@@ -615,6 +692,8 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
     let action = CatalogNamespaceAction::Move { destination, force };
     let source = Arc::new(namespace.namespace().canonical_ident().as_ref().clone());
 
+    let steps = [deciding.step(), deciding.required().step()];
+    let [move_step, arrival_step] = &steps;
     let arrival = async {
         if let Some(parent) = parent {
             let actions = [
@@ -624,10 +703,11 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
                 },
                 CatalogNamespaceAction::AcceptMovedNamespace { source },
             ];
-            let arrived = authorizer
-                .require_namespace_actions(metadata, parent.into(), &actions)
-                .await;
-            return arrived.map(drop).map_err(AuthZError::from);
+            return authorizer
+                .require_namespace_actions(arrival_step, parent.into(), &actions)
+                .await
+                .map(drop)
+                .map_err(AuthZError::from);
         }
         let actions = [
             CatalogWarehouseAction::CreateNamespace {
@@ -636,19 +716,23 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
             },
             CatalogWarehouseAction::AcceptMovedNamespace { source },
         ];
-        let warehouse = namespace.to_warehouse_scope().into();
-        let arrived = authorizer
-            .require_warehouse_actions(metadata, warehouse, &actions)
-            .await;
-        arrived.map(drop).map_err(AuthZError::from)
+        authorizer
+            .require_warehouse_actions(
+                arrival_step,
+                namespace.to_warehouse_scope().into(),
+                &actions,
+            )
+            .await
+            .map(drop)
+            .map_err(AuthZError::from)
     };
     let (moved, arrived) = tokio::join!(
-        authorizer.require_namespace_action(metadata, namespace.clone().into(), action.clone()),
+        authorizer.require_namespace_action(move_step, namespace.clone().into(), action.clone()),
         arrival,
     );
-    let result = decided_together(moved.map_err(AuthZError::from), arrived)
+    let decided = both_allowed(&steps, moved.map_err(AuthZError::from), arrived)
         .map(|(namespace, ())| (namespace, decided_destination));
-    Ok(DecidedAuthorization::new(action, result))
+    DecidedAuthorization::on(action, decided)
 }
 
 /// The destination a namespace move was decided on.
@@ -667,10 +751,13 @@ mod tests {
     use AuthorizationFailureReason::{ActionForbidden, CannotSeeResource, ResourceNotFound};
 
     use super::*;
-    use crate::service::{
-        NamespaceHierarchy, NamespaceIdent, TagTarget, TagWithName, TagsToRead, UserId,
-        authz::tests::HidingAuthorizer,
-        requested_objects::{WarehouseDecisionScope, test_objects::answer},
+    use crate::{
+        request_metadata::RequestMetadata,
+        service::{
+            NamespaceHierarchy, NamespaceIdent, TagTarget, TagWithName, TagsToRead, UserId,
+            authz::tests::HidingAuthorizer,
+            requested_objects::{WarehouseDecisionScope, test_objects::answer},
+        },
     };
 
     fn caller() -> RequestMetadata {
@@ -729,7 +816,11 @@ mod tests {
                 authz.block_action(blocked);
             }
             let result = authz
-                .require_namespace_action(&caller(), scope().into(), action)
+                .require_namespace_action(
+                    &DecidingRequest::unrecorded(&caller()),
+                    scope().into(),
+                    action,
+                )
                 .await;
             let expected = expected.map(|(code, typ, reason)| (code, typ.to_string(), reason));
             assert_eq!(result.err().map(answer), expected, "case: {case}");
@@ -752,7 +843,11 @@ mod tests {
         ];
         for (missing, failure_entity_type) in missing {
             let error = HidingAuthorizer::new()
-                .require_namespace_action(&caller(), missing, CatalogNamespaceAction::ListTables)
+                .require_namespace_action(
+                    &DecidingRequest::unrecorded(&caller()),
+                    missing,
+                    CatalogNamespaceAction::ListTables,
+                )
                 .await
                 .unwrap_err();
             assert_eq!(error.failure_entity_type(), failure_entity_type);
@@ -804,7 +899,11 @@ mod tests {
         ];
         for (actions, expected) in cases {
             let result = authz
-                .require_namespace_actions(&caller(), scope().into(), &actions)
+                .require_namespace_actions(
+                    &DecidingRequest::unrecorded(&caller()),
+                    scope().into(),
+                    &actions,
+                )
                 .await;
             assert_eq!(result.err().map(answer), expected, "actions: {actions:?}");
         }
@@ -830,7 +929,7 @@ mod tests {
 
         let allowed = authz
             .are_allowed_namespace_actions_in_batch(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 &batch,
                 &[visible, outside, hidden],
                 CatalogNamespaceAction::IncludeInList,
@@ -871,34 +970,50 @@ mod tests {
         });
 
         let moved_missing = missing(NamespaceIdentOrId::Id(namespace_id));
-        let result =
-            require_namespace_move(&authz, &caller(), moved_missing, None, "moved", false).await;
-        assert_eq!(result.err().map(answer), not_found(ResourceNotFound));
+        let result = require_namespace_move(
+            &authz,
+            &DecidingRequest::unrecorded(&caller()),
+            moved_missing,
+            None,
+            "moved",
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.into_result().err().map(answer),
+            not_found(ResourceNotFound)
+        );
         assert_eq!(calls.swap(0, Ordering::Relaxed), 0);
 
         let result = require_namespace_move(
             &authz,
-            &caller(),
+            &DecidingRequest::unrecorded(&caller()),
             namespace().into(),
             Some(parent_missing()),
             "moved",
             false,
         )
         .await;
-        assert_eq!(result.err().map(answer), not_found(ResourceNotFound));
+        assert_eq!(
+            result.into_result().err().map(answer),
+            not_found(ResourceNotFound)
+        );
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
 
         authz.hide(&format!("namespace:{namespace_id}"));
         let result = require_namespace_move(
             &authz,
-            &caller(),
+            &DecidingRequest::unrecorded(&caller()),
             namespace().into(),
             Some(parent_missing()),
             "moved",
             false,
         )
         .await;
-        assert_eq!(result.err().map(answer), not_found(CannotSeeResource));
+        assert_eq!(
+            result.into_result().err().map(answer),
+            not_found(CannotSeeResource)
+        );
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
     }
 
@@ -917,7 +1032,11 @@ mod tests {
         authz.block_action("namespace:ListTables");
 
         let error = authz
-            .require_namespace_action(&caller(), scope.into(), CatalogNamespaceAction::ListTables)
+            .require_namespace_action(
+                &DecidingRequest::unrecorded(&caller()),
+                scope.into(),
+                CatalogNamespaceAction::ListTables,
+            )
             .await
             .unwrap_err();
 
@@ -959,12 +1078,17 @@ mod tests {
             async move {
                 let action = [CatalogNamespaceAction::ListTables];
                 let on_namespace = authz
-                    .are_allowed_namespace_actions_arr(&metadata, None, &scope, action)
+                    .are_allowed_namespace_actions_arr(
+                        &DecidingRequest::unrecorded(&metadata),
+                        None,
+                        &scope,
+                        action,
+                    )
                     .await?
                     .into_inner();
                 let on_warehouse = authz
                     .are_allowed_warehouse_actions_arr(
-                        &metadata,
+                        &DecidingRequest::unrecorded(&metadata),
                         None,
                         &scope.to_warehouse_scope(),
                         [CatalogWarehouseAction::Use],

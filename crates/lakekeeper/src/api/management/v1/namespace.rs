@@ -16,7 +16,7 @@ use crate::{
         ResolvedWarehouse, SecretStore, State, WriteTransaction,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            DecidedNamespaceDestination, NamespaceParent, require_namespace_move,
+            DecidedNamespaceDestination, DecidingRequest, NamespaceParent, require_namespace_move,
         },
         events::{APIEventContext, DecidedAuthorization, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
@@ -36,21 +36,18 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore> NamespaceManagement
 /// Returns the warehouse, the namespace, and the destination the move was decided on.
 async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
     destination: &NamespaceIdent,
     force: bool,
-) -> std::result::Result<
-    DecidedAuthorization<
-        CatalogNamespaceAction,
-        (
-            ArcResolvedWarehouse,
-            NamespaceHierarchy,
-            DecidedNamespaceDestination,
-        ),
-        AuthZError,
-    >,
+) -> DecidedAuthorization<
+    CatalogNamespaceAction,
+    (
+        ArcResolvedWarehouse,
+        NamespaceHierarchy,
+        DecidedNamespaceDestination,
+    ),
     AuthZError,
 > {
     let resolve_parent = async {
@@ -65,21 +62,20 @@ async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: Sec
         resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id),
         resolve_parent,
     );
+    let (namespace, parent) = match (namespace, parent) {
+        (Ok(namespace), Ok(parent)) => (namespace, parent),
+        (Err(error), _) | (_, Err(error)) => {
+            return DecidedAuthorization::on_named_action(Err(error.into()));
+        }
+    };
     // Not empty: the request's validation refuses an empty destination.
     let name = destination.as_ref().last().cloned().unwrap_or_default();
-    let decided = require_namespace_move(
-        &state.authz,
-        request_metadata,
-        namespace?,
-        parent?,
-        &name,
-        force,
-    )
-    .await?;
-    Ok(decided.map(|(namespace, destination)| {
-        let (warehouse, namespace) = namespace.into_parts();
-        (warehouse, namespace, destination)
-    }))
+    require_namespace_move(&state.authz, deciding, namespace, parent, &name, force)
+        .await
+        .map(|(namespace, destination)| {
+            let (warehouse, namespace) = namespace.into_parts();
+            (warehouse, namespace, destination)
+        })
 }
 
 /// Fail a move that the store carried out from or into another place than the one it was
@@ -274,8 +270,7 @@ where
             namespace_id,
             CatalogNamespaceAction::SetProtection,
         );
-
-        let authz_result = async {
+        let result = async {
             let namespace = resolve_namespace_by_id(
                 &state.v1_state,
                 CachePolicy::Skip,
@@ -287,7 +282,7 @@ where
                 .v1_state
                 .authz
                 .require_namespace_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     namespace,
                     event_ctx.action().clone(),
                 )
@@ -295,8 +290,7 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx.record_decided(result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -399,7 +393,7 @@ where
         // recorded by the single `record_decided_authorization` below.
         let decided = authorize_namespace_move(
             &state.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding(),
             warehouse_id,
             namespace_id,
             &destination,
@@ -521,8 +515,7 @@ where
             namespace_id,
             CatalogNamespaceAction::GetMetadata,
         );
-
-        let authz_result = async {
+        let result = async {
             let namespace = resolve_namespace_by_id(
                 &state.v1_state,
                 CachePolicy::Skip,
@@ -534,7 +527,7 @@ where
                 .v1_state
                 .authz
                 .require_namespace_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     namespace,
                     event_ctx.action().clone(),
                 )
@@ -542,8 +535,7 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (_event_ctx, (_warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, (_warehouse, namespace)) = event_ctx.record_decided(result)?;
 
         Ok(ProtectionResponse {
             protected: namespace.is_protected(),

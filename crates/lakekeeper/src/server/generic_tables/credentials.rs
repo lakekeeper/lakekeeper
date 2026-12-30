@@ -58,8 +58,7 @@ pub(super) async fn load_generic_table_credentials<
         table_ident.clone(),
         CatalogGenericTableAction::ReadData,
     );
-
-    let authz_result = async {
+    let result = async {
         let flags = TabularListFlags::active();
         let chain = resolve_load_chain(
             &state.v1_state,
@@ -69,11 +68,10 @@ pub(super) async fn load_generic_table_credentials<
             TargetTags::Skip,
         )
         .await?;
-        let metadata = event_ctx.request_metadata();
         let (generic_table, storage_permissions) = state
             .v1_state
             .authz
-            .require_generic_table_load(metadata, chain)
+            .require_generic_table_load(&event_ctx.deciding(), chain, event_ctx.action().clone())
             .await?;
         let storage_permissions = storage_permissions.ok_or_else(|| {
             AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, table_ident.clone())
@@ -83,7 +81,7 @@ pub(super) async fn load_generic_table_credentials<
     .await;
 
     let (event_ctx, ((warehouse, ns_hierarchy, gt_info), storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(result)?;
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

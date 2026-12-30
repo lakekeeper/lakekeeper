@@ -20,8 +20,9 @@ mod s3_compat_integration_tests {
     use crate::{Fixture, vended_credentials};
 
     /// How many audit records the request sequence in the test below writes: each of its
-    /// three calls writes its authorization record and its vend record.
-    const EXPECTED_RECORDS: usize = 6;
+    /// three calls writes its authorization record and its vend record, and the create a second
+    /// authorization record, for the access to the new table.
+    const EXPECTED_RECORDS: usize = 7;
 
     /// A create, a load and a credentials load of one table, each with vended credentials.
     /// Every audit record they write matches the committed schema, and each vend record
@@ -90,6 +91,8 @@ mod s3_compat_integration_tests {
         kinds.sort_unstable();
         let [create, load, load_credentials] = request_ids.each_ref().map(String::as_str);
         let mut expected = vec![
+            [create, "authorization", "create_table", "-", "-"],
+            // What the response may show of the new table.
             [create, "authorization", "create_table", "-", "-"],
             [
                 create,

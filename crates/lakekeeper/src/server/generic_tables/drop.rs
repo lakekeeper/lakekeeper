@@ -78,13 +78,13 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     // ------------------- AUTHZ -------------------
     let authz_result = super::require_generic_table_by_name(
         &state.v1_state,
-        &request_metadata,
+        &event_ctx.deciding(),
         warehouse_id,
         &table_ident,
         event_ctx.action().clone(),
     )
     .await;
-    let (event_ctx, (warehouse, info)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, info)) = event_ctx.record_decided(authz_result)?;
     if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,

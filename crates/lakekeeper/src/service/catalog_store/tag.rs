@@ -924,6 +924,19 @@ impl TagNameNotFound {
     }
 }
 impl_error_stack_methods!(TagNameNotFound);
+impl AuthorizationFailureSource for TagNameNotFound {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        AuthorizationFailureReason::ResourceNotFound
+    }
+
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        Some(EntityType::Tag)
+    }
+
+    fn into_error_model(self) -> ErrorModel {
+        self.into()
+    }
+}
 impl From<TagNameNotFound> for ErrorModel {
     fn from(err: TagNameNotFound) -> Self {
         ErrorModel::builder()
@@ -1057,7 +1070,10 @@ impl From<TagDefinitionInUse> for ErrorModel {
     }
 }
 
-use crate::service::events::impl_authorization_failure_source;
+use crate::service::events::{
+    AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
+    impl_authorization_failure_source,
+};
 
 impl_authorization_failure_source!(CreateTagDefinitionError => InternalCatalogError);
 impl_authorization_failure_source!(ListTagDefinitionsError => InternalCatalogError);
@@ -1066,7 +1082,6 @@ impl_authorization_failure_source!(UpdateTagDefinitionError => InternalCatalogEr
 impl_authorization_failure_source!(DeleteTagDefinitionError => InternalCatalogError);
 impl_authorization_failure_source!(ApplyTagError => InternalCatalogError);
 impl_authorization_failure_source!(RemoveTagError => InternalCatalogError);
-impl_authorization_failure_source!(TagNameNotFound => ResourceNotFound);
 impl_authorization_failure_source!(ColumnNotFound => ResourceNotFound);
 impl_authorization_failure_source!(TagTargetNotFound => ResourceNotFound);
 

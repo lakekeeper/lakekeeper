@@ -1,20 +1,21 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
-use crate::{
-    api::RequestMetadata,
-    service::{
-        UserId,
-        authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogUserAction,
-            IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+use crate::service::{
+    UserId,
+    authz::{
+        AskedAction, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+        AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+        BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogUserAction,
+        DecidingRequest, IsAllowedActionError, MustUse, UserOrRole,
+        access_check::{
+            AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
         },
-        events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
-            delegate_authorization_failure_source,
-        },
+        guard::require_answer,
+    },
+    events::{
+        AuthorizationFailureReason, AuthorizationFailureSource,
+        context::{EntityDescriptor, EntityField, EntityType},
+        delegate_authorization_failure_source,
     },
 };
 
@@ -97,13 +98,13 @@ delegate_authorization_failure_source!(RequireUserActionError => {
 pub trait AuthZUserOps: Authorizer {
     async fn is_allowed_user_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         user_id: &UserId,
-        action: impl Into<Self::UserAction> + Send,
+        action: impl Into<AskedAction<Self::UserAction>> + Send,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let decisions = self
-            .are_allowed_user_actions_vec(metadata, for_user, &[(user_id, action.into())])
+            .are_allowed_user_actions_vec(deciding, for_user, &[(user_id, action.into())])
             .await?
             .into_allowed();
         let [decision] = decisions[..] else {
@@ -112,31 +113,40 @@ pub trait AuthZUserOps: Authorizer {
         Ok(decision.into())
     }
 
-    async fn are_allowed_user_actions_vec<A: Into<Self::UserAction> + Send + Copy + Sync>(
+    async fn are_allowed_user_actions_vec<
+        A: Into<AskedAction<Self::UserAction>> + Send + Clone + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         users_with_actions: &[(&UserId, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((&UserId, Self::UserAction), _)> = users_with_actions
+        let actions: Vec<ActionToDecide<&UserId, Self::UserAction>> = users_with_actions
             .iter()
             .map(|(user_id, action)| {
-                (
-                    (*user_id, (*action).into()),
-                    AccessCheckFacts::CONTROL_PLANE,
-                )
+                let asked: AskedAction<Self::UserAction> = action.clone().into();
+                let question = deciding.question(&asked, || user_entity(user_id));
+                ActionToDecide {
+                    object: *user_id,
+                    action: asked.action,
+                    facts: AccessCheckFacts::CONTROL_PLANE,
+                    question,
+                }
             })
             .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::for_user(for_user),
-            "user",
+            ObjectKind {
+                name: "user",
+                id: |user_id: &&UserId| user_id.to_string(),
+            },
             actions,
             |undecided, principal| {
                 Box::pin(async move {
                     self.are_allowed_user_actions_impl(
-                        metadata,
+                        deciding,
                         principal.user.as_ref(),
                         &undecided,
                     )
@@ -150,21 +160,22 @@ pub trait AuthZUserOps: Authorizer {
 
     async fn require_user_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         user_id: &UserId,
-        action: impl Into<Self::UserAction> + Send,
+        action: impl Into<AskedAction<Self::UserAction>> + Send,
     ) -> Result<(), RequireUserActionError> {
-        let action = action.into();
-        if self
-            .is_allowed_user_action(metadata, None, user_id, action)
-            .await?
-            .into_inner()
-        {
-            Ok(())
-        } else {
-            Err(AuthZUserActionForbidden::new(action).into())
-        }
+        let asked: AskedAction<Self::UserAction> = action.into();
+        let action = asked.action;
+        let decisions = self
+            .are_allowed_user_actions_vec(deciding, None, &[(user_id, asked)])
+            .await;
+        require_answer(decisions, || AuthZUserActionForbidden::new(action).into())
     }
 }
 
 impl<T> AuthZUserOps for T where T: Authorizer {}
+
+/// The entity a record names for a user.
+pub(crate) fn user_entity(user_id: &UserId) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::User).field(EntityField::UserId, user_id)
+}

@@ -73,14 +73,14 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
     let authz_context = super::require_view_by_name(
         &state.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         view,
         event_ctx.action().clone(),
     )
     .await;
     let authorizer = state.v1_state.authz;
-    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_context)?;
+    let (event_ctx, view_scope) = event_ctx.record_decided(authz_context)?;
     if force && view_scope.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             &authorizer,

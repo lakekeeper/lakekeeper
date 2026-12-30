@@ -40,8 +40,8 @@ mod grant {
                 State, UserId,
                 authn::Actor,
                 authz::{
-                    AuthZGrantOps as _, Authorizer as _, GrantAuthorityCheck, GrantOp,
-                    GrantResource, RequestedGrantTarget, ResourceType,
+                    AuthZGrantOps as _, Authorizer as _, DecidingRequest, GrantAuthorityCheck,
+                    GrantOp, GrantResource, RequestedGrantTarget, ResourceType,
                     UserOrRole as AuthzUserOrRole,
                 },
                 requested_objects::WarehouseDecisionScope,
@@ -300,7 +300,7 @@ mod grant {
 
             let as_admin = authorizer
                 .are_allowed_grants(
-                    &metadata(&admin, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&admin, &project_id)),
                     None,
                     target.clone(),
                     &[check("select"), check("modify")],
@@ -312,7 +312,7 @@ mod grant {
             let nobody = UserId::new_unchecked("oidc", "nobody");
             let as_nobody = authorizer
                 .are_allowed_grants(
-                    &metadata(&nobody, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&nobody, &project_id)),
                     None,
                     target.clone(),
                     &[check("select"), check("modify")],
@@ -325,7 +325,7 @@ mod grant {
             // another authorizer's vocabulary.
             let unknown = authorizer
                 .are_allowed_grants(
-                    &metadata(&admin, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&admin, &project_id)),
                     None,
                     target.clone(),
                     &[check("get_metadata")],
@@ -351,7 +351,7 @@ mod grant {
 
             let decisions = authorizer
                 .are_allowed_grants(
-                    &metadata(&admin, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&admin, &project_id)),
                     None,
                     target.clone(),
                     &[
@@ -368,7 +368,7 @@ mod grant {
             // decisions of the checks around it.
             let mixed = authorizer
                 .are_allowed_grants(
-                    &metadata(&admin, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&admin, &project_id)),
                     None,
                     target.clone(),
                     &[
@@ -385,7 +385,7 @@ mod grant {
             let nobody = UserId::new_unchecked("oidc", "nobody");
             let as_nobody = authorizer
                 .are_allowed_grants(
-                    &metadata(&nobody, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&nobody, &project_id)),
                     None,
                     target.clone(),
                     &[
@@ -562,7 +562,7 @@ mod grant {
                 .v1_state
                 .authz
                 .are_allowed_grants(
-                    &as_instance_admin,
+                    &DecidingRequest::unrecorded(&as_instance_admin),
                     None,
                     warehouse_target(&ctx, warehouse_id).await,
                     &[check("select"), check("modify")],
@@ -605,7 +605,7 @@ mod grant {
             // The operator may inspect.
             let decisions = authorizer
                 .are_allowed_grants(
-                    &metadata(&admin, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&admin, &project_id)),
                     Some(&for_bob),
                     target.clone(),
                     &[check("select")],
@@ -619,7 +619,7 @@ mod grant {
             let nobody = UserId::new_unchecked("oidc", "nobody");
             let err = authorizer
                 .are_allowed_grants(
-                    &metadata(&nobody, &project_id),
+                    &DecidingRequest::unrecorded(&metadata(&nobody, &project_id)),
                     Some(&for_bob),
                     target.clone(),
                     &[check("select")],

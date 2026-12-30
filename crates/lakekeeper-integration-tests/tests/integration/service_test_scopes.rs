@@ -14,7 +14,8 @@ use lakekeeper::{
             ActingPrincipal, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthorizationDecision, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, DecisionConsistency, UserOrRole,
+            CatalogViewAction, CatalogWarehouseAction, DecidingRequest, DecisionConsistency,
+            UserOrRole,
             tests::{HidingAuthorizer, RecordedTabularCheck},
         },
         requested_objects::{
@@ -152,7 +153,12 @@ async fn test_a_warehouse_decision_carries_the_factors_of_the_authorizer() {
     ];
 
     let untagged = authz
-        .are_allowed_warehouse_actions_vec(&caller(), None, &objects.warehouse_scope(), &actions)
+        .are_allowed_warehouse_actions_vec(
+            &DecidingRequest::unrecorded(&caller()),
+            None,
+            &objects.warehouse_scope(),
+            &actions,
+        )
         .await
         .unwrap()
         .into_inner();
@@ -160,7 +166,12 @@ async fn test_a_warehouse_decision_carries_the_factors_of_the_authorizer() {
         .warehouse_scope()
         .with_tags_for_tests(deny_on(objects.warehouse_target()));
     let denied = authz
-        .are_allowed_warehouse_actions_vec(&caller(), None, &tagged, &actions)
+        .are_allowed_warehouse_actions_vec(
+            &DecidingRequest::unrecorded(&caller()),
+            None,
+            &tagged,
+            &actions,
+        )
         .await
         .unwrap()
         .into_inner();
@@ -189,7 +200,12 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let action = [CatalogWarehouseAction::GetMetadata];
             authz
-                .are_allowed_warehouse_actions_arr(&metadata, None, &scope, action)
+                .are_allowed_warehouse_actions_arr(
+                    &DecidingRequest::unrecorded(&metadata),
+                    None,
+                    &scope,
+                    action,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -205,7 +221,12 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let action = [CatalogNamespaceAction::ListTables];
             authz
-                .are_allowed_namespace_actions_arr(&metadata, None, &scope, action)
+                .are_allowed_namespace_actions_arr(
+                    &DecidingRequest::unrecorded(&metadata),
+                    None,
+                    &scope,
+                    action,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -225,7 +246,12 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let action = [CatalogTableAction::GetMetadata];
             authz
-                .are_allowed_table_actions_arr(&metadata, None, &scope, action)
+                .are_allowed_table_actions_arr(
+                    &DecidingRequest::unrecorded(&metadata),
+                    None,
+                    &scope,
+                    action,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -245,7 +271,12 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let action = [CatalogViewAction::GetMetadata];
             authz
-                .are_allowed_view_actions_arr(&metadata, None, &scope, action)
+                .are_allowed_view_actions_arr(
+                    &DecidingRequest::unrecorded(&metadata),
+                    None,
+                    &scope,
+                    action,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -265,7 +296,12 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let action = [CatalogGenericTableAction::GetMetadata];
             authz
-                .are_allowed_generic_table_actions_arr(&metadata, None, &scope, action)
+                .are_allowed_generic_table_actions_arr(
+                    &DecidingRequest::unrecorded(&metadata),
+                    None,
+                    &scope,
+                    action,
+                )
                 .await
                 .unwrap()
                 .into_inner()
@@ -292,7 +328,7 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
         async move {
             let on_page = authz
                 .are_allowed_tabular_actions_in_batch(
-                    &metadata,
+                    &DecidingRequest::unrecorded(&metadata),
                     &batch,
                     &page,
                     CatalogTableAction::IncludeInList,
@@ -304,7 +340,7 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
                 .into_inner();
             let on_namespace = authz
                 .are_allowed_namespace_actions_in_batch(
-                    &metadata,
+                    &DecidingRequest::unrecorded(&metadata),
                     &batch,
                     &[namespace],
                     CatalogNamespaceAction::IncludeInList,
@@ -356,7 +392,7 @@ async fn test_a_test_decides_on_a_tabular_for_the_principal_it_picks() {
     let table = objects.table_scope();
     let on_table = authz
         .are_allowed_table_actions_for_tests(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             &principal,
             &table,
             &[CatalogTableAction::ReadData],
@@ -367,7 +403,7 @@ async fn test_a_test_decides_on_a_tabular_for_the_principal_it_picks() {
     let tagged = table.with_tags_for_tests(deny_on(objects.namespace_target()));
     let on_tagged_table = authz
         .are_allowed_table_actions_for_tests(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             &principal,
             &tagged,
             &[CatalogTableAction::ReadData],
@@ -377,7 +413,7 @@ async fn test_a_test_decides_on_a_tabular_for_the_principal_it_picks() {
         .into_inner();
     let on_view = authz
         .are_allowed_view_actions_for_tests(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             &principal,
             &objects.view_scope(),
             &[CatalogViewAction::Select],
@@ -387,7 +423,7 @@ async fn test_a_test_decides_on_a_tabular_for_the_principal_it_picks() {
         .into_inner();
     let on_generic_table = authz
         .are_allowed_generic_table_actions_for_tests(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             &principal,
             &objects.generic_table_scope(),
             &[CatalogGenericTableAction::ReadData],

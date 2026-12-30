@@ -191,6 +191,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     .await?;
 
     let table_metadata = Arc::new(table_metadata);
+    let action = event_ctx.action().clone();
     // Sent before the response is built: the table is created even if building it fails.
     event_ctx.emit_table_created_async(
         table_metadata.clone(),
@@ -208,6 +209,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             .route(CreatingRoute::CreateTable)
             .state(&state.v1_state)
             .request_metadata(&request_metadata)
+            .action(action)
             .namespace(&namespace)
             .table(table_info)
             .table_metadata(table_metadata)
@@ -255,17 +257,16 @@ async fn authorize_create_table<C: CatalogStore, A: Authorizer + Clone, S: Secre
         namespace.clone(),
         action.clone(),
     );
-    let (event_ctx, scope) = event_ctx.record_authorization_result(
-        require_namespace_by_name(
-            state,
-            request_metadata,
-            CachePolicy::Use,
-            warehouse_id,
-            namespace,
-            action,
-        )
-        .await,
-    )?;
+    let decided = require_namespace_by_name(
+        state,
+        &event_ctx.deciding(),
+        CachePolicy::Use,
+        warehouse_id,
+        namespace,
+        action,
+    )
+    .await;
+    let (event_ctx, scope) = event_ctx.record_decided(decided)?;
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: Arc::clone(scope.warehouse()),
         namespace: scope.namespace().namespace.clone(),

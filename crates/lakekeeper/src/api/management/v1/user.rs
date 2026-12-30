@@ -14,10 +14,7 @@ use crate::{
     service::{
         CatalogStore, CatalogUserOps, CreateOrUpdateUserResponse, Result, SecretStore, State,
         Transaction, UserId, UserUpsertMode, WriteTransaction,
-        authz::{
-            AuthZServerOps, AuthZUserOps, Authorizer, CatalogServerAction, CatalogUserAction,
-            RequireServerActionError,
-        },
+        authz::{AuthZServerOps, AuthZUserOps, Authorizer, CatalogServerAction, CatalogUserAction},
         events::{
             APIEventContext, GrantsChangedEvent, UserDeletedEvent,
             context::{HandlerContextKey, ServerActionSearchUsers},
@@ -310,20 +307,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let self_provision = is_self_provisioning(acting_user_id, request.id.as_ref());
         let event_ctx = if self_provision {
             event_ctx.push_extra_context(HandlerContextKey::SelfProvisioning(true));
-            event_ctx
-                .record_authorization_result::<_, RequireServerActionError>(Ok(()))?
-                .0
+            event_ctx.record_allowed_by_rule()
         } else {
             event_ctx.push_extra_context(HandlerContextKey::SelfProvisioning(false));
 
             let authz_result = authorizer
                 .require_server_action(
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     None,
                     CatalogServerAction::ProvisionUsers,
                 )
                 .await;
-            event_ctx.record_authorization_result(authz_result)?.0
+            event_ctx.record_decided(authz_result)?.0
         };
         let request_metadata = event_ctx.request_metadata();
 
@@ -379,10 +374,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             authorizer.server_id(),
         );
 
-        let authz_result = authorizer
-            .require_search_users(event_ctx.request_metadata())
-            .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        let authz_result = authorizer.require_search_users(&event_ctx.deciding()).await;
+        event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let SearchUserRequest { mut search } = request;
@@ -408,9 +401,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_user_action(event_ctx.request_metadata(), &user_id, *event_ctx.action())
+            .require_user_action(&event_ctx.deciding(), &user_id, *event_ctx.action())
             .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let filter_user_id = Some(vec![user_id.clone()]);
@@ -451,13 +444,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_server_action(
-                event_ctx.request_metadata(),
-                None,
-                event_ctx.action().clone(),
-            )
+            .require_server_action(&event_ctx.deciding(), None, event_ctx.action().clone())
             .await;
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let filter_user_id = None;
@@ -493,9 +482,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_user_action(event_ctx.request_metadata(), &user_id, *event_ctx.action())
+            .require_user_action(&event_ctx.deciding(), &user_id, *event_ctx.action())
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let email = request.email.as_deref().filter(|e| !e.is_empty());
@@ -540,9 +529,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_user_action(event_ctx.request_metadata(), &user_id, *event_ctx.action())
+            .require_user_action(&event_ctx.deciding(), &user_id, *event_ctx.action())
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut t = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;

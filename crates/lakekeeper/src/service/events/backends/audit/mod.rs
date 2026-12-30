@@ -14,6 +14,7 @@ pub mod render;
 pub mod schema;
 pub mod shapes;
 pub mod sink;
+mod split;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod validate;
 
@@ -30,7 +31,7 @@ pub use part::{
 use parts::include_user_email;
 pub use parts::{
     ActionRecord, ActorRecord, AssumedRoleRecord, DecisionRecord, EntityFields, EntityRecord,
-    ErrorRecord, GrantContextRecord, HandlerContext, RoleSubjectRecord, SubjectRecord,
+    ErrorRecord, GrantContextRecord, HandlerContext, RoleSubjectRecord, SplitRecord, SubjectRecord,
     UserSubjectRecord,
 };
 pub use render::{AuditJson, log_format};
@@ -55,7 +56,7 @@ use crate::{
 ///
 /// Derived from `audit-format/` by the format checker; never edit it, write a fragment. See
 /// the audit log section of `docs/docs/developer-guide.md`.
-pub const AUDIT_FORMAT: &str = "1.2";
+pub const AUDIT_FORMAT: &str = "2.0";
 
 /// The `event_source` every audit record carries: what marks a log line as one.
 pub const EVENT_SOURCE: &str = "audit";
@@ -324,8 +325,9 @@ impl EventListener for AuditEventListener {
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
         let enrichment = self.enrichment(&event.request_metadata, &named).await;
         let record = assemble::authorization_failed(&event, &enrichment);
-        self.dispatch
-            .deliver(record.into_fields(), "Authorization failed event");
+        for part in split::into_parts(record) {
+            self.dispatch.deliver(part, "Authorization failed event");
+        }
         Ok(())
     }
 
@@ -385,8 +387,9 @@ impl EventListener for AuditEventListener {
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
         let enrichment = self.enrichment(&event.request_metadata, &named).await;
         let record = assemble::authorization_succeeded(&event, &enrichment);
-        self.dispatch
-            .deliver(record.into_fields(), "Authorization succeeded event");
+        for part in split::into_parts(record) {
+            self.dispatch.deliver(part, "Authorization succeeded event");
+        }
         Ok(())
     }
 

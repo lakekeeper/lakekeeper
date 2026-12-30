@@ -28,11 +28,11 @@ pub type ArcManagementApiExtension<A, C, S> = Arc<dyn ManagementApiExtension<A, 
 
 /// Adds routes to the management API, behind the same layers as Lakekeeper's management routes,
 /// authentication included. Each handler authorizes and audits its request, with
-/// [`APIEventContext`] and its [`record_authorization_result`]. Every router built in one
+/// [`APIEventContext`] and its [`record_decided`]. Every router built in one
 /// process, e.g. a test binary, uses one set.
 ///
 /// [`APIEventContext`]: crate::service::events::APIEventContext
-/// [`record_authorization_result`]: crate::service::events::APIEventContext::record_authorization_result
+/// [`record_decided`]: crate::service::events::APIEventContext::record_decided
 pub trait ManagementApiExtension<A: Authorizer, C: CatalogStore, S: SecretStore>:
     Debug + Send + Sync + 'static
 {

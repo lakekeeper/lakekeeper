@@ -11,9 +11,10 @@ use crate::{
         require_warehouse_id,
         tables::{validate_table_or_view_ident, validate_table_or_view_ident_creation},
         tabular::{
-            TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
-            commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            TabularRenameEnds, ask_create_at_destination, authorize_tabular_move,
+            claim_no_content_idempotency_key, commit_rename_with_reparent,
+            ensure_authorized_destination, ensure_rename_stays_in_namespace,
+            tabular_move_destination,
         },
     },
     service::{
@@ -22,7 +23,7 @@ use crate::{
         TabularListFlags, Transaction, ViewInfo,
         authz::{
             AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogViewAction, refusal_on,
+            CatalogViewAction, DecidingRequest, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
@@ -75,11 +76,11 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
     let decided = authorize_rename_view(
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         &source,
         &destination,
-        move_destination.is_some(),
+        event_ctx.action().clone(),
         &state.v1_state,
     )
     .await;
@@ -159,18 +160,15 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 /// checks of [`authorize_tabular_move`]. A refusal before the move checks is recorded under the
 /// action the request named.
 async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
-    is_move: bool,
+    requested: CatalogViewAction,
     state: &State<A, C, S>,
-) -> Result<
-    DecidedAuthorization<
-        CatalogViewAction,
-        (ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo),
-        AuthZError,
-    >,
+) -> DecidedAuthorization<
+    CatalogViewAction,
+    (ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo),
     AuthZError,
 > {
     let authorizer = &state.authz;
@@ -194,40 +192,58 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
             TabularListFlags::active(),
         ),
     );
-    // The source first: the check on the destination names the source view's properties.
-    let source = authorizer
-        .require_view_action(request_metadata, source?, CatalogViewAction::Rename)
-        .await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            CatalogNamespaceAction::CreateView {
-                name: Some(destination.name.clone()),
-                view_id: None,
-                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+    let is_move = matches!(requested, CatalogViewAction::Move { .. });
+    // A rename within one namespace asks for `rename` itself; for a move it is a condition.
+    let rename_step = if is_move {
+        deciding.required()
+    } else {
+        deciding.clone()
+    };
+    let mut action = requested;
+    let result = async {
+        // The source first: the check on the destination names the source view's properties.
+        let source = authorizer
+            .require_view_action(&rename_step, source?, CatalogViewAction::Rename)
+            .await?;
+        let create_at_destination_ns = CatalogNamespaceAction::CreateView {
+            name: Some(destination.name.clone()),
+            view_id: None,
+            properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+        };
+        let destination_namespace = authorizer
+            .require_namespace_action(
+                &deciding.required(),
+                destination_namespace?,
+                ask_create_at_destination(create_at_destination_ns),
+            )
+            .await
+            .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+
+        let source_namespace = source.namespace().clone();
+        let ends = TabularRenameEnds {
+            source_namespace: &source_namespace,
+            destination_namespace,
+            is_move,
+        };
+        let (decided_on, moved) = authorize_tabular_move(
+            authorizer,
+            deciding,
+            ends,
+            source,
+            CatalogViewAction::rename_or_move,
+            |step, source, action| async move {
+                authorizer
+                    .require_view_action(&step, source.into(), action)
+                    .await
             },
         )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
-
-    let source_namespace = source.namespace().clone();
-    let ends = TabularRenameEnds {
-        source_namespace: &source_namespace,
-        destination_namespace,
-        is_move,
-    };
-    let decided = authorize_tabular_move(
-        authorizer,
-        request_metadata,
-        ends,
-        source,
-        CatalogViewAction::rename_or_move,
-        |source, action| authorizer.require_view_action(request_metadata, source.into(), action),
-    )
+        .await;
+        action = decided_on;
+        moved.map(|(destination_namespace, source)| {
+            let (warehouse, _, source_view_info) = source.into_parts();
+            (warehouse, destination_namespace, source_view_info)
+        })
+    }
     .await;
-    Ok(decided.map(|(destination_namespace, source)| {
-        let (warehouse, _, source_view_info) = source.into_parts();
-        (warehouse, destination_namespace, source_view_info)
-    }))
+    DecidedAuthorization::on(action, result)
 }

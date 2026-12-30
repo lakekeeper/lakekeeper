@@ -16,6 +16,7 @@ use lakekeeper::{
             AllowAllAuthorizer, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
             CatalogNamespaceAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            DecidingRequest,
         },
         events::{AuthorizationFailureSource as _, context::EntityType},
         requested_objects::{
@@ -55,7 +56,11 @@ async fn resolve_warehouse_by_id_reads_the_warehouse_with_the_cache_policy(pool:
                 .unwrap();
         state
             .authz
-            .require_warehouse_action(&metadata, resolved, CatalogWarehouseAction::GetMetadata)
+            .require_warehouse_action(
+                &DecidingRequest::unrecorded(&metadata),
+                resolved,
+                CatalogWarehouseAction::GetMetadata,
+            )
             .await
             .map(|scope| scope.warehouse().name.clone())
     };
@@ -118,7 +123,11 @@ async fn resolve_namespace_reads_the_namespace_with_its_warehouse(pool: PgPool) 
     let decide = async |resolved| {
         state
             .authz
-            .require_namespace_action(&metadata, resolved, CatalogNamespaceAction::GetMetadata)
+            .require_namespace_action(
+                &DecidingRequest::unrecorded(&metadata),
+                resolved,
+                CatalogNamespaceAction::GetMetadata,
+            )
             .await
             .map(|scope| scope.namespace().namespace_id())
             .map_err(|error| error.into_error_model().r#type)
@@ -175,7 +184,11 @@ async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
     let warehouse_name = async |resolved| {
         state
             .authz
-            .require_namespace_action(&caller(), resolved, CatalogNamespaceAction::GetMetadata)
+            .require_namespace_action(
+                &DecidingRequest::unrecorded(&caller()),
+                resolved,
+                CatalogNamespaceAction::GetMetadata,
+            )
             .await
             .unwrap()
             .warehouse()
@@ -231,7 +244,11 @@ async fn decide_table(
     resolved: AwaitingAuthorization<TableDecisionScope>,
 ) -> Result<TableId, (String, Option<EntityType>)> {
     authz
-        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .require_table_action(
+            &DecidingRequest::unrecorded(&caller()),
+            resolved,
+            CatalogTableAction::GetMetadata,
+        )
         .await
         .map(|scope| scope.tabular().tabular_id)
         .map_err(|error| {
@@ -380,7 +397,11 @@ async fn resolve_view_and_generic_table(pool: PgPool) {
     ] {
         let decided = state
             .authz
-            .require_view_action(&metadata, resolved, CatalogViewAction::GetMetadata)
+            .require_view_action(
+                &DecidingRequest::unrecorded(&metadata),
+                resolved,
+                CatalogViewAction::GetMetadata,
+            )
             .await
             .unwrap();
         assert_eq!(decided.tabular().tabular_id, view_id);
@@ -408,7 +429,7 @@ async fn resolve_view_and_generic_table(pool: PgPool) {
         let decided = state
             .authz
             .require_generic_table_action(
-                &metadata,
+                &DecidingRequest::unrecorded(&metadata),
                 resolved,
                 CatalogGenericTableAction::GetMetadata,
             )
@@ -428,7 +449,11 @@ async fn resolve_view_and_generic_table(pool: PgPool) {
     .unwrap();
     let error = state
         .authz
-        .require_view_action(&metadata, missing_view, CatalogViewAction::GetMetadata)
+        .require_view_action(
+            &DecidingRequest::unrecorded(&metadata),
+            missing_view,
+            CatalogViewAction::GetMetadata,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.into_error_model().r#type, "NoSuchViewException");
@@ -444,7 +469,7 @@ async fn resolve_view_and_generic_table(pool: PgPool) {
     let error = state
         .authz
         .require_generic_table_action(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             missing_generic_table,
             CatalogGenericTableAction::GetMetadata,
         )
@@ -526,7 +551,11 @@ async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
         .unwrap();
         let decided = state
             .authz
-            .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
+            .require_table_action(
+                &DecidingRequest::unrecorded(&metadata),
+                resolved,
+                CatalogTableAction::GetMetadata,
+            )
             .await
             .unwrap();
         assert_eq!(*decided.namespace().version(), *before.version() + update);
@@ -624,7 +653,11 @@ async fn decided_table_and_namespace(
     let decided = ctx
         .v1_state
         .authz
-        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .require_table_action(
+            &DecidingRequest::unrecorded(&caller()),
+            resolved,
+            CatalogTableAction::GetMetadata,
+        )
         .await
         .unwrap();
     (
@@ -694,7 +727,11 @@ async fn a_load_chain_with_a_cached_namespace_with_another_id_loads_the_tables_n
         .unwrap();
     let (loaded, _) = state
         .authz
-        .require_table_load(&metadata, chain)
+        .require_table_load(
+            &DecidingRequest::unrecorded(&metadata),
+            chain,
+            CatalogTableAction::GetMetadata,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -726,7 +763,7 @@ async fn a_batch_with_a_cached_namespace_with_another_id_loads_the_tables_namesp
     let decided = state
         .authz
         .require_tabular_actions(
-            &caller(),
+            &DecidingRequest::unrecorded(&caller()),
             batch,
             CatalogTableAction::GetMetadata,
             CatalogViewAction::GetMetadata,
@@ -773,7 +810,11 @@ async fn a_parent_still_older_after_it_loads_again_answers_like_a_missing_one(po
     .unwrap();
     let warehouse = state
         .authz
-        .require_warehouse_action(&metadata, warehouse, CatalogWarehouseAction::Use)
+        .require_warehouse_action(
+            &DecidingRequest::unrecorded(&metadata),
+            warehouse,
+            CatalogWarehouseAction::Use,
+        )
         .await
         .unwrap();
     let table = PostgresBackend::get_table_info(
@@ -862,7 +903,11 @@ async fn a_load_chain_loads_its_outdated_parents_again(pool: PgPool) {
                 .unwrap();
         let (table, _) = state
             .authz
-            .require_table_load(&metadata, chain)
+            .require_table_load(
+                &DecidingRequest::unrecorded(&metadata),
+                chain,
+                CatalogTableAction::GetMetadata,
+            )
             .await
             .unwrap();
         table
@@ -929,7 +974,7 @@ async fn decide_batch(
 ) -> Result<Vec<TabularId>, (String, Option<EntityType>)> {
     authz
         .require_tabular_actions(
-            &caller(),
+            &DecidingRequest::unrecorded(&caller()),
             batch,
             CatalogTableAction::GetMetadata,
             CatalogViewAction::GetMetadata,
@@ -1017,7 +1062,11 @@ async fn a_batch_keeps_request_order_and_its_missing_tabulars(pool: PgPool) {
     .unwrap();
     let warehouse = state
         .authz
-        .require_warehouse_action(&caller(), resolved, CatalogWarehouseAction::Use)
+        .require_warehouse_action(
+            &DecidingRequest::unrecorded(&caller()),
+            resolved,
+            CatalogWarehouseAction::Use,
+        )
         .await
         .unwrap();
     let by_id = async |tabulars: &[TabularId]| {
@@ -1105,7 +1154,7 @@ async fn a_batch_loads_its_outdated_namespaces_again(pool: PgPool) {
     let decided = state
         .authz
         .require_tabular_actions(
-            &caller(),
+            &DecidingRequest::unrecorded(&caller()),
             batch,
             CatalogTableAction::GetMetadata,
             CatalogViewAction::GetMetadata,
@@ -1192,7 +1241,11 @@ async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
     .unwrap();
     let warehouse = state
         .authz
-        .require_warehouse_action(&metadata, warehouse, CatalogWarehouseAction::Use)
+        .require_warehouse_action(
+            &DecidingRequest::unrecorded(&metadata),
+            warehouse,
+            CatalogWarehouseAction::Use,
+        )
         .await
         .unwrap();
     let table = PostgresBackend::get_table_info(
@@ -1229,7 +1282,7 @@ async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
     let allowed = state
         .authz
         .are_allowed_table_actions_in_batch(
-            &metadata,
+            &DecidingRequest::unrecorded(&metadata),
             &batch,
             &page,
             CatalogTableAction::IncludeInList,

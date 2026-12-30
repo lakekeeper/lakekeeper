@@ -15,25 +15,33 @@ use crate::{
         GenericTabularInfo, NamespaceId, NamespaceWithParent, ResolvedWarehouse, TableIdentOrId,
         TableInfo, TabularId, TabularIdentOrId, TabularIdentOwned, ViewIdentOrId, ViewInfo,
         authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
-            AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
-            AuthZGenericTableActionForbidden, AuthZTableActionForbidden, AuthZViewActionForbidden,
-            AuthorizationCountMismatch, AuthorizationDecision, Authorizer,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction, GenericTableAction,
-            IsAllowedActionError, MustUse, RefusalAnsweredAsNotFound, RequestedTask,
-            RequireGenericTableActionError, RequireTableActionError, RequireViewActionError,
-            TableAction, UserOrRole, ViewAction,
+            ActionOnGenericTable, ActionOnTable, ActionOnView, AskedAction,
+            AuthZCannotSeeGenericTable, AuthZCannotSeeTable, AuthZCannotSeeView,
+            AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableActionForbidden,
+            AuthZTableActionForbidden, AuthZViewActionForbidden, AuthorizationCountMismatch,
+            AuthorizationDecision, Authorizer, CatalogGenericTableAction, CatalogTableAction,
+            CatalogViewAction, DecidingRequest, GenericTableAction, IsAllowedActionError, MustUse,
+            RefusalAnsweredAsNotFound, RequestedTask, RequireGenericTableActionError,
+            RequireTableActionError, RequireViewActionError, TableAction, UserOrRole, ViewAction,
             access_check::{
-                AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
+                AccessCheckFacts, ActingPrincipal, ActionToDecide, AuthorizerDecisions,
+                AuthorizerQuestion, ObjectKind, are_allowed_actions,
             },
+            decision_log::Question,
+            guard::RequiredActions,
             hiding_rules::{
                 ObjectAccessOutcome, ReadsGrants, Refusal, apply_hiding_rules, conclude_require,
-                require_asks,
             },
         },
-        events::{AuthorizationFailureReason, context::EntityType},
+        events::{
+            AuthorizationFailureReason,
+            context::{
+                EntityDescriptor, EntityField, EntityType, UserProvidedGenericTable,
+                UserProvidedTable, UserProvidedView,
+            },
+        },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObject, NamedTabular,
+            AwaitingAuthorization, DecisionScope, FoundOrMissing, MissingObject, NamedTabular,
             ObjectBatchDecisionScope, TabularDecisionScope, TagsOfRequestedObjects,
             require_decision_tags, tabular_tag_targets,
         },
@@ -54,7 +62,15 @@ pub(super) trait TabularKind<A: Authorizer, I> {
     const NAME: &'static str;
 
     /// The action that tells whether the caller can see a tabular of this kind.
-    fn can_see() -> Self::Action;
+    fn asks_can_see() -> AskedAction<Self::Action>;
+    /// The action of [`Self::asks_can_see`].
+    fn can_see() -> Self::Action {
+        Self::asks_can_see().action
+    }
+    /// The tabular as the request named it, as an entry of a record names it.
+    fn entity(warehouse_id: WarehouseId, requested: &Self::Requested) -> EntityDescriptor;
+    /// The tabular as a listing names it: by its stored name and its id.
+    fn listed_entity(info: &I) -> EntityDescriptor;
     /// Whether `action` reads or writes data.
     fn is_data_plane(action: &Self::Action) -> bool;
     fn warehouse_id(info: &I) -> WarehouseId;
@@ -82,11 +98,15 @@ pub(super) trait TabularKind<A: Authorizer, I> {
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, Self::Action)>,
+        questions: QuestionsOnTabulars<'a, I, Self::Action>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a>;
 }
+
+/// Questions to the authorizer, each with the tabular it is about and that tabular's namespace.
+pub(super) type QuestionsOnTabulars<'a, I, Action> =
+    Vec<((&'a NamespaceWithParent, &'a I), AuthorizerQuestion<Action>)>;
 
 /// Tables, as a [`TabularKind`].
 pub(super) struct TableKind;
@@ -103,8 +123,25 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
     type RequireError = RequireTableActionError;
     const NAME: &'static str = "table";
 
-    fn can_see() -> A::TableAction {
+    fn asks_can_see() -> AskedAction<A::TableAction> {
         CatalogTableAction::GetMetadata.into()
+    }
+
+    fn entity(warehouse_id: WarehouseId, requested: &TableIdentOrId) -> EntityDescriptor {
+        UserProvidedTable {
+            warehouse_id,
+            table: requested.clone(),
+        }
+        .descriptor()
+    }
+
+    fn listed_entity(info: &I) -> EntityDescriptor {
+        let ident = info.canonical_table_ident();
+        EntityDescriptor::new(EntityType::Table)
+            .field(EntityField::WarehouseId, &info.warehouse_id())
+            .field(EntityField::Namespace, &ident.namespace)
+            .field(EntityField::Table, &ident.name)
+            .field(EntityField::TableId, &info.table_id())
     }
 
     fn is_data_plane(action: &A::TableAction) -> bool {
@@ -150,14 +187,14 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::TableAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::TableAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let actions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnTable { info, action }))
+                .map(|((namespace, info), action)| (namespace, ActionOnTable { info, action }))
                 .collect();
             authorizer
                 .are_allowed_table_actions_impl(
@@ -179,8 +216,25 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
     type RequireError = RequireViewActionError;
     const NAME: &'static str = "view";
 
-    fn can_see() -> A::ViewAction {
+    fn asks_can_see() -> AskedAction<A::ViewAction> {
         CatalogViewAction::GetMetadata.into()
+    }
+
+    fn entity(warehouse_id: WarehouseId, requested: &ViewIdentOrId) -> EntityDescriptor {
+        UserProvidedView {
+            warehouse_id,
+            view: requested.clone(),
+        }
+        .descriptor()
+    }
+
+    fn listed_entity(info: &I) -> EntityDescriptor {
+        let ident = info.canonical_view_ident();
+        EntityDescriptor::new(EntityType::View)
+            .field(EntityField::WarehouseId, &info.warehouse_id())
+            .field(EntityField::Namespace, &ident.namespace)
+            .field(EntityField::View, &ident.name)
+            .field(EntityField::ViewId, &info.view_id())
     }
 
     fn is_data_plane(action: &A::ViewAction) -> bool {
@@ -226,14 +280,14 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::ViewAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::ViewAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let actions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnView { info, action }))
+                .map(|((namespace, info), action)| (namespace, ActionOnView { info, action }))
                 .collect();
             authorizer
                 .are_allowed_view_actions_impl(
@@ -255,8 +309,25 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
     type RequireError = RequireGenericTableActionError;
     const NAME: &'static str = "generic_table";
 
-    fn can_see() -> A::GenericTableAction {
+    fn asks_can_see() -> AskedAction<A::GenericTableAction> {
         CatalogGenericTableAction::GetMetadata.into()
+    }
+
+    fn entity(warehouse_id: WarehouseId, requested: &GenericTableIdentOrId) -> EntityDescriptor {
+        UserProvidedGenericTable {
+            warehouse_id,
+            generic_table: requested.clone(),
+        }
+        .descriptor()
+    }
+
+    fn listed_entity(info: &I) -> EntityDescriptor {
+        let ident = info.canonical_generic_table_ident();
+        EntityDescriptor::new(EntityType::GenericTable)
+            .field(EntityField::WarehouseId, &info.warehouse_id())
+            .field(EntityField::Namespace, &ident.namespace)
+            .field(EntityField::GenericTable, &ident.name)
+            .field(EntityField::GenericTableId, &info.generic_table_id())
     }
 
     fn is_data_plane(action: &A::GenericTableAction) -> bool {
@@ -302,14 +373,16 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
         metadata: &'a RequestMetadata,
         warehouse: &'a ResolvedWarehouse,
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
-        actions: Vec<(&'a NamespaceWithParent, &'a I, A::GenericTableAction)>,
+        questions: QuestionsOnTabulars<'a, I, A::GenericTableAction>,
         principal: ActingPrincipal,
         tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
-            let actions: Vec<_> = actions
+            let actions: Vec<_> = questions
                 .into_iter()
-                .map(|(namespace, info, action)| (namespace, ActionOnGenericTable { info, action }))
+                .map(|((namespace, info), action)| {
+                    (namespace, ActionOnGenericTable { info, action })
+                })
                 .collect();
             authorizer
                 .are_allowed_generic_table_actions_impl(
@@ -330,9 +403,9 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
 /// given, and names the tabular as the request named it.
 pub(super) async fn require_actions_on_tabular<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     tabular: AwaitingAuthorization<TabularDecisionScope<I, K::Requested>>,
-    actions: &[K::Action],
+    actions: &[AskedAction<K::Action>],
 ) -> Result<TabularDecisionScope<I, K::Requested>, K::RequireError>
 where
     K: TabularKind<A, I>,
@@ -341,19 +414,35 @@ where
 {
     let scope = match tabular.open_for_decision() {
         FoundOrMissing::Found(scope) => scope,
-        FoundOrMissing::Missing(missing) => return Err(K::not_found(missing)),
+        FoundOrMissing::Missing(missing) => {
+            let entity = K::entity(missing.warehouse_id(), missing.requested());
+            deciding.refused_by_rule(actions, &entity);
+            return Err(K::not_found(missing));
+        }
     };
-    let can_see = K::can_see();
-    let can_see_is_required = actions.contains(&can_see);
-    let asked = require_asks(&can_see, actions);
+    let question = RequiredActions::new(K::asks_can_see(), actions);
     let principal = ActingPrincipal::caller();
-    let allowed = are_allowed_actions_on_scope::<K, A, I, _>(
-        authorizer, metadata, &scope, &principal, &asked,
-    )
-    .await?;
+    let step = deciding.step();
+    let decisions =
+        decide_actions_on_scope::<K, A, I>(authorizer, &step, &scope, &principal, question.asked())
+            .await?;
+    let outcome = question
+        .conclude(&step, &decisions)
+        .map(|asked| asked.action);
+    answer_for_tabular::<K, A, I>(scope, outcome)
+}
+
+/// The scope, or the refusal that answers for `outcome`.
+fn answer_for_tabular<K, A, I>(
+    scope: TabularDecisionScope<I, K::Requested>,
+    outcome: ObjectAccessOutcome<K::Action>,
+) -> Result<TabularDecisionScope<I, K::Requested>, K::RequireError>
+where
+    K: TabularKind<A, I>,
+    A: Authorizer,
+{
     let warehouse_id = scope.warehouse().warehouse_id;
-    let decided = asked.into_iter().zip(allowed);
-    match conclude_require(decided, can_see_is_required) {
+    match outcome {
         ObjectAccessOutcome::Allowed => Ok(scope),
         ObjectAccessOutcome::Forbidden(action) => Err(K::forbidden(
             warehouse_id,
@@ -366,15 +455,24 @@ where
     }
 }
 
-/// Decides each action on its tabular of kind `K` for the principal it names, in order. One
-/// access check runs per run of actions for the same principal. The parents of every
-/// namespace are in `parent_namespaces`.
+/// One action to decide on a tabular.
+pub(super) struct TabularCheck<'c, I, Action> {
+    pub(super) namespace: &'c NamespaceWithParent,
+    pub(super) info: &'c I,
+    pub(super) action: Action,
+    pub(super) principal: ActingPrincipal,
+    /// What the decision is logged as.
+    pub(super) question: Option<Question>,
+}
+
+/// Decides each of `checks` for the principal it names, in order. One access check runs per run
+/// of checks for the same principal. The parents of every namespace are in `parent_namespaces`.
 pub(super) async fn are_allowed_tabular_actions<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse: &ResolvedWarehouse,
     parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-    actions: Vec<(&NamespaceWithParent, &I, K::Action, ActingPrincipal)>,
+    checks: Vec<TabularCheck<'_, I, K::Action>>,
     tags: &TagsOfRequestedObjects,
 ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
 where
@@ -384,31 +482,45 @@ where
 {
     #[cfg(debug_assertions)]
     {
-        let namespaces: Vec<&NamespaceWithParent> = actions.iter().map(|(ns, ..)| *ns).collect();
+        let namespaces: Vec<&NamespaceWithParent> =
+            checks.iter().map(|check| check.namespace).collect();
         super::table::validate_namespace_hierarchy(&namespaces, parent_namespaces);
     }
 
-    let mut decisions = Vec::with_capacity(actions.len());
-    for run in actions.chunk_by(|(.., a), (.., b)| a == b) {
-        let principal = run[0].3.clone();
+    let mut decisions = Vec::with_capacity(checks.len());
+    let mut checks = checks.into_iter().peekable();
+    while let Some(first) = checks.next() {
+        let principal = first.principal.clone();
+        let mut run = vec![first];
+        while let Some(check) = checks.next_if(|check| check.principal == principal) {
+            run.push(check);
+        }
         let run = run
-            .iter()
-            .map(|(namespace, info, action, _)| {
+            .into_iter()
+            .map(|check| {
                 let facts = AccessCheckFacts {
-                    warehouse_id: Some(K::warehouse_id(info)),
-                    data_plane: K::is_data_plane(action),
+                    warehouse_id: Some(K::warehouse_id(check.info)),
+                    data_plane: K::is_data_plane(&check.action),
                 };
-                ((*namespace, *info, action.clone()), facts)
+                ActionToDecide {
+                    object: (check.namespace, check.info),
+                    action: check.action,
+                    facts,
+                    question: check.question,
+                }
             })
             .collect();
         let run_decisions = are_allowed_actions(
-            metadata,
+            deciding,
             Some(warehouse.warehouse_id),
             principal,
-            K::NAME,
+            ObjectKind {
+                name: K::NAME,
+                id: |(_, info): &(&NamespaceWithParent, &I)| K::tabular_id(info).to_string(),
+            },
             run,
             |undecided, principal| {
-                let targets = undecided.iter().flat_map(|(namespace, info, _)| {
+                let targets = undecided.iter().flat_map(|((namespace, info), _)| {
                     let warehouse_id = K::warehouse_id(info);
                     let tabular_id = K::tabular_id(info);
                     tabular_tag_targets(warehouse_id, *namespace, parent_namespaces, tabular_id)
@@ -418,7 +530,7 @@ where
                 }
                 K::ask_authorizer(
                     authorizer,
-                    metadata,
+                    deciding,
                     warehouse,
                     parent_namespaces,
                     undecided,
@@ -433,58 +545,34 @@ where
     Ok(decisions)
 }
 
-/// The authorizer's answer to each of `actions` on the tabular of `scope`, for `principal`,
-/// in order: one call of the authorizer.
-pub(super) async fn are_allowed_actions_on_scope<K, A, I, R>(
-    authorizer: &A,
-    metadata: &RequestMetadata,
-    scope: &TabularDecisionScope<I, R>,
-    principal: &ActingPrincipal,
-    actions: &[K::Action],
-) -> Result<Vec<bool>, IsAllowedActionError>
-where
-    K: TabularKind<A, I>,
-    A: Authorizer,
-    I: Sync,
-{
-    let decisions =
-        decide_actions_on_scope::<K, A, I, R>(authorizer, metadata, scope, principal, actions)
-            .await?;
-    Ok(decisions
-        .into_iter()
-        .map(|decision| decision.allowed)
-        .collect())
-}
-
 /// The decision on each of `actions` on the tabular of `scope`, for `principal`, in order,
 /// with the factors that determined it: one call of the authorizer.
-pub(super) async fn decide_actions_on_scope<K, A, I, R>(
+pub(super) async fn decide_actions_on_scope<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
-    scope: &TabularDecisionScope<I, R>,
+    deciding: &DecidingRequest<'_>,
+    scope: &TabularDecisionScope<I, K::Requested>,
     principal: &ActingPrincipal,
-    actions: &[K::Action],
+    actions: &[AskedAction<K::Action>],
 ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
 where
     K: TabularKind<A, I>,
     A: Authorizer,
     I: Sync,
 {
-    let namespace = &scope.namespace().namespace;
+    let warehouse_id = scope.warehouse().warehouse_id;
     let checks = actions
         .iter()
-        .map(|action| {
-            (
-                namespace,
-                scope.tabular(),
-                action.clone(),
-                principal.clone(),
-            )
+        .map(|asked| TabularCheck {
+            namespace: &scope.namespace().namespace,
+            info: scope.tabular(),
+            action: asked.action.clone(),
+            principal: principal.clone(),
+            question: deciding.question(asked, || K::entity(warehouse_id, scope.requested())),
         })
         .collect();
     are_allowed_tabular_actions::<K, A, I>(
         authorizer,
-        metadata,
+        deciding,
         scope.warehouse(),
         &scope.parent_namespaces(),
         checks,
@@ -493,14 +581,14 @@ where
     .await
 }
 
-/// [`are_allowed_actions_on_scope`] for `for_user`, or for the caller if `None`, with one
-/// answer for each of `actions`.
-pub(super) async fn are_allowed_actions_on_scope_arr<K, A, I, R, const N: usize>(
+/// Whether each of `actions` on the tabular of `scope` is allowed for `for_user`, or for the
+/// caller if `None`, with one answer for each.
+pub(super) async fn are_allowed_actions_on_scope_arr<K, A, I, const N: usize>(
     authorizer: &A,
-    metadata: &RequestMetadata,
-    scope: &TabularDecisionScope<I, R>,
+    deciding: &DecidingRequest<'_>,
+    scope: &TabularDecisionScope<I, K::Requested>,
     for_user: Option<&UserOrRole>,
-    actions: [K::Action; N],
+    actions: [AskedAction<K::Action>; N],
 ) -> Result<MustUse<[bool; N]>, IsAllowedActionError>
 where
     K: TabularKind<A, I>,
@@ -508,10 +596,12 @@ where
     I: Sync,
 {
     let principal = ActingPrincipal::for_user(for_user);
-    let allowed = are_allowed_actions_on_scope::<K, A, I, R>(
-        authorizer, metadata, scope, &principal, &actions,
-    )
-    .await?;
+    let allowed: Vec<bool> =
+        decide_actions_on_scope::<K, A, I>(authorizer, deciding, scope, &principal, &actions)
+            .await?
+            .into_iter()
+            .map(|decision| decision.allowed)
+            .collect();
     let n_returned = allowed.len();
     let allowed: [bool; N] = allowed
         .try_into()
@@ -524,9 +614,9 @@ where
 /// authorizer. A tabular whose namespace is not in `batch`, or is outdated there, is refused.
 pub(super) async fn are_allowed_actions_in_batch<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     batch: &ObjectBatchDecisionScope,
-    tabulars: &[(&I, K::Action)],
+    tabulars: &[(&I, AskedAction<K::Action>)],
 ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
 where
     K: TabularKind<A, I>,
@@ -535,15 +625,23 @@ where
 {
     let mut positions = Vec::with_capacity(tabulars.len());
     let mut checks = Vec::with_capacity(tabulars.len());
-    for (position, (info, action)) in tabulars.iter().enumerate() {
+    for (position, (info, asked)) in tabulars.iter().enumerate() {
         if let Some(namespace) = batch.current_namespace(K::namespace_id(info)) {
             positions.push(position);
-            checks.push((namespace, *info, action.clone(), ActingPrincipal::caller()));
+            checks.push(TabularCheck {
+                namespace,
+                info: *info,
+                action: asked.action.clone(),
+                principal: ActingPrincipal::caller(),
+                question: deciding.question(asked, || K::listed_entity(info)),
+            });
+        } else {
+            deciding.refused_by_rule(std::slice::from_ref(asked), &K::listed_entity(info));
         }
     }
     let decisions = are_allowed_tabular_actions::<K, A, I>(
         authorizer,
-        metadata,
+        deciding,
         batch.warehouse(),
         batch.namespaces(),
         checks,
@@ -566,7 +664,7 @@ pub(super) fn refusal_for_tasks(
     tasks: Vec<RequestedTask>,
     decided: Vec<(usize, Refusal<AuthZError>, EntityType)>,
     answer_hidden: fn(TaskId, AuthZError, EntityType) -> AuthZError,
-) -> Option<AuthZError> {
+) -> Option<(Option<usize>, AuthZError)> {
     // The position in the request and the id of each task of a tabular, in batch order.
     let tasks_of_tabulars: Vec<(usize, TaskId)> = tasks
         .iter()
@@ -601,42 +699,71 @@ pub(super) fn refusal_for_tasks(
         });
     }
     refusals.sort_unstable_by_key(|(position, _)| *position);
-    apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal))
+    let refusals = refusals
+        .into_iter()
+        .map(|(position, refusal)| refusal.map(|error| (position, error)));
+    let (refused, error) = apply_hiding_rules(refusals)?;
+    let last_tabular = tasks_of_tabulars
+        .iter()
+        .rposition(|(position, _)| *position <= refused);
+    Some((last_tabular, error))
 }
 
-/// The refusals of the tabulars of tasks, which `batch` names in the order of their tasks,
-/// each with its position in the batch and the type of the entity that failed: one call of the
-/// authorizer per kind.
-pub(super) async fn refusals_on_tabulars_of_tasks<A: Authorizer>(
+/// One action asked on tabulars of any kind, by the kind.
+pub(super) struct ActionsPerKind<A: Authorizer> {
+    pub(super) table: AskedAction<A::TableAction>,
+    pub(super) view: AskedAction<A::ViewAction>,
+    pub(super) generic_table: AskedAction<A::GenericTableAction>,
+}
+
+/// Decides on the tabulars of `tasks`, which `batch` names in the order of their tasks: one call
+/// of the authorizer per kind. A refusal answers as [`refusal_for_tasks`] gives it. The request
+/// names tasks, so each decision on a tabular is one it needs. They are listed up to the tabular
+/// that refuses the request.
+pub(super) async fn decide_on_tabulars_of_tasks<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
-    table_action: &A::TableAction,
-    view_action: &A::ViewAction,
-    generic_table_action: &A::GenericTableAction,
-) -> Result<Vec<(usize, Refusal<AuthZError>, EntityType)>, IsAllowedActionError> {
+    tasks: Vec<RequestedTask>,
+    actions: ActionsPerKind<A>,
+    answer_hidden: fn(TaskId, AuthZError, EntityType) -> AuthZError,
+) -> Result<(), AuthZError> {
     let batch = match open_batch(batch) {
         Ok(batch) => batch,
         // The warehouse of the batch is still out of date after a reload: it hides every
         // tabular, and the first of them in request order answers.
-        Err(refusal) => return Ok(vec![(0, Refusal::Hides(refusal), EntityType::Warehouse)]),
+        Err(refusal) => {
+            let hidden = vec![(0, Refusal::Hides(refusal), EntityType::Warehouse)];
+            let refusal = refusal_for_tasks(tasks, hidden, answer_hidden);
+            return refusal.map_or(Ok(()), |(_, error)| Err(error));
+        }
     };
-    let refusals = refusals_on_named_tabulars(
-        authorizer,
-        metadata,
-        &batch,
-        table_action,
-        view_action,
-        generic_table_action,
-    )
-    .await?;
-    Ok(refusals
+    let ActionsPerKind {
+        table,
+        view,
+        generic_table,
+    } = &actions;
+    let deciding = deciding.required();
+    let mut decided =
+        decide_on_named_tabulars(authorizer, &deciding, &batch, table, view, generic_table).await;
+    if let Some(error) = decided.failure.take() {
+        decided.had_no_effect_after(None);
+        return Err(error.into());
+    }
+    let refusals = std::mem::take(&mut decided.refusals)
         .into_iter()
         .map(|(position, refusal)| {
             let tabular = entity_type_of(&batch.named_tabulars()[position]);
             (position, refusal, tabular)
         })
-        .collect())
+        .collect();
+    match refusal_for_tasks(tasks, refusals, answer_hidden) {
+        Some((refused, error)) => {
+            decided.had_no_effect_after(refused);
+            Err(error)
+        }
+        None => Ok(()),
+    }
 }
 
 /// The entity type of `named`.
@@ -648,53 +775,173 @@ pub(super) fn entity_type_of(named: &NamedTabular) -> EntityType {
     }
 }
 
-/// The refusals of the tabulars `batch` names, with their positions in request order: a missing
-/// tabular hides, and each found one is asked whether the caller can see it and the action of
-/// its kind, in one call of the authorizer per kind.
-pub(super) async fn refusals_on_named_tabulars<A: Authorizer>(
+/// What was decided on the tabulars a batch names.
+pub(super) struct NamedDecisions<'a> {
+    /// The step of each tabular, by its position in the request.
+    steps: Vec<DecidingRequest<'a>>,
+    /// The refusals of the refused ones, by position, in request order.
+    refusals: Vec<(usize, Refusal<AuthZError>)>,
+    /// The error of an authorizer that could not answer for some of them.
+    failure: Option<IsAllowedActionError>,
+}
+
+impl NamedDecisions<'_> {
+    /// States that the answers on the tabulars after the one at `last` had no effect, or on all
+    /// of them if `None`.
+    fn had_no_effect_after(&self, last: Option<usize>) {
+        let first_unused = last.map_or(0, |last| last + 1);
+        for step in self.steps.iter().skip(first_unused) {
+            step.had_no_effect();
+        }
+    }
+
+    /// The error that answers for the request, if it is refused: `failure` first, then the first
+    /// missing or hidden tabular in request order, before any forbidden one.
+    pub(super) fn into_result(mut self) -> Result<(), AuthZError> {
+        if let Some(error) = self.failure.take() {
+            self.had_no_effect_after(None);
+            return Err(error.into());
+        }
+        let refusals = std::mem::take(&mut self.refusals)
+            .into_iter()
+            .map(|(position, refusal)| refusal.map(|error| (position, error)));
+        match apply_hiding_rules(refusals) {
+            Some((refused, error)) => {
+                self.had_no_effect_after(Some(refused));
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// The one of `table`, `view` and `generic_table` that is for the kind of `requested`.
+pub(super) fn of_kind<T>(requested: &TabularIdentOrId, table: T, view: T, generic_table: T) -> T {
+    match requested {
+        TabularIdentOrId::Id(TabularId::Table(_))
+        | TabularIdentOrId::Ident(TabularIdentOwned::Table(_)) => table,
+        TabularIdentOrId::Id(TabularId::View(_))
+        | TabularIdentOrId::Ident(TabularIdentOwned::View(_)) => view,
+        TabularIdentOrId::Id(TabularId::GenericTable(_))
+        | TabularIdentOrId::Ident(TabularIdentOwned::GenericTable(_)) => generic_table,
+    }
+}
+
+/// `requested` as an entry of a record names it.
+pub(super) fn tabular_entity(
+    warehouse_id: WarehouseId,
+    requested: &TabularIdentOrId,
+) -> EntityDescriptor {
+    let table = |table| {
+        UserProvidedTable {
+            warehouse_id,
+            table,
+        }
+        .descriptor()
+    };
+    let view = |view| UserProvidedView { warehouse_id, view }.descriptor();
+    let generic_table = |generic_table| {
+        UserProvidedGenericTable {
+            warehouse_id,
+            generic_table,
+        }
+        .descriptor()
+    };
+    match requested.clone() {
+        TabularIdentOrId::Id(TabularId::Table(id)) => table(id.into()),
+        TabularIdentOrId::Ident(TabularIdentOwned::Table(ident)) => table(ident.into()),
+        TabularIdentOrId::Id(TabularId::View(id)) => view(id.into()),
+        TabularIdentOrId::Ident(TabularIdentOwned::View(ident)) => view(ident.into()),
+        TabularIdentOrId::Id(TabularId::GenericTable(id)) => generic_table(id.into()),
+        TabularIdentOrId::Ident(TabularIdentOwned::GenericTable(ident)) => {
+            generic_table(ident.into())
+        }
+    }
+}
+
+/// The decisions on the tabulars `batch` names: a missing tabular hides, and each found one is
+/// asked whether the caller can see it and the action of its kind, in one call of the authorizer
+/// per kind.
+pub(super) async fn decide_on_named_tabulars<'a, A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'a>,
     batch: &ObjectBatchDecisionScope,
-    table_action: &A::TableAction,
-    view_action: &A::ViewAction,
-    generic_table_action: &A::GenericTableAction,
-) -> Result<Vec<(usize, Refusal<AuthZError>)>, IsAllowedActionError> {
-    let mut refusals = Vec::new();
+    table_action: &AskedAction<A::TableAction>,
+    view_action: &AskedAction<A::ViewAction>,
+    generic_table_action: &AskedAction<A::GenericTableAction>,
+) -> NamedDecisions<'a> {
     let mut tables = Vec::new();
     let mut views = Vec::new();
     let mut generic_tables = Vec::new();
     for (position, named) in batch.named_tabulars().iter().enumerate() {
         match named {
-            NamedTabular::Table(FoundOrMissing::Found(table)) => {
-                tables.push(NamedAsk::new(position, table, table_action.clone()));
-            }
-            NamedTabular::View(FoundOrMissing::Found(view)) => {
-                views.push(NamedAsk::new(position, view, view_action.clone()));
-            }
-            NamedTabular::GenericTable(FoundOrMissing::Found(generic_table)) => {
-                let action = generic_table_action.clone();
-                generic_tables.push(NamedAsk::new(position, generic_table, action));
-            }
-            NamedTabular::Table(FoundOrMissing::Missing(_))
-            | NamedTabular::View(FoundOrMissing::Missing(_))
-            | NamedTabular::GenericTable(FoundOrMissing::Missing(_)) => {
-                let refusal = missing_refusal(named);
-                refusals.extend(refusal.map(|refusal| (position, Refusal::Hides(refusal))));
-            }
+            NamedTabular::Table(tabular) => tables.push(NamedAsk {
+                position,
+                tabular,
+                action: table_action.clone(),
+            }),
+            NamedTabular::View(tabular) => views.push(NamedAsk {
+                position,
+                tabular,
+                action: view_action.clone(),
+            }),
+            NamedTabular::GenericTable(tabular) => generic_tables.push(NamedAsk {
+                position,
+                tabular,
+                action: generic_table_action.clone(),
+            }),
         }
     }
-    let (tables, views, generic_tables) = tokio::try_join!(
-        decide_named_tabulars::<TableKind, A, TableInfo>(authorizer, metadata, batch, tables),
-        decide_named_tabulars::<ViewKind, A, ViewInfo>(authorizer, metadata, batch, views),
+    let steps: Vec<_> = batch
+        .named_tabulars()
+        .iter()
+        .map(|_| deciding.step())
+        .collect();
+    let (tables, views, generic_tables) = tokio::join!(
+        decide_named_tabulars::<TableKind, A, TableInfo>(
+            authorizer, deciding, &steps, batch, tables
+        ),
+        decide_named_tabulars::<ViewKind, A, ViewInfo>(authorizer, deciding, &steps, batch, views),
         decide_named_tabulars::<GenericTableKind, A, GenericTabularInfo>(
             authorizer,
-            metadata,
+            deciding,
+            &steps,
             batch,
             generic_tables,
         ),
-    )?;
-    refusals.extend(tables.into_iter().chain(views).chain(generic_tables));
-    Ok(refusals)
+    );
+    let mut refusals = Vec::new();
+    let mut failure = None;
+    for (of_kind, failed) in [tables, views, generic_tables] {
+        refusals.extend(of_kind);
+        failure = failure.or(failed);
+    }
+    refusals.sort_unstable_by_key(|(position, _)| *position);
+    NamedDecisions {
+        steps,
+        refusals,
+        failure,
+    }
+}
+
+/// As [`decide_on_named_tabulars`], for a batch that names only tables, each with its own action.
+pub(super) async fn decide_on_named_tables<'a, A: Authorizer>(
+    authorizer: &A,
+    deciding: &DecidingRequest<'a>,
+    batch: &ObjectBatchDecisionScope,
+    tables: Vec<NamedAsk<'_, TableInfo, TableIdentOrId, A::TableAction>>,
+) -> NamedDecisions<'a> {
+    let steps: Vec<_> = tables.iter().map(|_| deciding.step()).collect();
+    let (mut refusals, failure) = decide_named_tabulars::<TableKind, A, TableInfo>(
+        authorizer, deciding, &steps, batch, tables,
+    )
+    .await;
+    refusals.sort_unstable_by_key(|(position, _)| *position);
+    NamedDecisions {
+        steps,
+        refusals,
+        failure,
+    }
 }
 
 /// "Not found" for `named` if it is missing.
@@ -723,12 +970,17 @@ pub(super) fn open_batch(
         FoundOrMissing::Found(batch) => return Ok(batch),
         FoundOrMissing::Missing(missing) => missing,
     };
+    Err(missing_batch_answer(missing))
+}
+
+/// "Not found" for the first tabular of `missing`, a batch whose warehouse is missing or hidden.
+pub(super) fn missing_batch_answer(missing: MissingObject<Vec<TabularIdentOrId>>) -> AuthZError {
     let Some(first) = missing.requested().first().cloned() else {
         let warehouse_id = missing.warehouse_id();
         let missing = missing.map_requested(|_| warehouse_id);
-        return Err(AuthZCannotUseWarehouseId::new_missing(&missing).into());
+        return AuthZCannotUseWarehouseId::new_missing(&missing).into();
     };
-    Err(missing_tabular_answer(missing.map_requested(|_| first)))
+    missing_tabular_answer(missing.map_requested(|_| first))
 }
 
 /// "Not found" for the tabular that `missing` names, as its kind answers it.
@@ -755,96 +1007,120 @@ pub(super) fn missing_tabular_answer(missing: MissingObject<TabularIdentOrId>) -
     }
 }
 
-/// A found tabular of a batch that a decision asks about: its position in the request, its
-/// scope, and the action asked on it.
-pub(super) struct NamedAsk<'b, T, I, Action> {
-    position: usize,
-    tabular: &'b TabularDecisionScope<T, I>,
-    action: Action,
+/// A tabular a batch names, with its position in the request and the action asked on it.
+pub(super) struct NamedAsk<'b, I, R, Action>
+where
+    TabularDecisionScope<I, R>: DecisionScope,
+{
+    pub(super) position: usize,
+    pub(super) tabular: &'b FoundOrMissing<TabularDecisionScope<I, R>>,
+    pub(super) action: AskedAction<Action>,
 }
 
-impl<'b, T, I, Action> NamedAsk<'b, T, I, Action> {
-    pub(super) fn new(
-        position: usize,
-        tabular: &'b TabularDecisionScope<T, I>,
-        action: Action,
-    ) -> Self {
-        Self {
-            position,
-            tabular,
-            action,
-        }
-    }
-}
-
-/// The refusals of `tabulars`, found tabulars of kind `K` of `batch`. "Can see", then the
-/// action, is asked on each, in one call of the authorizer.
-pub(super) async fn decide_named_tabulars<K, A, I>(
+/// The refusals of `named`, tabulars of kind `K` of `batch`, by position: a missing one hides.
+/// "Can see", then the action, is asked on each found one, in its step of `steps` and in one call
+/// of the authorizer. If the authorizer fails, its error comes with them.
+async fn decide_named_tabulars<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
+    steps: &[DecidingRequest<'_>],
     batch: &ObjectBatchDecisionScope,
-    tabulars: Vec<NamedAsk<'_, I, K::Requested, K::Action>>,
-) -> Result<Vec<(usize, Refusal<AuthZError>)>, IsAllowedActionError>
+    named: Vec<NamedAsk<'_, I, K::Requested, K::Action>>,
+) -> (
+    Vec<(usize, Refusal<AuthZError>)>,
+    Option<IsAllowedActionError>,
+)
 where
     K: TabularKind<A, I, RequireError: Into<AuthZError>>,
     A: Authorizer,
     I: Sync,
+    TabularDecisionScope<I, K::Requested>: DecisionScope<Requested = K::Requested>,
 {
-    let checks = tabulars
+    let warehouse_id = batch.warehouse().warehouse_id;
+    let mut refusals = Vec::new();
+    let mut found = Vec::with_capacity(named.len());
+    for NamedAsk {
+        position,
+        tabular,
+        action,
+    } in named
+    {
+        match tabular {
+            FoundOrMissing::Found(scope) => found.push((position, scope, action)),
+            FoundOrMissing::Missing(missing) => {
+                let entity = K::entity(warehouse_id, missing.requested());
+                steps[position].refused_by_rule(&[action], &entity);
+                let not_found = K::not_found(missing.clone());
+                refusals.push((position, Refusal::Hides(not_found.into())));
+            }
+        }
+    }
+    let can_see = K::asks_can_see().required();
+    let checks = found
         .iter()
-        .flat_map(|ask| {
-            [K::can_see(), ask.action.clone()].map(|action| {
-                let namespace = &ask.tabular.namespace().namespace;
-                let principal = ActingPrincipal::caller();
-                (namespace, ask.tabular.tabular(), action, principal)
+        .flat_map(|(position, scope, asked)| {
+            [&can_see, asked].map(|asked| TabularCheck {
+                namespace: &scope.namespace().namespace,
+                info: scope.tabular(),
+                action: asked.action.clone(),
+                principal: ActingPrincipal::caller(),
+                question: steps[*position]
+                    .question(asked, || K::entity(warehouse_id, scope.requested())),
             })
         })
         .collect();
     let decisions = are_allowed_tabular_actions::<K, A, I>(
         authorizer,
-        metadata,
+        deciding,
         batch.warehouse(),
         batch.namespaces(),
         checks,
         batch.tags(),
     )
-    .await?;
-    let warehouse_id = batch.warehouse().warehouse_id;
-    let refusals = tabulars
-        .into_iter()
-        .zip(decisions.as_chunks::<2>().0)
-        .filter_map(|(ask, [can_see, allowed])| {
-            let decided = [
-                (K::can_see(), can_see.allowed),
-                (ask.action, allowed.allowed),
-            ];
-            let requested = ask.tabular.requested().clone();
-            // The action is decided next to "can see" also when it is that action.
-            let refusal = match conclude_require(decided, false) {
-                ObjectAccessOutcome::Allowed => return None,
-                ObjectAccessOutcome::Hidden => {
-                    Refusal::Hides(K::hidden(warehouse_id, requested, false).into())
-                }
-                ObjectAccessOutcome::Forbidden(action) => {
-                    Refusal::Forbids(K::forbidden(warehouse_id, requested, &action).into())
-                }
-            };
-            Some((ask.position, refusal))
-        })
-        .collect();
-    Ok(refusals)
+    .await;
+    let decisions = match decisions {
+        Ok(decisions) => decisions,
+        Err(error) => return (refusals, Some(error)),
+    };
+    for ((position, scope, asked), [sees, allowed]) in
+        found.into_iter().zip(decisions.as_chunks::<2>().0)
+    {
+        let verdicts = [
+            (K::can_see(), sees.allowed),
+            (asked.action, allowed.allowed),
+        ];
+        let requested = scope.requested().clone();
+        match refusal_on_tabular::<K, A, I>(warehouse_id, requested, verdicts) {
+            Some(refusal) => refusals.push((position, refusal)),
+            // A grant read stood in for a refused "can see", which had no effect.
+            None if !sees.allowed => {
+                steps[position].had_no_effect_where(|logged| logged.action == can_see.recorded_as);
+            }
+            None => {}
+        }
+    }
+    (refusals, None)
 }
 
-/// The batch, or the refusal that answers for it: the first missing or hidden tabular in
-/// request order, before any forbidden one.
-pub(super) fn answer_in_request_order(
-    batch: ObjectBatchDecisionScope,
-    mut refusals: Vec<(usize, Refusal<AuthZError>)>,
-) -> Result<ObjectBatchDecisionScope, AuthZError> {
-    refusals.sort_unstable_by_key(|(position, _)| *position);
-    match apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal)) {
-        Some(refusal) => Err(refusal),
-        None => Ok(batch),
+/// The refusal of the tabular `requested`, if one follows from `verdicts`: "can see", then the
+/// action asked on it, which is decided next to "can see" also when it is that action.
+fn refusal_on_tabular<K, A, I>(
+    warehouse_id: WarehouseId,
+    requested: K::Requested,
+    verdicts: [(K::Action, bool); 2],
+) -> Option<Refusal<AuthZError>>
+where
+    K: TabularKind<A, I, RequireError: Into<AuthZError>>,
+    A: Authorizer,
+{
+    match conclude_require(verdicts, false) {
+        ObjectAccessOutcome::Allowed => None,
+        ObjectAccessOutcome::Hidden => Some(Refusal::Hides(
+            K::hidden(warehouse_id, requested, false).into(),
+        )),
+        ObjectAccessOutcome::Forbidden(action) => Some(Refusal::Forbids(
+            K::forbidden(warehouse_id, requested, &action).into(),
+        )),
     }
 }
 
@@ -937,7 +1213,7 @@ mod tests {
             vec![(0, Refusal::Hides(hidden()), EntityType::Table)],
             answer_for_task,
         );
-        assert_eq!(task_answer(answered.unwrap()), missing_task());
+        assert_eq!(task_answer(answered.unwrap().1), missing_task());
 
         let answered = refusal_for_tasks(
             vec![
@@ -947,7 +1223,7 @@ mod tests {
             vec![(0, Refusal::Hides(hidden()), EntityType::Warehouse)],
             answer_for_task,
         );
-        assert_eq!(task_answer(answered.unwrap()), missing_task());
+        assert_eq!(task_answer(answered.unwrap().1), missing_task());
 
         let answered = refusal_for_tasks(
             vec![
@@ -958,7 +1234,7 @@ mod tests {
             answer_for_task,
         );
         assert_eq!(
-            task_answer(answered.unwrap()),
+            task_answer(answered.unwrap().1),
             task_answer(
                 RefusalAnsweredAsNotFound::task_not_found(
                     of_hidden,
@@ -989,7 +1265,7 @@ mod tests {
             );
             HidingAuthorizer::new()
                 .require_tabular_actions_for_tasks(
-                    &caller(),
+                    &DecidingRequest::unrecorded(&caller()),
                     batch,
                     tasks,
                     CatalogTableAction::ControlTasks,
@@ -1093,7 +1369,11 @@ mod tests {
                 authz.block_action(blocked);
             }
             let result = authz
-                .require_table_action(&caller(), scope().into(), action)
+                .require_table_action(
+                    &DecidingRequest::unrecorded(&caller()),
+                    scope().into(),
+                    action,
+                )
                 .await;
             let expected = expected.map(|(code, typ, reason)| (code, typ.to_string(), reason));
             assert_eq!(result.err().map(answer), expected, "case: {case}");
@@ -1130,7 +1410,11 @@ mod tests {
         ];
         for (missing, failure_entity_type) in missing {
             let error = HidingAuthorizer::new()
-                .require_table_action(&caller(), missing, CatalogTableAction::Rename)
+                .require_table_action(
+                    &DecidingRequest::unrecorded(&caller()),
+                    missing,
+                    CatalogTableAction::Rename,
+                )
                 .await
                 .unwrap_err();
             assert_eq!(error.failure_entity_type(), failure_entity_type);
@@ -1153,7 +1437,7 @@ mod tests {
 
         let error = authz
             .require_table_action(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id)).into(),
                 CatalogTableAction::Rename,
             )
@@ -1186,12 +1470,16 @@ mod tests {
         authz.hide(&format!("view:{warehouse_id}/{view_id}"));
         authz.hide(&format!("generic_table:{warehouse_id}/{generic_table_id}"));
         let hidden_view = authz
-            .require_view_action(&caller(), view().into(), CatalogViewAction::Rename)
+            .require_view_action(
+                &DecidingRequest::unrecorded(&caller()),
+                view().into(),
+                CatalogViewAction::Rename,
+            )
             .await
             .unwrap_err();
         let hidden_generic_table = authz
             .require_generic_table_action(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 generic_table().into(),
                 CatalogGenericTableAction::Rename,
             )
@@ -1214,12 +1502,16 @@ mod tests {
         authz.block_action("view:Rename");
         authz.block_action("generic_table:Rename");
         let refused_view = authz
-            .require_view_action(&caller(), view().into(), CatalogViewAction::Rename)
+            .require_view_action(
+                &DecidingRequest::unrecorded(&caller()),
+                view().into(),
+                CatalogViewAction::Rename,
+            )
             .await
             .unwrap_err();
         let refused_generic_table = authz
             .require_generic_table_action(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 generic_table().into(),
                 CatalogGenericTableAction::Rename,
             )
@@ -1246,7 +1538,7 @@ mod tests {
         let generic_table_id = GenericTableId::new_random();
         let missing_view = HidingAuthorizer::new()
             .require_view_action(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 AwaitingAuthorization::missing_parent(
                     EntityType::Namespace,
                     warehouse_id,
@@ -1266,7 +1558,7 @@ mod tests {
         );
         let missing_generic_table = HidingAuthorizer::new()
             .require_generic_table_action(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 AwaitingAuthorization::missing(
                     warehouse_id,
                     GenericTableIdentOrId::from(generic_table_id),
@@ -1353,7 +1645,7 @@ mod tests {
             authz.block_action("table:Undrop");
             let error = authz
                 .require_tabular_actions(
-                    &caller(),
+                    &DecidingRequest::unrecorded(&caller()),
                     batch_of(warehouse_id, named),
                     CatalogTableAction::Undrop,
                     CatalogViewAction::Undrop,
@@ -1366,7 +1658,7 @@ mod tests {
 
         let allowed = HidingAuthorizer::new()
             .require_tabular_actions(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch_of(warehouse_id, vec![table(), hidden_view()]),
                 CatalogTableAction::Undrop,
                 CatalogViewAction::Undrop,
@@ -1444,7 +1736,11 @@ mod tests {
         for (i, (cancelled, expected)) in cases.into_iter().enumerate() {
             let (tasks, named): (Vec<TaskId>, Vec<NamedTabular>) = cancelled.into_iter().unzip();
             let error = authz
-                .require_undrop_for_task_cancel(&caller(), batch_of(warehouse_id, named), &tasks)
+                .require_undrop_for_task_cancel(
+                    &DecidingRequest::unrecorded(&caller()),
+                    batch_of(warehouse_id, named),
+                    &tasks,
+                )
                 .await
                 .unwrap_err();
             assert_eq!(task_answer(error), expected, "case {i}");
@@ -1452,7 +1748,7 @@ mod tests {
 
         HidingAuthorizer::new()
             .require_undrop_for_task_cancel(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch_of(warehouse_id, vec![table(), hidden_view()]),
                 &[of_table, of_view],
             )
@@ -1477,7 +1773,7 @@ mod tests {
 
         let error = HidingAuthorizer::new()
             .require_tabular_actions(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch,
                 CatalogTableAction::Undrop,
                 CatalogViewAction::Undrop,
@@ -1526,7 +1822,7 @@ mod tests {
         for (i, (named, expected)) in cases.into_iter().enumerate() {
             let error = authz
                 .require_tabular_actions_in_usable_warehouse(
-                    &caller(),
+                    &DecidingRequest::unrecorded(&caller()),
                     batch_of(warehouse_id, named),
                     CatalogTableAction::Undrop,
                     CatalogViewAction::Undrop,
@@ -1544,7 +1840,7 @@ mod tests {
 
         let allowed = HidingAuthorizer::new()
             .require_tabular_actions_in_usable_warehouse(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch_of(warehouse_id, vec![table()]),
                 CatalogTableAction::Undrop,
                 CatalogViewAction::Undrop,
@@ -1604,7 +1900,7 @@ mod tests {
 
         let error = authz
             .require_table_commits(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch_of(warehouse_id, named()),
                 &[CatalogTableAction::Rename, CatalogTableAction::Undrop],
             )
@@ -1640,7 +1936,7 @@ mod tests {
 
         let short = authz
             .require_table_commits(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 batch_of(warehouse_id, named()),
                 &[CatalogTableAction::Rename],
             )
@@ -1676,7 +1972,7 @@ mod tests {
 
         let allowed = authz
             .are_allowed_table_actions_in_batch(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 &batch,
                 &[listed.tabular().clone(), elsewhere.tabular().clone()],
                 CatalogTableAction::IncludeInList,
@@ -1702,7 +1998,7 @@ mod tests {
         ];
         let allowed = authz
             .are_allowed_tabular_actions_in_batch(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 &batch,
                 &page,
                 CatalogTableAction::IncludeInList,
@@ -1736,12 +2032,12 @@ mod tests {
 
         let allowed = authz
             .are_allowed_per_table_actions_in_batch(
-                &caller(),
+                &DecidingRequest::unrecorded(&caller()),
                 &batch,
                 &[
-                    (elsewhere.tabular(), CatalogTableAction::Rename),
-                    (listed.tabular(), CatalogTableAction::Rename),
-                    (listed.tabular(), CatalogTableAction::Undrop),
+                    (elsewhere.tabular(), CatalogTableAction::Rename.into()),
+                    (listed.tabular(), CatalogTableAction::Rename.into()),
+                    (listed.tabular(), CatalogTableAction::Undrop.into()),
                 ],
             )
             .await
@@ -1793,7 +2089,7 @@ mod tests {
             async move {
                 authz
                     .are_allowed_table_actions_arr(
-                        &caller(),
+                        &DecidingRequest::unrecorded(&caller()),
                         None,
                         &scope,
                         [CatalogTableAction::GetMetadata],

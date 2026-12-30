@@ -4,16 +4,16 @@ use itertools::Itertools;
 use super::require_namespace_by_name;
 use crate::{
     WarehouseId,
-    api::{ErrorModel, RequestMetadata, Result},
-    server::UnfilteredPage,
+    api::{ErrorModel, Result},
+    server::{UnfilteredPage, namespace::decide_listing_of_namespace},
     service::{
         CachePolicy, CatalogListNamespacesResponse, CatalogStore, NamespaceId, NamespaceWithParent,
         SecretStore, State, WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse,
+            CatalogWarehouseAction, DecidingRequest, ObjectBelowWarehouse,
         },
-        events::context::authz_to_error_no_audit,
+        events::{NamespaceOrWarehouseListingRecord, context::Unresolved},
         requested_objects::{
             WarehouseDecisionScope, resolve_namespace_page, resolve_warehouse_by_id,
         },
@@ -26,56 +26,52 @@ pub(super) async fn authorize_namespace_list<
     S: SecretStore,
 >(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     parent: Option<&NamespaceIdent>,
 ) -> Result<(bool, WarehouseDecisionScope), AuthZError> {
     let authorizer = &state.authz;
-    let warehouse = resolve_warehouse_by_id(
-        state,
-        CachePolicy::Use,
-        WarehouseStatus::active(),
-        warehouse_id,
-    )
-    .await?;
-    // With a parent, the parent is the deepest object the request names.
-    let below = parent.map(|parent| ObjectBelowWarehouse::Namespace(parent.into()));
-    let (warehouse, [can_list_everything]) = authorizer
-        .require_warehouse_actions_and_decide(
-            request_metadata,
-            warehouse,
-            below,
-            &[CatalogWarehouseAction::ListNamespaces],
-            [CatalogWarehouseAction::ListEverything],
+    {
+        let warehouse = resolve_warehouse_by_id(
+            state,
+            CachePolicy::Use,
+            WarehouseStatus::active(),
+            warehouse_id,
         )
         .await?;
-
-    let Some(parent_ident) = parent else {
-        return Ok((can_list_everything, warehouse));
-    };
-    let parent_namespace = require_namespace_by_name(
-        state,
-        request_metadata,
-        CachePolicy::Use,
-        warehouse_id,
-        parent_ident,
-        CatalogNamespaceAction::ListNamespaces,
-    )
-    .await?;
-    // `namespace:can_list_everything` is asked only without `warehouse:can_list_everything`.
-    let can_list_everything = can_list_everything || {
-        let [allowed] = authorizer
-            .are_allowed_namespace_actions_arr(
-                request_metadata,
-                None,
-                &parent_namespace,
-                [CatalogNamespaceAction::ListEverything],
+        // With a parent, the parent is the deepest object the request names, and the listing on
+        // it is what the request asks for.
+        let below = parent.map(|parent| ObjectBelowWarehouse::Namespace(parent.into()));
+        let on_warehouse = match parent {
+            Some(_) => deciding.required(),
+            None => deciding.clone(),
+        };
+        let (warehouse, [can_list_everything]) = authorizer
+            .require_warehouse_actions_and_decide(
+                &on_warehouse,
+                warehouse,
+                below,
+                &[CatalogWarehouseAction::ListNamespaces],
+                [CatalogWarehouseAction::ListEverything],
             )
-            .await?
-            .into_inner();
-        allowed
-    };
-    Ok((can_list_everything, parent_namespace.to_warehouse_scope()))
+            .await?;
+
+        let Some(parent) = parent else {
+            return Ok((can_list_everything, warehouse));
+        };
+        let action = CatalogNamespaceAction::ListNamespaces;
+        // The namespace's own `list_everything` matters only without the one of the warehouse.
+        let decided = if can_list_everything {
+            let cache_policy = CachePolicy::Use;
+            require_namespace_by_name(state, deciding, cache_policy, warehouse_id, parent, action)
+                .await
+                .map(|parent| (parent, true))
+        } else {
+            decide_listing_of_namespace(state, deciding, warehouse_id, parent, action).await
+        };
+        let (parent, can_list_everything) = decided?;
+        Ok((can_list_everything, parent.to_warehouse_scope()))
+    }
 }
 
 /// Marks the namespaces of one page that the caller may see in the listing.
@@ -85,12 +81,13 @@ pub(super) async fn authorize_namespace_page<
     S: SecretStore,
 >(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    record: &NamespaceOrWarehouseListingRecord<Unresolved, Unresolved>,
     warehouse: &WarehouseDecisionScope,
     can_list_everything: bool,
     page_size: i64,
     list_namespaces: CatalogListNamespacesResponse,
 ) -> Result<UnfilteredPage<NamespaceWithParent, NamespaceId>> {
+    let deciding = record.deciding().listed().step();
     // list_namespaces gives us a HashMap<Id, Ident> and a Vec<(Id, Token)>, in order
     // to do sane pagination, we need to rely on the order of the Vec<(Id, Token)> to
     // return the correct next page token which is why we do these unholy things here.
@@ -111,13 +108,13 @@ pub(super) async fn authorize_namespace_page<
         state
             .authz
             .are_allowed_namespace_actions_in_batch(
-                request_metadata,
+                &deciding,
                 &batch,
                 &responses,
                 CatalogNamespaceAction::IncludeInList,
             )
             .await
-            .map_err(authz_to_error_no_audit)?
+            .map_err(|error| record.record_failure(error))?
             .into_allowed()
     };
 
@@ -141,5 +138,6 @@ pub(super) async fn authorize_namespace_page<
             .clamp(0, i64::MAX)
             .try_into()
             .expect("We clamped it"),
+        deciding.listed_page(),
     ))
 }

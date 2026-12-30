@@ -5,18 +5,32 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     api::ArcRequestMetadata,
     service::{
-        authz::{ActionDescriptor, DeterminingFactor, PolicyEvaluationError, UserOrRoleId},
+        authz::{
+            ActionDescriptor, DeterminingFactor, GrantOp, PolicyEvaluationError, UserOrRoleId,
+        },
         events::context::{EntityDescriptor, EntityType, EventEntities},
     },
 };
 
+/// Why a record lists a decision. A decision that fits two of them has the first in this order.
+#[crate::audit::audit_part(field = "purpose")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::VariantArray)]
+pub enum AuthorizationPurpose {
+    /// The action the request asked for. In a batch check, one check.
+    Requested,
+    /// A decision the request also needed, such as whether the caller may see the object.
+    Required,
+    /// A decision that only shapes the answer. A refusal does not refuse the request.
+    Response,
+}
+
 /// One authorization decision recorded on an audit event.
 ///
-/// Every emitted authorization event carries an `authorizations` array with at
-/// least one entry. Single-check events produce a length-1 array synthesised
-/// from the event's top-level fields; batch-style events (e.g.
-/// `introspect_permissions`) populate one entry per inner check via
-/// [`crate::service::events::context::APIEventContext::set_authorizations`].
+/// Every authorization event of a request that names something to check carries an entry for
+/// each decision behind its answer. The checks write them to the
+/// [`DecisionLog`](crate::service::authz::DecisionLog) of the request, and
+/// [`record_decided`](crate::service::events::context::APIEventContext::record_decided) emits
+/// them.
 ///
 /// Each entry is self-contained on purpose — log consumers should not have
 /// to zip parallel arrays or fall back to top-level fields to learn what was
@@ -26,7 +40,10 @@ pub struct Authorization {
     /// Optional client-supplied identifier (used by batch-check requests so
     /// callers can correlate inputs with results).
     pub id: Option<String>,
-    /// Whose permission was evaluated. `None` means the request actor itself.
+    /// Why the record lists this decision.
+    pub purpose: AuthorizationPurpose,
+    /// Whose permission was evaluated. `None` means the request actor itself. On an entry for
+    /// `introspect_permissions`, whom the actor asks about.
     pub for_principal: Option<UserOrRoleId>,
     pub action: ActionDescriptor,
     pub entity: EntityDescriptor,
@@ -36,13 +53,23 @@ pub struct Authorization {
     pub allowed: Option<bool>,
     /// Policies or rules that determined this decision. Empty when the
     /// authorizer produces no per-decision diagnostics (`AllowAll`, OpenFGA),
-    /// for a default-deny where no policy matched, or for synthesised entries
-    /// whose call site did not capture a trace.
+    /// for a default-deny where no policy matched, or for a verdict that a rule of the
+    /// server gave.
     pub determined_by: Vec<DeterminingFactor>,
     /// The policies the authorizer skipped while deciding this entry's `action`, because
-    /// evaluating them failed. Empty when the authorizer reports none, and for synthesised
-    /// entries.
+    /// evaluating them failed. Empty when the authorizer reports none.
     pub evaluation_errors: Vec<PolicyEvaluationError>,
+    /// The parts of a grant diff that were refused. Empty for any other action, and for a diff
+    /// that was allowed.
+    pub refused_grants: Vec<RefusedGrant>,
+}
+
+/// One part of a grant diff that the caller may not apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedGrant {
+    pub operation: GrantOp,
+    pub privilege: String,
+    pub principal: UserOrRoleId,
 }
 
 /// Trait for extracting failure reason from authorization errors
@@ -116,10 +143,17 @@ pub struct AuthorizationFailedEvent {
     >,
 
     /// Per-decision breakdown of the authorizations rolled up into this event.
-    /// One synthesised entry per (entity, action) pair, or one entry per inner
-    /// check for batch-style events. Empty for a request that named nothing to
-    /// check, such as an empty batch.
+    /// The requested action comes first, each question is listed once. Empty for a request that
+    /// named nothing to check, such as an empty batch.
     pub authorizations: Arc<Vec<Authorization>>,
+
+    /// How many objects a listing left out because the caller may not see them. `None` for a
+    /// request that decided on no listed object.
+    pub hidden_objects: Option<u64>,
+
+    /// How many decisions `authorizations` leaves out because they equal a listed one but for
+    /// their object. `None` if there are none.
+    pub repeated_decisions: Option<u64>,
 }
 
 /// Event emitted when an authorization check succeeds during request processing.
@@ -145,10 +179,17 @@ pub struct AuthorizationSucceededEvent {
     >,
 
     /// Per-decision breakdown of the authorizations rolled up into this event.
-    /// One synthesised entry per (entity, action) pair, or one entry per inner
-    /// check for batch-style events. Empty for a request that named nothing to
-    /// check, such as an empty batch.
+    /// The requested action comes first, each question is listed once. Empty for a request that
+    /// named nothing to check, such as an empty batch.
     pub authorizations: Arc<Vec<Authorization>>,
+
+    /// How many objects a listing left out because the caller may not see them. `None` for a
+    /// request that decided on no listed object.
+    pub hidden_objects: Option<u64>,
+
+    /// How many decisions `authorizations` leaves out because they equal a listed one but for
+    /// their object. `None` if there are none.
+    pub repeated_decisions: Option<u64>,
 }
 
 // ===== Resource-Specific Authorization Failed Events =====

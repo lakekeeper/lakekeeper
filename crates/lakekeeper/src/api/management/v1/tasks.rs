@@ -28,12 +28,12 @@ use crate::{
             AuthZCannotListAllTasks, AuthZError, AuthZGenericTableOps as _, AuthZProjectOps,
             AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
             AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, ObjectBelowWarehouse,
+            CatalogViewAction, CatalogWarehouseAction, DecidingRequest, ObjectBelowWarehouse,
             RefusalAnsweredAsNotFound, RequestedTask, RequireTableActionError,
             RequireWarehouseActionError, answer_for_task,
         },
         events::{
-            APIEventContext, AuthorizationFailureReason,
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
             context::{
                 EntityType, GetTaskDetailsAction, HandlerContextKey, Unresolved, UserProvidedTask,
             },
@@ -741,13 +741,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             APIEventContext::for_warehouse(request_metadata.into(), events, warehouse_id, query);
         let authz_result = authorize_list_tasks(
             &context.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding().required(),
             warehouse_id,
             event_ctx.action().entities.as_ref(),
         )
         .await;
 
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_decided(authz_result)?;
 
         let event_ctx = Arc::new(event_ctx.resolve(warehouse));
 
@@ -788,7 +788,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
 
-        let (event_ctx, task_details) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, task_details) = event_ctx.record_decided(authz_result)?;
         let event_ctx = Arc::new(event_ctx.resolve(task_details));
 
         Ok(event_ctx.resolved().clone())
@@ -816,7 +816,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         let authz_result = check_control_tasks_authorization(
             &context.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding().required(),
             event_ctx.action(),
             *event_ctx.user_provided_entity(),
         )
@@ -825,7 +825,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
 
         let (event_ctx, (warehouse, tabular_expiration_entities)) =
-            event_ctx.record_authorization_result(authz_result)?;
+            event_ctx.record_decided(authz_result)?;
         // Running a soft-deletion task early hard-deletes its tabular before the window ends,
         // whatever task permissions the caller holds.
         if matches!(
@@ -925,14 +925,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         let authz_result = check_schedule_task_authorization(
             &context.v1_state,
-            event_ctx.request_metadata(),
+            &event_ctx.deciding().required(),
             warehouse_id,
             event_ctx.action().entity,
         )
         .await;
 
-        let (event_ctx, (warehouse, tabular_info)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, tabular_info)) = event_ctx.record_decided(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // -------------------- Business Logic --------------------
@@ -986,10 +985,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
+            .require_project_action(
+                &event_ctx.deciding(),
+                &project_id,
+                event_ctx.action().clone(),
+            )
             .await;
 
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let project_id = event_ctx.user_provided_entity_arc();
@@ -1022,9 +1025,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authz_result = authorizer
-            .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
+            .require_project_action(
+                &event_ctx.deciding(),
+                &project_id,
+                event_ctx.action().clone(),
+            )
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let project_id = event_ctx.user_provided_entity_arc();
@@ -1071,10 +1078,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
 
         let authz_result = authorizer
-            .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
+            .require_project_action(
+                &event_ctx.deciding(),
+                &project_id,
+                event_ctx.action().clone(),
+            )
             .await;
 
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_decided(authz_result)?;
 
         let project_id = event_ctx.user_provided_entity_arc();
 
@@ -1103,7 +1114,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
 async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     entities: Option<&Vec<WarehouseTaskEntityFilter>>,
 ) -> Result<ArcResolvedWarehouse, AuthZError> {
@@ -1125,9 +1136,15 @@ async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretS
         WarehouseTaskEntityFilter::Warehouse => None,
     });
     let below = first_tabular.map(|tabular| ObjectBelowWarehouse::Tabular(tabular.into()));
+    // A task that belongs to no single tabular needs `ListEverything`.
+    let names_only_tabulars = entities.is_some_and(|entities| {
+        entities
+            .iter()
+            .all(|entity| !matches!(entity, WarehouseTaskEntityFilter::Warehouse))
+    });
     let (warehouse, [can_list_everything]) = authorizer
         .require_warehouse_actions_and_decide(
-            request_metadata,
+            deciding,
             warehouse,
             below,
             &[CatalogWarehouseAction::Use],
@@ -1139,6 +1156,9 @@ async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretS
         return Ok(warehouse.into_warehouse());
     }
 
+    if !names_only_tabulars {
+        deciding.refused_by_extra(&CatalogWarehouseAction::ListEverything);
+    }
     let Some(entities) = entities else {
         return Err(
             RequireWarehouseActionError::from(AuthZCannotListAllTasks::new(warehouse_id)).into(),
@@ -1168,7 +1188,7 @@ async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretS
     .await?;
     authorizer
         .require_tabular_actions(
-            request_metadata,
+            deciding,
             tabulars,
             GET_TASK_PERMISSION_TABLE,
             GET_TASK_PERMISSION_VIEW,
@@ -1191,6 +1211,7 @@ async fn check_get_task_details_authorization<
     let authorizer = &state.authz;
     let catalog_state = state.catalog.clone();
     let task_id = event_ctx.user_provided_entity().task_id;
+    let deciding = event_ctx.deciding().required();
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -1201,7 +1222,7 @@ async fn check_get_task_details_authorization<
     // The task is the deepest object the request names.
     let (warehouse, [authz_get_all_warehouse]) = authorizer
         .require_warehouse_actions_and_decide(
-            event_ctx.request_metadata(),
+            &deciding,
             warehouse,
             Some(ObjectBelowWarehouse::Task(task_id)),
             &[CatalogWarehouseAction::Use],
@@ -1235,14 +1256,10 @@ async fn check_get_task_details_authorization<
         .map_err(|_| NoWarehouseTaskError { stack: Vec::new() })?;
 
     if !authz_get_all_warehouse {
-        authorize_get_task_details(
-            state,
-            event_ctx.request_metadata(),
-            &warehouse,
-            task_id,
-            &task_details,
-        )
-        .await?;
+        if task_details.task.entity.is_none() {
+            deciding.refused_by_extra(&CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION);
+        }
+        authorize_get_task_details(state, &deciding, &warehouse, task_id, &task_details).await?;
     }
 
     Ok(task_details.into())
@@ -1252,7 +1269,7 @@ async fn check_get_task_details_authorization<
 /// missing or hidden answers "task not found".
 async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse: &ResolvedWarehouse,
     task_id: TaskId,
     details: &GetTaskDetailsResponse,
@@ -1272,20 +1289,22 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
             let table =
                 resolve_table_by_id(state, CachePolicy::Use, warehouse_id, *table_id, flags)
                     .await?;
-            state
+            let decided = state
                 .authz
-                .require_table_action(request_metadata, table, GET_TASK_PERMISSION_TABLE)
+                .require_table_action(deciding, table, GET_TASK_PERMISSION_TABLE)
                 .await
-                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::Table))?;
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::Table));
+            decided?;
         }
         WarehouseTaskEntityId::View { view_id } => {
             let view =
                 resolve_view_by_id(state, CachePolicy::Use, warehouse_id, *view_id, flags).await?;
-            state
+            let decided = state
                 .authz
-                .require_view_action(request_metadata, view, GET_TASK_PERMISSION_VIEW)
+                .require_view_action(deciding, view, GET_TASK_PERMISSION_VIEW)
                 .await
-                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::View))?;
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::View));
+            decided?;
         }
         WarehouseTaskEntityId::GenericTable { generic_table_id } => {
             let generic_table = resolve_generic_table_by_id(
@@ -1296,15 +1315,16 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
                 flags,
             )
             .await?;
-            state
+            let decided = state
                 .authz
                 .require_generic_table_action(
-                    request_metadata,
+                    deciding,
                     generic_table,
                     GET_TASK_PERMISSION_GENERIC_TABLE,
                 )
                 .await
-                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::GenericTable))?;
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::GenericTable));
+            decided?;
         }
     }
     Ok(())
@@ -1316,7 +1336,7 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
 /// warehouse.
 async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse: &WarehouseDecisionScope,
     task_ids: &[TaskId],
     resolved_tasks: &HashMap<TaskId, Arc<ResolvedTask>>,
@@ -1360,7 +1380,7 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
     state
         .authz
         .require_tabular_actions_for_tasks(
-            request_metadata,
+            deciding,
             tabulars,
             tasks,
             CONTROL_TASK_PERMISSION_TABLE,
@@ -1370,6 +1390,30 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
         .await
 }
 
+/// The soft-deletion tasks of `tasks`, each with the tabular it would delete.
+fn soft_deletion_tasks_of(tasks: &[&Arc<ResolvedTask>]) -> Vec<(TaskId, TabularId)> {
+    tasks
+        .iter()
+        // Match the current name and the pre-rename alias so cancelling a
+        // soft-deletion task enqueued before the rename still triggers the
+        // tabular undrop (clear `deleted_at`).
+        .filter(|task| {
+            task.queue_name == *SOFT_DELETION_QUEUE_NAME
+                || task.queue_name == *SOFT_DELETION_LEGACY_QUEUE_NAME
+        })
+        .filter_map(|task| {
+            let tabular_id = match &task.entity {
+                ResolvedTaskEntity::Table(t) => TabularId::Table(t.table_id),
+                ResolvedTaskEntity::View(v) => TabularId::View(v.view_id),
+                ResolvedTaskEntity::GenericTable(g) => TabularId::GenericTable(g.generic_table_id),
+                // Project not returned due to scope
+                ResolvedTaskEntity::Warehouse(_) | ResolvedTaskEntity::Project => return None,
+            };
+            Some((task.task_id, tabular_id))
+        })
+        .collect()
+}
+
 /// Returns the warehouse and the tabulars of the soft-deletion tasks of the request.
 async fn check_control_tasks_authorization<
     A: Authorizer + Clone,
@@ -1377,7 +1421,7 @@ async fn check_control_tasks_authorization<
     S: SecretStore,
 >(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     query: &ControlTasksRequest,
     warehouse_id: WarehouseId,
 ) -> Result<(WarehouseDecisionScope, Vec<TabularId>), AuthZError> {
@@ -1397,7 +1441,7 @@ async fn check_control_tasks_authorization<
         .map(|task_id| ObjectBelowWarehouse::Task(*task_id));
     let (warehouse, [authz_control_all]) = authorizer
         .require_warehouse_actions_and_decide(
-            request_metadata,
+            deciding,
             warehouse,
             below,
             &[CatalogWarehouseAction::Use],
@@ -1423,30 +1467,7 @@ async fn check_control_tasks_authorization<
         .filter_map(|task_id| resolved_tasks.get(task_id))
         .collect_vec();
 
-    // The soft-deletion tasks of the request, each with the tabular it would delete.
-    let soft_deletion_tasks = tasks
-        .iter()
-        .filter_map(|resolved_task| {
-            // Match the current name and the pre-rename alias so cancelling a
-            // soft-deletion task enqueued before the rename still triggers the
-            // tabular undrop (clear `deleted_at`).
-            if resolved_task.queue_name == *SOFT_DELETION_QUEUE_NAME
-                || resolved_task.queue_name == *SOFT_DELETION_LEGACY_QUEUE_NAME
-            {
-                let tabular_id = match &resolved_task.entity {
-                    ResolvedTaskEntity::Table(t) => Some(TabularId::Table(t.table_id)),
-                    ResolvedTaskEntity::View(v) => Some(TabularId::View(v.view_id)),
-                    ResolvedTaskEntity::GenericTable(g) => {
-                        Some(TabularId::GenericTable(g.generic_table_id))
-                    }
-                    ResolvedTaskEntity::Warehouse(_) | ResolvedTaskEntity::Project => None, // Project not returned due to scope
-                };
-                tabular_id.map(|tabular_id| (resolved_task.task_id, tabular_id))
-            } else {
-                None
-            }
-        })
-        .collect_vec();
+    let soft_deletion_tasks = soft_deletion_tasks_of(&tasks);
     let tabular_expiration_entities = soft_deletion_tasks
         .iter()
         .map(|(_, tabular_id)| *tabular_id)
@@ -1464,20 +1485,31 @@ async fn check_control_tasks_authorization<
             return Err(refusal.into());
         }
     } else {
-        authorize_control_tasks(
+        let decided = authorize_control_tasks(
             state,
-            request_metadata,
+            deciding,
             &warehouse,
             &query.task_ids,
             &resolved_tasks,
         )
-        .await?;
+        .await;
+        let refused = decided
+            .as_ref()
+            .err()
+            .map(AuthorizationFailureSource::to_failure_reason);
+        let of_warehouse =
+            |task: &&Arc<ResolvedTask>| matches!(task.entity, ResolvedTaskEntity::Warehouse(_));
+        if refused == Some(AuthorizationFailureReason::ActionForbidden)
+            && tasks.iter().copied().any(|task| of_warehouse(&task))
+        {
+            deciding.refused_by_extra(&CONTROL_TASK_WAREHOUSE_PERMISSION);
+        }
+        decided?;
     }
     // Cancelling a soft-deletion task undrops its tabular, so it needs `undrop` on it,
     // whatever task permissions the caller holds.
     if query.action == ControlTaskAction::Cancel && !soft_deletion_tasks.is_empty() {
-        require_undrop_for_task_cancel(state, &warehouse, &soft_deletion_tasks, request_metadata)
-            .await?;
+        require_undrop_for_task_cancel(state, &warehouse, &soft_deletion_tasks, deciding).await?;
     }
     Ok((warehouse, tabular_expiration_entities))
 }
@@ -1659,7 +1691,7 @@ async fn check_schedule_task_authorization<
     S: SecretStore,
 >(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     entity: WarehouseTaskEntityId,
 ) -> Result<(ArcResolvedWarehouse, ViewOrTableInfo), AuthZError> {
@@ -1681,7 +1713,7 @@ async fn check_schedule_task_authorization<
     // The tabular is the deepest object the request names.
     let (warehouse, [authz_control_all]) = authorizer
         .require_warehouse_actions_and_decide(
-            request_metadata,
+            deciding,
             warehouse,
             Some(ObjectBelowWarehouse::Tabular(tabular_id.into())),
             &[CatalogWarehouseAction::Use],
@@ -1707,15 +1739,16 @@ async fn check_schedule_task_authorization<
     let tabulars = if authz_control_all {
         authorizer.require_tabulars_found(tabulars)?
     } else {
-        authorizer
+        let decided = authorizer
             .require_tabular_actions(
-                request_metadata,
+                deciding,
                 tabulars,
                 SCHEDULE_TASK_PERMISSION_TABLE,
                 SCHEDULE_TASK_PERMISSION_VIEW,
                 SCHEDULE_TASK_PERMISSION_GENERIC_TABLE,
             )
-            .await?
+            .await;
+        decided?
     };
     let tabular_info = tabulars
         .named_tabulars()

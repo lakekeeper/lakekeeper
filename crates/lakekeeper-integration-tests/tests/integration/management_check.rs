@@ -1373,32 +1373,39 @@ async fn test_check_internal_decides_paths_in_actions_as_stored(pool: sqlx::PgPo
     let destination = |parts: &[&str]| {
         ActionContextKey::Destination(parts.iter().map(ToString::to_string).collect())
     };
+    // Whether the caller may see the namespace a path names, for the seven checks with one.
+    let visibility = std::iter::repeat_n(recorded("get_metadata", vec![]), 7);
     assert_eq!(
         listener.recorded_decision_actions(),
         (
-            vec![vec![
-                recorded("move", vec![destination(&["Archive"])]),
-                recorded(
-                    "move",
-                    vec![
-                        destination(&["Archive", "Moved"]),
-                        ActionContextKey::Force(false),
-                    ],
-                ),
-                recorded(
-                    "accept_moved_tabular",
-                    vec![ActionContextKey::Source(vec!["Source_Ns".to_string()])],
-                ),
-                recorded("move", vec![destination(&["nowhere"])]),
-                recorded("move", vec![destination(&["hidden"])]),
-                recorded("move", vec![destination(&["Open"])]),
-                recorded("get_metadata", vec![]),
-                recorded("move", vec![destination(&["Archive"])]),
-                recorded(
-                    "move",
-                    vec![destination(&["Rooted"]), ActionContextKey::Force(false)],
-                ),
-            ]],
+            vec![
+                [
+                    recorded("move", vec![destination(&["Archive"])]),
+                    recorded(
+                        "move",
+                        vec![
+                            destination(&["Archive", "Moved"]),
+                            ActionContextKey::Force(false),
+                        ],
+                    ),
+                    recorded(
+                        "accept_moved_tabular",
+                        vec![ActionContextKey::Source(vec!["Source_Ns".to_string()])],
+                    ),
+                    recorded("move", vec![destination(&["nowhere"])]),
+                    recorded("move", vec![destination(&["hidden"])]),
+                    recorded("move", vec![destination(&["Open"])]),
+                    recorded("get_metadata", vec![]),
+                    recorded("move", vec![destination(&["Archive"])]),
+                    recorded(
+                        "move",
+                        vec![destination(&["Rooted"]), ActionContextKey::Force(false)],
+                    ),
+                ]
+                .into_iter()
+                .chain(visibility)
+                .collect::<Vec<_>>()
+            ],
             vec![],
         )
     );
@@ -1568,6 +1575,14 @@ async fn test_check_internal_decides_a_path_namespace_for_the_caller(pool: sqlx:
         action_name: "move".to_string(),
         context: vec![ActionContextKey::Destination(vec![name.to_string()])],
     };
+    let visibility = RecordedAction {
+        action_name: "get_metadata".to_string(),
+        context: vec![],
+    };
+    let inspection = RecordedAction {
+        action_name: "introspect_permissions".to_string(),
+        context: vec![],
+    };
     let decision = |allowed: bool| RecordedDecision {
         action_name: "move".to_string(),
         for_principal: Some(UserOrRoleId::User(checked.clone())),
@@ -1596,13 +1611,41 @@ async fn test_check_internal_decides_a_path_namespace_for_the_caller(pool: sqlx:
     assert_eq!(
         listener.recorded_decision_actions(),
         (
-            vec![vec![destination("Shared"), destination("secret")]; records],
+            vec![
+                vec![
+                    destination("Shared"),
+                    destination("secret"),
+                    inspection,
+                    visibility.clone(),
+                    visibility
+                ];
+                records
+            ],
             vec![]
         )
     );
+    // Whether the caller, not the checked identity, may see the destination.
+    let may_see = |allowed: bool| RecordedDecision {
+        action_name: "get_metadata".to_string(),
+        for_principal: None,
+        allowed: Some(allowed),
+    };
+    // Whether the caller may ask about the checked identity on the table.
+    let may_inspect = RecordedDecision {
+        action_name: "introspect_permissions".to_string(),
+        for_principal: Some(UserOrRoleId::User(checked.clone())),
+        allowed: Some(true),
+    };
+    let decisions = vec![
+        decision(true),
+        decision(false),
+        may_inspect,
+        may_see(true),
+        may_see(false),
+    ];
     assert_eq!(
         listener.recorded_decisions(),
-        (vec![vec![decision(true), decision(false)]; records], vec![])
+        (vec![decisions; records], vec![])
     );
 }
 

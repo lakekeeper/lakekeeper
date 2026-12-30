@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use iceberg::TableIdent;
 use iceberg_ext::catalog::{TableUpdateKind, rest::ErrorModel};
@@ -25,15 +31,18 @@ use crate::{
         TableInfo, TabularId, TagDefinitionId, UserId, ViewIdentOrId, ViewInfo,
         authn::ArcUserId,
         authz::{
-            ActionDescriptor, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
+            ActionDescriptor, AuthZError, AuthorizationDecision, CatalogGenericTableAction,
+            CatalogTableAction, CatalogViewAction, DecidingRequest, DecisionLog, DeterminingFactor,
             EventAction, PrincipalScope, PrivilegeScope, ResourceType, RootLevelGrants,
             UserOrRoleId,
         },
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
-            AuthorizationFailureReason, AuthorizationFailureSource, AuthorizationSucceededEvent,
-            EventDispatcher, IdempotentReplayEvent, backends::audit::SubjectRecord,
+            AuthorizationFailureReason, AuthorizationFailureSource, AuthorizationPurpose,
+            AuthorizationSucceededEvent, EventDispatcher, IdempotentReplayEvent, RefusedGrant,
+            backends::audit::SubjectRecord,
             dispatch::dispatch_inline_or_spawn,
+            record_assembler::{AssembledDecisions, assemble},
         },
         idempotency::IdempotencyKey,
         storage::StoragePermissions,
@@ -274,7 +283,7 @@ pub enum ActionContextKey {
 pub trait ResolutionState: Clone + Send + Sync {}
 
 /// A single key-value descriptor for an entity: `warehouse_id` = `abc-123`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EntityDescriptorField {
     pub key: EntityField,
     pub value: String,
@@ -291,7 +300,7 @@ impl EntityDescriptorField {
 
 /// All fields describing one logical entity — for a table, `warehouse_id`, `namespace`
 /// and `name`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EntityDescriptor {
     pub fields: Vec<EntityDescriptorField>,
     pub entity_type: EntityType,
@@ -416,14 +425,21 @@ impl UserProvidedNamespace {
     }
 }
 
-impl UserProvidedEntity for UserProvidedNamespace {
-    fn event_entities(&self) -> EventEntities {
+impl UserProvidedNamespace {
+    /// The namespace as a record names it.
+    pub(crate) fn descriptor(&self) -> EntityDescriptor {
         let desc = EntityDescriptor::new(ENTITY_TYPE_NAMESPACE)
             .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id);
-        EventEntities::one(match &self.namespace {
+        match &self.namespace {
             NamespaceIdentOrId::Name(ident) => desc.field(FIELD_NAME_NAMESPACE, ident),
             NamespaceIdentOrId::Id(id) => desc.field(FIELD_NAME_NAMESPACE_ID, id),
-        })
+        }
+    }
+}
+
+impl UserProvidedEntity for UserProvidedNamespace {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(self.descriptor())
     }
 }
 
@@ -472,16 +488,23 @@ pub struct UserProvidedTable {
     pub table: TableIdentOrId,
 }
 
-impl UserProvidedEntity for UserProvidedTable {
-    fn event_entities(&self) -> EventEntities {
+impl UserProvidedTable {
+    /// The table as a record names it.
+    pub(crate) fn descriptor(&self) -> EntityDescriptor {
         let desc = EntityDescriptor::new(ENTITY_TYPE_TABLE)
             .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id);
-        EventEntities::one(match &self.table {
+        match &self.table {
             TableIdentOrId::Ident(ident) => desc
                 .field(FIELD_NAME_NAMESPACE, &ident.namespace)
                 .field(FIELD_NAME_TABLE, &ident.name),
             TableIdentOrId::Id(id) => desc.field(FIELD_NAME_TABLE_ID, id),
-        })
+        }
+    }
+}
+
+impl UserProvidedEntity for UserProvidedTable {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(self.descriptor())
     }
 }
 
@@ -491,13 +514,17 @@ pub struct UserProvidedTableLocation {
     pub table_location: Arc<S3Location>,
 }
 
+impl UserProvidedTableLocation {
+    pub(crate) fn descriptor(&self) -> EntityDescriptor {
+        EntityDescriptor::new(ENTITY_TYPE_TABLE)
+            .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id)
+            .field(FIELD_NAME_TABLE_LOCATION, &self.table_location)
+    }
+}
+
 impl UserProvidedEntity for UserProvidedTableLocation {
     fn event_entities(&self) -> EventEntities {
-        EventEntities::one(
-            EntityDescriptor::new(ENTITY_TYPE_TABLE)
-                .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id)
-                .field(FIELD_NAME_TABLE_LOCATION, &self.table_location),
-        )
+        EventEntities::one(self.descriptor())
     }
 }
 
@@ -550,16 +577,23 @@ pub struct UserProvidedView {
     pub view: ViewIdentOrId,
 }
 
-impl UserProvidedEntity for UserProvidedView {
-    fn event_entities(&self) -> EventEntities {
+impl UserProvidedView {
+    /// The view as a record names it.
+    pub(crate) fn descriptor(&self) -> EntityDescriptor {
         let desc = EntityDescriptor::new(ENTITY_TYPE_VIEW)
             .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id);
-        EventEntities::one(match &self.view {
+        match &self.view {
             ViewIdentOrId::Ident(ident) => desc
                 .field(FIELD_NAME_NAMESPACE, &ident.namespace)
                 .field(FIELD_NAME_VIEW, &ident.name),
             ViewIdentOrId::Id(id) => desc.field(FIELD_NAME_VIEW_ID, id),
-        })
+        }
+    }
+}
+
+impl UserProvidedEntity for UserProvidedView {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(self.descriptor())
     }
 }
 
@@ -579,16 +613,23 @@ impl UserProvidedGenericTable {
     }
 }
 
-impl UserProvidedEntity for UserProvidedGenericTable {
-    fn event_entities(&self) -> EventEntities {
+impl UserProvidedGenericTable {
+    /// The generic table as a record names it.
+    pub(crate) fn descriptor(&self) -> EntityDescriptor {
         let desc = EntityDescriptor::new(ENTITY_TYPE_GENERIC_TABLE)
             .field(FIELD_NAME_WAREHOUSE_ID, &self.warehouse_id);
-        EventEntities::one(match &self.generic_table {
+        match &self.generic_table {
             GenericTableIdentOrId::Ident(ident) => desc
                 .field(FIELD_NAME_NAMESPACE, &ident.namespace)
                 .field(FIELD_NAME_GENERIC_TABLE, &ident.name),
             GenericTableIdentOrId::Id(id) => desc.field(FIELD_NAME_GENERIC_TABLE_ID, id),
-        })
+        }
+    }
+}
+
+impl UserProvidedEntity for UserProvidedGenericTable {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(self.descriptor())
     }
 }
 
@@ -756,6 +797,24 @@ pub enum ManagementAction {
     Bootstrap,
 }
 
+impl AuthnAction {
+    /// The action as a record names it, without context.
+    pub(crate) fn descriptor(self) -> ActionDescriptor {
+        ActionDescriptor::builder()
+            .action_name(self.as_wire())
+            .build()
+    }
+}
+
+impl ManagementAction {
+    /// The action as a record names it, without context.
+    pub(crate) fn descriptor(self) -> ActionDescriptor {
+        ActionDescriptor::builder()
+            .action_name(self.as_wire())
+            .build()
+    }
+}
+
 /// The actions the authentication layer checks.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, strum_macros::EnumCount, strum_macros::VariantNames,
@@ -769,11 +828,7 @@ pub enum AuthnAction {
 pub struct ServerActionSearchUsers {}
 impl APIEventActions for ServerActionSearchUsers {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::SearchUsers.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::SearchUsers.descriptor()]
     }
 }
 
@@ -781,11 +836,7 @@ impl APIEventActions for ServerActionSearchUsers {
 pub struct ServerActionBootstrap {}
 impl APIEventActions for ServerActionBootstrap {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::Bootstrap.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::Bootstrap.descriptor()]
     }
 }
 
@@ -793,11 +844,7 @@ impl APIEventActions for ServerActionBootstrap {
 pub struct ServerActionListProjects {}
 impl APIEventActions for ServerActionListProjects {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::ListProjects.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::ListProjects.descriptor()]
     }
 }
 
@@ -805,11 +852,7 @@ impl APIEventActions for ServerActionListProjects {
 pub struct WarehouseActionSearchTabulars {}
 impl APIEventActions for WarehouseActionSearchTabulars {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::SearchTabulars.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::SearchTabulars.descriptor()]
     }
 }
 
@@ -817,11 +860,7 @@ impl APIEventActions for WarehouseActionSearchTabulars {
 pub struct IntrospectPermissions {}
 impl APIEventActions for IntrospectPermissions {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::IntrospectPermissions.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::IntrospectPermissions.descriptor()]
     }
 }
 
@@ -829,41 +868,25 @@ impl APIEventActions for IntrospectPermissions {
 pub struct GetTaskDetailsAction {}
 impl APIEventActions for GetTaskDetailsAction {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::GetTaskDetails.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::GetTaskDetails.descriptor()]
     }
 }
 
 impl APIEventActions for ListTasksRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::ListTasks.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::ListTasks.descriptor()]
     }
 }
 
 impl APIEventActions for ControlTasksRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::ControlTasks.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::ControlTasks.descriptor()]
     }
 }
 
 impl APIEventActions for ScheduleTaskRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(ManagementAction::ScheduleTask.as_wire())
-                .build(),
-        ]
+        vec![ManagementAction::ScheduleTask.descriptor()]
     }
 }
 
@@ -938,17 +961,11 @@ where
     pub(super) resolved_entity: R,
     pub(super) _authz: std::marker::PhantomData<Z>,
     pub(super) extra_context: BTreeMap<&'static str, ContextEntry>,
-    /// When `Some`, replaces the per-(entity, action) default that
-    /// `record_authorization_result`/`emit_authz_failure_event` would otherwise synthesise.
-    /// Used by batch-style call sites (e.g. `introspect_permissions`) to
-    /// attach one entry per inner check.
-    pub(super) authorizations_override: Option<Vec<Authorization>>,
-    /// When `Some`, the synthesised default authorisation entries are stamped
-    /// with this principal in their `for_principal` field. Lets endpoints that
-    /// introspect another user's permissions (`for_user=...`) record the
-    /// audit-relevant principal without overriding the whole entry list.
-    /// Ignored when `authorizations_override` is set.
+    /// When `Some`, the principal whose permissions the request asks about. The entry of a
+    /// requested action that no guard decided names it.
     pub(super) for_principal_override: Option<UserOrRoleId>,
+    /// The decisions made for the request since its last record.
+    pub(super) log: Arc<DecisionLog>,
 }
 
 // ── Core impl (Unresolved) ──────────────────────────────────────────────────
@@ -970,8 +987,8 @@ impl<P: UserProvidedEntity, A: APIEventActions> APIEventContext<P, Unresolved, A
             action: Arc::new(action),
             _authz: std::marker::PhantomData,
             extra_context: BTreeMap::new(),
-            authorizations_override: None,
             for_principal_override: None,
+            log: Arc::default(),
         }
     }
 
@@ -990,8 +1007,8 @@ impl<P: UserProvidedEntity, A: APIEventActions> APIEventContext<P, Unresolved, A
             action,
             _authz: std::marker::PhantomData,
             extra_context: BTreeMap::new(),
-            authorizations_override: None,
             for_principal_override: None,
+            log: Arc::default(),
         }
     }
 }
@@ -1014,8 +1031,8 @@ impl<P: UserProvidedEntity, A: APIEventActions, Z: AuthzState>
             action: self.action,
             _authz: std::marker::PhantomData,
             extra_context: self.extra_context,
-            authorizations_override: self.authorizations_override,
             for_principal_override: self.for_principal_override,
+            log: self.log,
         }
     }
 }
@@ -1342,26 +1359,33 @@ where
             .insert(entry.wire().text(), ContextEntry::of(&entry));
     }
 
-    /// Replace the per-decision `authorizations` list that will be attached to
-    /// the emitted event.
-    ///
-    /// Call this from batch-style endpoints (e.g. `introspect_permissions`)
-    /// where the audit-relevant unit of work is each inner check, not the
-    /// wrapping API call. When unset, the emit path synthesises one entry
-    /// per (entity, action) pair from the context's existing fields.
-    pub fn set_authorizations(&mut self, authorizations: Vec<Authorization>) {
-        self.authorizations_override = Some(authorizations);
+    /// The request as the guards and checks take it: its metadata, and the log that this
+    /// context writes its records from.
+    #[must_use]
+    pub fn deciding(&self) -> DecidingRequest<'_> {
+        DecidingRequest::logged(&self.request_metadata, Arc::clone(&self.log))
+    }
+
+    /// Lists the decisions of `other` in the next record too, as required ones: a step of this
+    /// request with a record of its own that also refuses this request.
+    pub(crate) fn repeat_decisions_of<Q, S, B, Y>(&self, other: &APIEventContext<Q, S, B, Y>)
+    where
+        Q: UserProvidedEntity,
+        S: ResolutionState,
+        B: APIEventActions,
+        Y: AuthzState,
+    {
+        self.log.repeat_as_required(&other.log);
     }
 
     /// Record that this event's authorisation check is being made on behalf
     /// of a different principal than the request actor (e.g. an introspection
     /// endpoint with `?for_user=...`).
     ///
-    /// The synthesised default `authorizations[]` will stamp every entry with
-    /// this principal in `for_principal`. The top-level `actor` field still
-    /// reflects the API caller, so audit consumers can see both: who asked
-    /// (the actor) and whose permissions were evaluated (`for_principal`).
-    /// Has no effect when `set_authorizations` has been called.
+    /// The entry of a requested action names this principal in `for_principal`, also where the
+    /// check decides whether the caller may ask about it. The top-level `actor` field
+    /// reflects the API caller, so audit consumers can see both: who asked (the actor) and
+    /// whose permissions were evaluated (`for_principal`).
     pub fn set_for_principal(&mut self, principal: UserOrRoleId) {
         self.for_principal_override = Some(principal);
     }
@@ -1405,14 +1429,27 @@ pub type CheckedAPIEventContext<P, R, A, T> = (APIEventContext<P, R, A, AuthzChe
 #[must_use]
 #[derive(Debug)]
 pub struct DecidedAuthorization<A, T, E> {
-    action: A,
+    /// The action decided on; `None` if the request failed before one was, and is recorded under
+    /// the action the event context was built with.
+    action: Option<A>,
     result: Result<T, E>,
 }
 
 impl<A, T, E> DecidedAuthorization<A, T, E> {
     /// `result`, decided on `action`.
-    pub fn new(action: A, result: Result<T, E>) -> Self {
-        Self { action, result }
+    pub fn on(action: A, result: Result<T, E>) -> Self {
+        Self {
+            action: Some(action),
+            result,
+        }
+    }
+
+    /// `result`, decided on the action the event context was built with.
+    pub fn on_named_action(result: Result<T, E>) -> Self {
+        Self {
+            action: None,
+            result,
+        }
     }
 
     /// The same authorization, with `f` applied to an allowed result.
@@ -1422,78 +1459,116 @@ impl<A, T, E> DecidedAuthorization<A, T, E> {
             result: self.result.map(f),
         }
     }
+
+    /// The result alone, for a caller that writes no record of it.
+    ///
+    /// # Errors
+    /// The refusal.
+    pub fn into_result(self) -> Result<T, E> {
+        self.result
+    }
 }
 
 impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     APIEventContext<P, R, A, AuthzUnchecked>
 {
-    /// Check authorization result and emit the corresponding event.
+    /// Records the request as [`Self::record_decided`] does, under the action it was decided on.
+    /// The returned context holds that action.
+    pub fn record_decided_authorization<T, E>(
+        mut self,
+        decided: DecidedAuthorization<A, T, E>,
+    ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        if let Some(action) = decided.action {
+            self.action = Arc::new(action);
+        }
+        self.record_decided(decided.result)
+    }
+
+    /// Emits the authorization event of the request: `result` as its outcome, and as its entries
+    /// what [`assemble`] selects from the decisions made through [`Self::deciding`]. Call it
+    /// before the request changes anything. A request that only reads, and decides on what it
+    /// reads, uses [`Self::record_listing`].
     ///
-    /// Consumes `self` and returns an `AuthzChecked` context on success,
-    /// ensuring this can only be called once per context.
-    pub fn record_authorization_result<T, E>(
+    /// Consumes `self` and returns an `AuthzChecked` context on success, so one context records
+    /// one decision.
+    pub fn record_decided<T, E>(
         self,
         result: Result<T, E>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
     where
         E: AuthorizationFailureSource,
     {
-        match result {
-            Ok(value) => {
-                let entities = Arc::new(self.user_provided_entity.event_entities());
-                let actions = Arc::new(self.action.event_actions());
-                let authorizations =
-                    Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {
-                        synthesise_authorizations(
-                            &entities,
-                            &actions,
-                            self.for_principal_override.as_ref(),
-                            Some(true),
-                        )
-                    }));
-                let event = AuthorizationSucceededEvent {
-                    request_metadata: self.request_metadata.clone(),
-                    occurred_at: chrono::Utc::now(),
-                    entities,
-                    actions,
-                    extra_context: Arc::new(self.extra_context.clone()),
-                    authorizations,
-                };
-                let dispatcher = self.dispatcher.clone();
-                dispatch_inline_or_spawn(async move {
-                    dispatcher.authorization_succeeded(event).await;
-                });
-                Ok((self.into(), value))
-            }
-            Err(e) => Err(self.emit_authz_failure_event(e)),
-        }
+        let value = self.record_if_refused(result)?;
+        self.emit_authz_success_event();
+        Ok((self.into(), value))
     }
 
-    /// Records `decided` as [`Self::record_authorization_result`] records a result, under the
-    /// action it was decided on. The returned context holds that action. An `Err` is recorded
-    /// under the action the context was built with.
-    pub fn record_decided_authorization<T, E>(
-        mut self,
-        decided: Result<DecidedAuthorization<A, T, E>, E>,
+    /// As [`Self::record_decided`], for a request that goes on to decide which objects it lists.
+    /// An allowed request is recorded once the returned [`ListingRecord`] is dropped, with the
+    /// decisions on the listed objects.
+    pub fn record_listing<T, E>(
+        self,
+        result: Result<T, E>,
+    ) -> Result<(ListingRecord<P, R, A>, T), ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        let value = self.record_if_refused(result)?;
+        let record = ListingRecord {
+            context: self.into(),
+            is_recorded: AtomicBool::new(false),
+        };
+        Ok((record, value))
+    }
+
+    /// Records the request if `result`, one step of it, refuses it, as [`Self::record_decided`]
+    /// does.
+    ///
+    /// # Errors
+    /// The refusal.
+    pub fn record_if_refused<T, E>(&self, result: Result<T, E>) -> Result<T, ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        result
+            .map_err(|error| self.emit_authz_failure_event(error, AuthorizationPurpose::Requested))
+    }
+
+    /// Records a request that one question to the authorizer decides, which answers yes or no and
+    /// names no policies, and which no check logs. A request with a guard is recorded by
+    /// [`Self::record_decided`].
+    pub fn record_answer<T, E>(
+        self,
+        result: Result<T, E>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
     where
         E: AuthorizationFailureSource,
     {
-        let result = match decided {
-            Ok(DecidedAuthorization { action, result }) => {
-                self.action = Arc::new(action);
-                result
-            }
-            Err(error) => Err(error),
+        let answer = match &result {
+            Ok(_) => Some(true),
+            Err(error) => error.to_failure_reason().is_definitive().then_some(false),
         };
-        self.record_authorization_result(result)
+        self.log_requested(answer.map(AuthorizationDecision::from).as_ref());
+        self.record_decided(result)
+    }
+
+    /// Records a request that a rule of the handler allows without a decision of the authorizer,
+    /// such as a caller who reads their own user, or a call that names nothing to change.
+    pub fn record_allowed_by_rule(self) -> APIEventContext<P, R, A, AuthzChecked> {
+        match self.record_answer(Ok::<_, AuthZError>(())) {
+            Ok((checked, ())) => checked,
+            Err(_) => unreachable!("a rule allowed the request"),
+        }
     }
 
     /// Record that this request was answered from an idempotency record rather
     /// than executed.
     ///
     /// Emits the entity and action the *caller named*, since a replay resolves
-    /// nothing. Consumes `self` like [`Self::record_authorization_result`], so one binding cannot
+    /// nothing. Consumes `self` like [`Self::record_decided`], so one binding cannot
     /// both answer from a record and authorize. That is a guard against reuse,
     /// not a linearity guarantee — `APIEventContext` is `Clone`, so a caller who
     /// clones can still emit both, and only a test catches it.
@@ -1528,7 +1603,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
 /// Two uses:
 /// * sub-filtering in list-style operations, where logging every filtered-out
 ///   entry would be too noisy;
-/// * mapping a failure that occurs *after* [`APIEventContext::record_authorization_result`] has
+/// * mapping a failure that occurs *after* [`APIEventContext::record_decided`] has
 ///   already recorded the authorization outcome — the write half of a
 ///   check/apply split — so the outcome is not logged a second time under the
 ///   wrong label.
@@ -1544,10 +1619,208 @@ pub fn authz_to_error_no_audit(error: impl AuthorizationFailureSource) -> ErrorM
 impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzState>
     APIEventContext<P, T, A, Z>
 {
-    fn emit_authz_failure_event(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
+    /// Emits the event of an allowed request, with the decisions since its last record.
+    fn emit_authz_success_event(&self) {
+        let AssembledDecisions {
+            entries,
+            hidden_objects,
+            repeated_decisions,
+        } = self.assemble_decisions();
+        let entities = Arc::new(self.user_provided_entity.event_entities());
+        let actions = Arc::new(self.action.event_actions());
+        if entries.is_empty() && hidden_objects.is_none() && !entities.entities.is_empty() {
+            debug_assert!(false, "no decision allowed the request: {actions:?}");
+            tracing::error!("A request was allowed without a logged decision: {actions:?}");
+        }
+        let event = AuthorizationSucceededEvent {
+            request_metadata: self.request_metadata.clone(),
+            occurred_at: chrono::Utc::now(),
+            entities,
+            actions,
+            extra_context: Arc::new(self.extra_context.clone()),
+            authorizations: Arc::new(entries),
+            hidden_objects,
+            repeated_decisions,
+        };
+        let dispatcher = self.dispatcher.clone();
+        dispatch_inline_or_spawn(async move {
+            dispatcher.authorization_succeeded(event).await;
+        });
+    }
+
+    /// What the next record shows of the decisions since the last one.
+    fn assemble_decisions(&self) -> AssembledDecisions {
+        let mut assembled = assemble(self.log.take());
+        for entry in &mut assembled.entries {
+            if entry.purpose == AuthorizationPurpose::Requested && entry.for_principal.is_none() {
+                entry.for_principal.clone_from(&self.for_principal_override);
+            }
+        }
+        debug_assert!(
+            assembled.entries.iter().all(|entry| {
+                entry.purpose != AuthorizationPurpose::Requested
+                    || entry.id.is_some()
+                    || self
+                        .action
+                        .event_actions()
+                        .iter()
+                        .any(|action| action.action_name == entry.action.action_name)
+            }),
+            "only an action the request names is requested: {:?}, {:?}",
+            self.action.event_actions(),
+            assembled.entries,
+        );
+        assembled
+    }
+
+    /// Logs `decision` as the answer to the requested action, or that it was not answered, for a
+    /// request that one question decides which no check logs.
+    pub(crate) fn log_requested(&self, decision: Option<&AuthorizationDecision>) {
+        self.log_requested_with(decision, &[]);
+    }
+
+    /// Logs the answers to questions that only shape the answer of the request, each with the
+    /// action it was about. They are asked for `for_principal`, or for the caller if `None`.
+    pub(crate) fn log_extra_answers(
+        &self,
+        for_principal: Option<&UserOrRoleId>,
+        answers: impl IntoIterator<Item = (ActionDescriptor, AuthorizationDecision)>,
+    ) {
+        let deciding = self.deciding().extra();
+        for (action, decision) in answers {
+            for entity in self.user_provided_entity.event_entities().entities {
+                deciding.log(Authorization {
+                    id: None,
+                    purpose: AuthorizationPurpose::Response,
+                    for_principal: for_principal.cloned(),
+                    action: action.clone(),
+                    entity,
+                    allowed: Some(decision.allowed),
+                    determined_by: decision.determined_by.clone(),
+                    evaluation_errors: decision.evaluation_errors.clone(),
+                    refused_grants: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Logs `decision` on a grant diff, with the parts of it that were refused.
+    pub(crate) fn log_grant_diff(
+        &self,
+        decision: &AuthorizationDecision,
+        refused_grants: &[RefusedGrant],
+    ) {
+        self.log_requested_with(Some(decision), refused_grants);
+    }
+
+    fn log_requested_with(
+        &self,
+        decision: Option<&AuthorizationDecision>,
+        refused_grants: &[RefusedGrant],
+    ) {
+        let deciding = self.deciding();
+        for mut entry in self.requested_entries(AuthorizationPurpose::Requested, None) {
+            if let Some(decision) = decision {
+                entry.allowed = Some(decision.allowed);
+                entry.determined_by.clone_from(&decision.determined_by);
+                entry
+                    .evaluation_errors
+                    .clone_from(&decision.evaluation_errors);
+            }
+            entry.refused_grants = refused_grants.to_vec();
+            deciding.log(entry);
+        }
+    }
+
+    fn requested_entries(
+        &self,
+        purpose: AuthorizationPurpose,
+        allowed: Option<bool>,
+    ) -> Vec<Authorization> {
+        let mut entries = requested_entries(
+            &self.user_provided_entity.event_entities(),
+            &self.action.event_actions(),
+            self.for_principal_override.as_ref(),
+            allowed,
+        );
+        for entry in &mut entries {
+            entry.purpose = purpose;
+        }
+        entries
+    }
+
+    /// Adds the decision that refused the request if `entries` lack it: a rule of Lakekeeper
+    /// refused, such as a missing object, or a system role that no one may delete.
+    ///
+    /// The rule refuses the requested action, or, if the authorizer allowed that action, stands
+    /// beside the "yes" as an entry of its own. `purpose` is that of the first case. A check of a
+    /// batch that has no answer keeps none: what ended the batch did not decide each check.
+    fn with_refusal_by_rule(
+        &self,
+        mut entries: Vec<Authorization>,
+        reason: &AuthorizationFailureReason,
+        rule: &str,
+        purpose: AuthorizationPurpose,
+    ) -> Vec<Authorization> {
+        let is_refused = entries.iter().any(|entry| {
+            entry.allowed == Some(false) && entry.purpose != AuthorizationPurpose::Response
+        });
+        if is_refused || !reason.is_definitive() {
+            return entries;
+        }
+        let mut is_asked = false;
+        let mut is_allowed = false;
+        for entry in &mut entries {
+            if entry.purpose == AuthorizationPurpose::Requested {
+                is_asked = true;
+                is_allowed |= entry.allowed == Some(true);
+            }
+        }
+        if is_asked && !is_allowed {
+            for entry in &mut entries {
+                if entry.purpose == AuthorizationPurpose::Requested && entry.id.is_none() {
+                    entry.allowed = Some(false);
+                }
+            }
+            return entries;
+        }
+        let purpose = if is_allowed {
+            AuthorizationPurpose::Required
+        } else {
+            purpose
+        };
+        let mut by_rule = self.requested_entries(purpose, Some(false));
+        // An object that is missing or hidden needs no rule, unless it is another one than the
+        // authorizer allowed the action on.
+        if is_allowed || *reason == AuthorizationFailureReason::ActionForbidden {
+            for entry in &mut by_rule {
+                entry.determined_by = vec![DeterminingFactor::CatalogRule {
+                    rule: rule.to_string(),
+                }];
+            }
+        }
+        entries.extend(by_rule);
+        entries.sort_by_key(|entry| entry.purpose);
+        entries
+    }
+
+    /// Emits the event of a refused request, with the decisions since its last record. If a rule
+    /// refused the requested action, its entry has `purpose`.
+    fn emit_authz_failure_event(
+        &self,
+        error: impl AuthorizationFailureSource,
+        purpose: AuthorizationPurpose,
+    ) -> ErrorModel {
         let failure_reason = error.to_failure_reason();
         let failure_entity_type = error.failure_entity_type();
         let mut error = error.into_error_model();
+        let AssembledDecisions {
+            entries,
+            hidden_objects,
+            repeated_decisions,
+        } = self.assemble_decisions();
+        let authorizations =
+            self.with_refusal_by_rule(entries, &failure_reason, &error.r#type, purpose);
 
         // The audit record carries the same denial in more detail. Suppress the plain error
         // line only when that record reaches the log; otherwise it is the only trace.
@@ -1564,15 +1837,6 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
                 .any(|entity| entity.entity_type == *failed)
         });
         let actions = Arc::new(self.action.event_actions());
-        let synthesised_allowed = synthesised_allowed_for_failure(&failure_reason);
-        let authorizations = Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {
-            synthesise_authorizations(
-                &entities,
-                &actions,
-                self.for_principal_override.as_ref(),
-                synthesised_allowed,
-            )
-        }));
         let event = AuthorizationFailedEvent {
             request_metadata: self.request_metadata.clone(),
             occurred_at: chrono::Utc::now(),
@@ -1582,7 +1846,9 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
             failure_entity_type,
             error: Arc::new(AuthorizationError::clone_from_error_model(&error)),
             extra_context: Arc::new(self.extra_context.clone()),
-            authorizations,
+            authorizations: Arc::new(authorizations),
+            hidden_objects,
+            repeated_decisions,
         };
         let dispatcher = self.dispatcher.clone();
         dispatch_inline_or_spawn(async move {
@@ -1599,7 +1865,16 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
         &self,
         error: impl AuthorizationFailureSource,
     ) -> ErrorModel {
-        self.emit_authz_failure_event(error)
+        self.emit_authz_failure_event(error, AuthorizationPurpose::Requested)
+    }
+
+    /// Records that the response to an operation that was carried out is refused. The context is
+    /// that of the response's own record.
+    pub(crate) fn record_refused_response(
+        &self,
+        error: impl AuthorizationFailureSource,
+    ) -> ErrorModel {
+        self.emit_authz_failure_event(error, AuthorizationPurpose::Required)
     }
 }
 
@@ -1610,7 +1885,45 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
         &self,
         error: impl AuthorizationFailureSource,
     ) -> ErrorModel {
-        self.emit_authz_failure_event(error)
+        self.emit_authz_failure_event(error, AuthorizationPurpose::Required)
+    }
+}
+
+/// The context of an allowed request that decides which objects it lists. It writes the request's
+/// record when it is dropped, so the record holds the decisions on those objects, and a client
+/// that disconnects before the end is recorded too.
+#[derive(Debug)]
+pub struct ListingRecord<P: UserProvidedEntity, R: ResolutionState, A: APIEventActions> {
+    context: APIEventContext<P, R, A, AuthzChecked>,
+    is_recorded: AtomicBool,
+}
+
+impl<P: UserProvidedEntity, R: ResolutionState, A: APIEventActions> ListingRecord<P, R, A> {
+    /// Records the request as failed because a decision on a listed object failed.
+    pub fn record_failure(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
+        self.is_recorded.store(true, Ordering::Relaxed);
+        self.context
+            .emit_authz_failure_event(error, AuthorizationPurpose::Required)
+    }
+}
+
+impl<P: UserProvidedEntity, R: ResolutionState, A: APIEventActions> std::ops::Deref
+    for ListingRecord<P, R, A>
+{
+    type Target = APIEventContext<P, R, A, AuthzChecked>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
+impl<P: UserProvidedEntity, R: ResolutionState, A: APIEventActions> Drop
+    for ListingRecord<P, R, A>
+{
+    fn drop(&mut self) {
+        if !*self.is_recorded.get_mut() {
+            self.context.emit_authz_success_event();
+        }
     }
 }
 
@@ -1630,19 +1943,18 @@ where
             resolved_entity: context.resolved_entity,
             _authz: std::marker::PhantomData,
             extra_context: context.extra_context,
-            authorizations_override: context.authorizations_override,
             for_principal_override: context.for_principal_override,
+            log: context.log,
         }
     }
 }
 
-/// Synthesise a default `authorizations` list for an event whose call site
-/// did not explicitly populate one: one entry per (entity, action) pair. An
+/// The entries of requested actions that no check decided: one per (entity, action) pair. An
 /// event with no entity or no action, such as an empty batch, gets none.
 ///
 /// Crate-visible so the audit fixtures pair entries the same way, and cannot name an action
 /// or entity the record's own lists lack.
-pub(crate) fn synthesise_authorizations(
+pub(crate) fn requested_entries(
     entities: &EventEntities,
     actions: &[ActionDescriptor],
     for_principal: Option<&UserOrRoleId>,
@@ -1653,21 +1965,16 @@ pub(crate) fn synthesise_authorizations(
         for action in actions {
             out.push(Authorization {
                 id: None,
+                purpose: AuthorizationPurpose::Requested,
                 for_principal: for_principal.cloned(),
                 action: action.clone(),
                 entity: entity.clone(),
                 allowed,
                 determined_by: Vec::new(),
                 evaluation_errors: Vec::new(),
+                refused_grants: Vec::new(),
             });
         }
     }
     out
-}
-
-/// The per-entry `allowed` value when synthesising a default `authorizations[]` list for a
-/// failed event: `false` for a definitive denial, and `None` where the system never reached a
-/// verdict, so a backend failure is not recorded as an explicit deny.
-pub(crate) fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
-    reason.is_definitive().then_some(false)
 }

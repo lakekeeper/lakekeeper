@@ -55,25 +55,25 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         TabularIdentBorrowed::GenericTable(&table_ident),
         None,
     )?;
-    let authz_result = async {
-        let flags = TabularListFlags::active();
-        let chain = resolve_load_chain(
-            &state.v1_state,
-            CachePolicy::Use,
-            &chain,
-            flags,
-            TargetTags::Skip,
-        )
-        .await?;
-        state
-            .v1_state
-            .authz
-            .require_generic_table_load(&request_metadata, chain)
-            .await
-    }
+    let chain = resolve_load_chain(
+        &state.v1_state,
+        CachePolicy::Use,
+        &chain,
+        TabularListFlags::active(),
+        TargetTags::Skip,
+    )
     .await;
-    let (event_ctx, (generic_table, storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let authorizer = &state.v1_state.authz;
+    let requested = event_ctx.action().clone();
+    let decided = match chain {
+        Ok(chain) => {
+            authorizer
+                .require_generic_table_load(&event_ctx.deciding(), chain, requested)
+                .await
+        }
+        Err(error) => Err(error.into()),
+    };
+    let (event_ctx, (generic_table, storage_permissions)) = event_ctx.record_decided(decided)?;
     let (warehouse, _, gt_tabular) = generic_table.into_parts();
 
     // Load by the authz-resolved id, not by (namespace_id, name). Closes the

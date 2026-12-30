@@ -89,7 +89,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     let authorizer = &state.v1_state.authz;
     let authz_result = require_namespace_by_name(
         &state.v1_state,
-        &request_metadata,
+        &event_ctx.deciding(),
         CachePolicy::Use,
         warehouse_id,
         provided_ns,
@@ -98,8 +98,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     .await
     .map(NamespaceDecisionScope::into_parts);
 
-    let (event_ctx, (warehouse, ns_hierarchy)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_decided(authz_result)?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

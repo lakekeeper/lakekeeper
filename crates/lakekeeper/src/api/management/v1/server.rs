@@ -325,7 +325,7 @@ async fn authorize_bootstrap<A: Authorizer, C: CatalogStore>(
         ServerActionBootstrap {},
         authorizer.server_id(),
     );
-    let authz_result = async {
+    let authz_result: std::result::Result<(), BootstrapRefused> = async {
         authorizer
             .can_bootstrap(event_ctx.request_metadata())
             .await
@@ -340,8 +340,8 @@ async fn authorize_bootstrap<A: Authorizer, C: CatalogStore>(
         }
     }
     .await;
-    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
-    Ok(event_ctx)
+    authz_result.map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+    Ok(event_ctx.record_allowed_by_rule())
 }
 
 /// Creates the default project `default_project_id` if it does not exist yet.
@@ -574,8 +574,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             action,
             state.v1_state.authz.server_id(),
         );
-        let authz_result = InstanceAdminAuthorizer::require(event_ctx.request_metadata(), action);
-        event_ctx.record_authorization_result(authz_result)?;
+        InstanceAdminAuthorizer::require(event_ctx.request_metadata(), action)
+            .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+        event_ctx.record_allowed_by_rule();
 
         // ------------------- Business Logic -------------------
         let mode = MAINTENANCE.set(request.mode).map_err(ErrorModel::from)?;

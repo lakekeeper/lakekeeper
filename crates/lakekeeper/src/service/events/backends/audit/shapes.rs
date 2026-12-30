@@ -17,7 +17,7 @@ use super::{
     AUDIT_FORMAT, Decision, EVENT_SOURCE, RecordType,
     parts::{
         ActionRecord, ActorRecord, DecisionRecord, Emitters, EntityRecord, ErrorRecord, EventId,
-        HandlerContext, RecordTime,
+        HandlerContext, RecordTime, SplitRecord,
     },
     render::AuditJson,
 };
@@ -46,15 +46,21 @@ pub struct AuthorizationRecord<'a> {
     /// This record's id, unique to it: the same on every copy of the line, so it can be used
     /// to remove duplicates. A UUIDv7, so ids sort roughly by time.
     pub(crate) event_id: EventId,
+    /// Which part of a record this is, when the record is long and was split. Absent on a
+    /// record that is whole.
+    pub(crate) split: Option<SplitRecord>,
     /// The request this record belongs to: the `x-request-id` the caller sent, or the one
     /// Lakekeeper generated and returned in that header.
     pub(crate) request_id: RequestId,
     /// When the event happened, in UTC: when the request was decided or answered, not when
     /// the line was written.
     pub(crate) time: RecordTime,
-    /// The actions evaluated, always a list however many there are.
+    /// The actions the request asked for, always a list however many there are. When a record
+    /// is split and this list is long, a part has in full the actions its entries are about, and
+    /// of the others only the name, each name once.
     pub(crate) actions: Vec<ActionRecord>,
-    /// The entities they were evaluated against, always a list.
+    /// The entities they were evaluated against, always a list. A part of a split record names
+    /// those its entries are about.
     pub(crate) entities: Vec<EntityRecord<'a>>,
     /// Who made the request, as authentication established it.
     pub(crate) actor: ActorRecord,
@@ -66,8 +72,17 @@ pub struct AuthorizationRecord<'a> {
     pub(crate) break_glass: Option<&'a str>,
     /// Handler-supplied detail about the request. Absent when the handler added none.
     pub(crate) context: Option<HandlerContext<'a>>,
-    /// One entry per permission evaluated.
+    /// The decisions behind the answer, one entry each: the action the request asked for, what
+    /// it needed besides, and what only shaped the answer. A listing has an entry for each
+    /// object it shows, and for a hidden one only if a policy failed on it.
     pub(crate) authorizations: Vec<DecisionRecord<'a>>,
+    /// How many objects a listing left out because the caller may not see them. Absent when the
+    /// request decided on no listed object.
+    pub(crate) hidden_objects: Option<u64>,
+    /// How many decisions `authorizations` leaves out because they equal a listed one but for
+    /// their object: whether the caller of a batch check may inspect another principal's
+    /// permissions, allowed by the same policies. Absent when there are none.
+    pub(crate) repeated_decisions: Option<u64>,
     /// The request's `Idempotency-Key`. Absent when the caller sent none.
     #[schemars(with = "Option<String>")]
     pub(crate) idempotency_key: Option<uuid::Uuid>,

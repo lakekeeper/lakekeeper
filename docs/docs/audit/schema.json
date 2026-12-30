@@ -4,7 +4,7 @@
   "$ref": "#/$defs/AuditRecord",
   "x-audit-emitter": {
     "name": "lakekeeper",
-    "format": "1.2"
+    "format": "2.0"
   },
   "$defs": {
     "ActionRecord": {
@@ -873,6 +873,22 @@
         "resource_not_found": "Resource does not exist"
       }
     },
+    "AuthorizationPurpose": {
+      "type": "string",
+      "description": "Values of `purpose`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "requested",
+        "required",
+        "response"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "purpose",
+      "x-audit-descriptions": {
+        "requested": "The action the request asked for. In a batch check, one check.",
+        "required": "A decision the request also needed, such as whether the caller may see the object.",
+        "response": "A decision that only shapes the answer. A refusal does not refuse the request."
+      }
+    },
     "AuthorizationRecord": {
       "type": "object",
       "properties": {
@@ -897,6 +913,10 @@
           "format": "uuid",
           "description": "This record's id, unique to it: the same on every copy of the line, so it can be used\nto remove duplicates. A UUIDv7, so ids sort roughly by time."
         },
+        "split": {
+          "description": "Which part of a record this is, when the record is long and was split. Absent on a\nrecord that is whole.",
+          "$ref": "#/$defs/SplitRecord"
+        },
         "request_id": {
           "$ref": "#/$defs/RequestId",
           "description": "The request this record belongs to: the `x-request-id` the caller sent, or the one\nLakekeeper generated and returned in that header."
@@ -911,14 +931,14 @@
           "items": {
             "$ref": "#/$defs/ActionRecord"
           },
-          "description": "The actions evaluated, always a list however many there are."
+          "description": "The actions the request asked for, always a list however many there are. When a record\nis split and this list is long, a part has in full the actions its entries are about, and\nof the others only the name, each name once."
         },
         "entities": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/EntityRecord"
           },
-          "description": "The entities they were evaluated against, always a list."
+          "description": "The entities they were evaluated against, always a list. A part of a split record names\nthose its entries are about."
         },
         "actor": {
           "$ref": "#/$defs/ActorRecord",
@@ -945,7 +965,19 @@
           "items": {
             "$ref": "#/$defs/DecisionRecord"
           },
-          "description": "One entry per permission evaluated."
+          "description": "The decisions behind the answer, one entry each: the action the request asked for, what\nit needed besides, and what only shaped the answer. A listing has an entry for each\nobject it shows, and for a hidden one only if a policy failed on it."
+        },
+        "hidden_objects": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many objects a listing left out because the caller may not see them. Absent when the\nrequest decided on no listed object."
+        },
+        "repeated_decisions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many decisions `authorizations` leaves out because they equal a listed one but for\ntheir object: whether the caller of a batch check may inspect another principal's\npermissions, allowed by the same policies. Absent when there are none."
         },
         "idempotency_key": {
           "type": "string",
@@ -1290,8 +1322,12 @@
           "type": "string",
           "description": "The client's id for this check in a batch, or its index. Absent for single checks."
         },
+        "purpose": {
+          "$ref": "#/$defs/AuthorizationPurpose",
+          "description": "Why the entry is here: `requested` for the action the request asked for, `required` for\nanother decision the request needed, `response` for one that only shapes the answer."
+        },
         "for_principal": {
-          "description": "The principal whose permission was evaluated, when it is not the request's actor.",
+          "description": "The principal whose permission was evaluated, when it is not the request's actor. On an\nentry for `introspect_permissions`, the principal the caller asks about.",
           "$ref": "#/$defs/SubjectRecord"
         },
         "action": {
@@ -1318,10 +1354,18 @@
           "items": {
             "$ref": "#/$defs/PolicyEvaluationError"
           },
-          "description": "The policies the authorizer skipped while deciding this entry's `action`, because\nevaluating them failed. Each names the policy as a determining factor does, and what\nfailed. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]`\nwhen the authorizer reports none; every other entry carries `[]`."
+          "description": "The policies the authorizer skipped while deciding this entry's `action`, because\nevaluating them failed. Each names the policy as a determining factor does, and what\nfailed. `[]` when the authorizer reports none."
+        },
+        "refused_grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RefusedGrantRecord"
+          },
+          "description": "The parts of an `apply_grants` that were refused, in request order. Absent when none was."
         }
       },
       "required": [
+        "purpose",
         "action",
         "entity",
         "determined_by",
@@ -1383,6 +1427,24 @@
             "type"
           ],
           "description": "An allow contributed by a built-in/system authority tier that takes\nprecedence over normal authored policy — e.g. a recovery mechanism that\nlets a privileged system role act despite a policy that would otherwise\nforbid it. Its presence means the verdict rested on built-in authority\nrather than on a configured policy."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "catalog-rule"
+            },
+            "rule": {
+              "type": "string",
+              "description": "The rule: the type of the error it answers with, or `same_answer_for_everyone` if\nno right was needed, because the answer says nothing about anyone."
+            }
+          },
+          "required": [
+            "type",
+            "rule"
+          ],
+          "description": "A fixed rule decided, and no policy. Most of these rules refuse, such as the one that no\none may delete a system role. An authorizer can also name a rule that allows."
         },
         {
           "type": "object",
@@ -1589,6 +1651,20 @@
       ],
       "description": "The `context` of a grant record: the full `(principal, privilege, resource)` triple. Grants\nare hard-deleted, so after a revocation this record is the only trace of the triple.",
       "x-audit-kind": "context"
+    },
+    "GrantOp": {
+      "type": "string",
+      "description": "Values of `operation`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "grant",
+        "revoke"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "operation",
+      "x-audit-descriptions": {
+        "grant": "To hand the privilege out.",
+        "revoke": "To take the privilege away."
+      }
     },
     "HandlerContext": {
       "type": "object",
@@ -1871,6 +1947,30 @@
         "replay": "A retry answered from an idempotency record, so no authorization ran."
       }
     },
+    "RefusedGrantRecord": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/GrantOp",
+          "description": "Whether the part hands the privilege out or takes it away."
+        },
+        "privilege": {
+          "type": "string",
+          "description": "The privilege name, verbatim from the authorizer's vocabulary."
+        },
+        "principal": {
+          "$ref": "#/$defs/SubjectRecord",
+          "description": "Who would get or lose the privilege."
+        }
+      },
+      "required": [
+        "operation",
+        "privilege",
+        "principal"
+      ],
+      "description": "One part of an `apply_grants` that the caller may not apply.",
+      "x-audit-kind": "part"
+    },
     "ReplayRecord": {
       "type": "object",
       "properties": {
@@ -1952,7 +2052,7 @@
     },
     "RequestId": {
       "type": "string",
-      "description": "The id of one request, as everything that names the request carries it: the response's\n`x-request-id`, the log lines written while serving it, its audit records and its events.\n\nThe client's `x-request-id` when it sent one, whatever its form; otherwise a UUIDv7\ngenerated for the request.",
+      "description": "The id of one request, as everything that names the request carries it: the response's\n`x-request-id`, the log lines written while serving it, its audit records and its events.\n\nThe client's `x-request-id` when it sent one, whatever its form, cut after\n256 bytes; otherwise a UUIDv7 generated for the request.",
       "x-audit-kind": "part"
     },
     "ResourceType": {
@@ -2009,6 +2109,35 @@
         "excluded": "Only grants held below the addressed resource are in range.",
         "included": "The request's range extends to the addressed resource itself. The kinds it\nactually reaches are in `resource_types`; a kind filter can still exclude the\nroot's own kind."
       }
+    },
+    "SplitRecord": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The id every part of the record carries. No part has it as its `event_id`."
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The place of this part among the parts, starting at 1."
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many parts the record has."
+        }
+      },
+      "required": [
+        "id",
+        "index",
+        "total"
+      ],
+      "description": "The `split` object: which part of a long record this is. Lakekeeper writes a record whose\nline would be longer than 8 `KiB` as several records, each with whole entries of\n`authorizations`. Together, the parts with one `id` are the record.",
+      "x-audit-kind": "part"
     },
     "StoragePermissions": {
       "type": "string",

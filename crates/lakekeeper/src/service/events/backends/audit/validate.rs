@@ -157,7 +157,12 @@ pub const PINNED_TIME: &str = "2026-01-01T00:00:00.000000Z";
 /// [`PINNED_TIME`], so a compared record describes one the server can produce.
 pub const PINNED_EVENT_ID: &str = "019b76da-a800-7000-8000-000000000000";
 
-/// Check a captured record's `event_id` and put [`PINNED_EVENT_ID`] in its place. Run it
+/// The `split.id` a compared part of a record carries in place of its own, built as
+/// [`PINNED_EVENT_ID`] is.
+pub const PINNED_SPLIT_ID: &str = "019b76da-a800-7000-8000-000000000001";
+
+/// Check a captured record's `event_id` and put [`PINNED_EVENT_ID`] in its place, and
+/// [`PINNED_SPLIT_ID`] in that of the `split.id` of a part. Run it
 /// before [`pin_time`]: the id's time part is checked against the record's own `time`.
 ///
 /// # Panics
@@ -187,6 +192,9 @@ pub fn pin_event_id(record: &mut Value, whence: &str) {
         "{whence}: `event_id` {uuid} names another millisecond than `time` {time}"
     );
     record["event_id"] = PINNED_EVENT_ID.into();
+    if let Some(split_id) = record.pointer_mut("/split/id") {
+        *split_id = PINNED_SPLIT_ID.into();
+    }
 }
 
 /// Check a captured record's `time` and put [`PINNED_TIME`] in its place, so a record can be

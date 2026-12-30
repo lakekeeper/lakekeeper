@@ -16,7 +16,8 @@ use lakekeeper::{
         GenericTableId, GenericTableIdentOrId, NamespaceIdentOrId, Result, SecretStore, State,
         TableId, TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId,
         authz::{
-            AuthZError, AuthZGenericTableOps, AuthZTableOps, AuthZViewOps, AuthzNamespaceOps as _,
+            AskedAction, AuthZError, AuthZGenericTableOps, AuthZTableOps, AuthZViewOps,
+            AuthzNamespaceOps as _, DecidingRequest, EventAction as _,
         },
         events::{APIEventContext, EventDispatcher, context::authz_to_error_no_audit},
         requested_objects::{
@@ -226,7 +227,7 @@ async fn check_warehouse(
         )
         .await;
 
-    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_answer(authz_result)?;
 
     Ok((
         action.to_openfga().to_string(),
@@ -264,7 +265,7 @@ async fn check_project(
             &project_id_openfga,
         )
         .await;
-    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_answer(authz_result)?;
     Ok((action.to_openfga().to_string(), project_id_openfga))
 }
 
@@ -292,7 +293,7 @@ async fn check_server(
                 &openfga_server,
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_answer(authz_result)?;
     }
 
     Ok((action.to_openfga().to_string(), openfga_server))
@@ -309,6 +310,7 @@ async fn check_namespace<C: CatalogStore, S: SecretStore>(
         AllNamespaceRelations::CanGetMetadata,
         AllNamespaceRelations::CanReadAssignments,
     );
+    let action = AskedAction::named(action, recorded.action_descriptor());
 
     let (warehouse_id, user_provided_ns) = match namespace {
         NamespaceIdentOrUuid::Id {
@@ -331,23 +333,23 @@ async fn check_namespace<C: CatalogStore, S: SecretStore>(
 
     let authz_result = authorize_check_namespace::<C, S>(
         &api_context,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         user_provided_ns,
         action,
     )
     .await;
-    let (_, ns_openfga) = event_ctx.record_authorization_result(authz_result)?;
+    let (_, ns_openfga) = event_ctx.record_decided(authz_result)?;
 
     Ok(ns_openfga)
 }
 
 async fn authorize_check_namespace<C: CatalogStore, S: SecretStore>(
     api_context: &ApiContext<State<OpenFGAAuthorizer, C, S>>,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     user_provided_ns: NamespaceIdentOrId,
-    action: AllNamespaceRelations,
+    action: AskedAction<AllNamespaceRelations>,
 ) -> Result<String, AuthZError> {
     let state = &api_context.v1_state;
     let namespace = match user_provided_ns {
@@ -360,7 +362,7 @@ async fn authorize_check_namespace<C: CatalogStore, S: SecretStore>(
     };
     let namespace = state
         .authz
-        .require_namespace_action(metadata, namespace, action)
+        .require_namespace_action(deciding, namespace, action)
         .await?;
 
     Ok(namespace.namespace().namespace_id().to_openfga())
@@ -377,6 +379,7 @@ async fn check_table<C: CatalogStore, S: SecretStore>(
         AllTableRelations::CanGetMetadata,
         AllTableRelations::CanReadAssignments,
     );
+    let action = AskedAction::named(action, recorded.action_descriptor());
 
     let (warehouse_id, table) = match table {
         TabularIdentOrUuid::IdInWarehouse {
@@ -406,23 +409,23 @@ async fn check_table<C: CatalogStore, S: SecretStore>(
 
     let authz_result = authorize_check_table::<C, S>(
         &api_context,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         table,
         action,
     )
     .await;
-    let (_, table_openfga) = event_ctx.record_authorization_result(authz_result)?;
+    let (_, table_openfga) = event_ctx.record_decided(authz_result)?;
 
     Ok(table_openfga)
 }
 
 async fn authorize_check_table<C: CatalogStore, S: SecretStore>(
     api_context: &ApiContext<State<OpenFGAAuthorizer, C, S>>,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     table: TableIdentOrId,
-    action: AllTableRelations,
+    action: AskedAction<AllTableRelations>,
 ) -> Result<String, AuthZError> {
     let state = &api_context.v1_state;
     let flags = tabular_list_flags(matches!(table, TableIdentOrId::Ident(_)));
@@ -436,7 +439,7 @@ async fn authorize_check_table<C: CatalogStore, S: SecretStore>(
     };
     let table = state
         .authz
-        .require_table_action(metadata, table, action)
+        .require_table_action(deciding, table, action)
         .await?;
 
     Ok((warehouse_id, table.tabular().table_id()).to_openfga())
@@ -453,6 +456,7 @@ async fn check_view<C: CatalogStore, S: SecretStore>(
         AllViewRelations::CanGetMetadata,
         AllViewRelations::CanReadAssignments,
     );
+    let action = AskedAction::named(action, recorded.action_descriptor());
 
     let (warehouse_id, view) = match view {
         TabularIdentOrUuid::IdInWarehouse {
@@ -482,23 +486,23 @@ async fn check_view<C: CatalogStore, S: SecretStore>(
 
     let authz_result = authorize_check_view::<C, S>(
         &api_context,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         view,
         action,
     )
     .await;
-    let (_, view_openfga) = event_ctx.record_authorization_result(authz_result)?;
+    let (_, view_openfga) = event_ctx.record_decided(authz_result)?;
 
     Ok(view_openfga)
 }
 
 async fn authorize_check_view<C: CatalogStore, S: SecretStore>(
     api_context: &ApiContext<State<OpenFGAAuthorizer, C, S>>,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     view: ViewIdentOrId,
-    action: AllViewRelations,
+    action: AskedAction<AllViewRelations>,
 ) -> Result<String, AuthZError> {
     let state = &api_context.v1_state;
     let flags = tabular_list_flags(matches!(view, ViewIdentOrId::Ident(_)));
@@ -512,7 +516,7 @@ async fn authorize_check_view<C: CatalogStore, S: SecretStore>(
     };
     let view = state
         .authz
-        .require_view_action(metadata, view, action)
+        .require_view_action(deciding, view, action)
         .await?;
 
     Ok((warehouse_id, view.tabular().view_id()).to_openfga())
@@ -529,6 +533,7 @@ async fn check_generic_table<C: CatalogStore, S: SecretStore>(
         AllGenericTableRelations::CanGetMetadata,
         AllGenericTableRelations::CanReadAssignments,
     );
+    let action = AskedAction::named(action, recorded.action_descriptor());
 
     let (warehouse_id, generic_table) = match generic_table {
         TabularIdentOrUuid::IdInWarehouse {
@@ -561,23 +566,23 @@ async fn check_generic_table<C: CatalogStore, S: SecretStore>(
 
     let authz_result = authorize_check_generic_table::<C, S>(
         &api_context,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         generic_table,
         action,
     )
     .await;
-    let (_, gt_openfga) = event_ctx.record_authorization_result(authz_result)?;
+    let (_, gt_openfga) = event_ctx.record_decided(authz_result)?;
 
     Ok(gt_openfga)
 }
 
 async fn authorize_check_generic_table<C: CatalogStore, S: SecretStore>(
     api_context: &ApiContext<State<OpenFGAAuthorizer, C, S>>,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     generic_table: GenericTableIdentOrId,
-    action: AllGenericTableRelations,
+    action: AskedAction<AllGenericTableRelations>,
 ) -> Result<String, AuthZError> {
     let state = &api_context.v1_state;
     let flags = tabular_list_flags(matches!(generic_table, GenericTableIdentOrId::Ident(_)));
@@ -605,7 +610,7 @@ async fn authorize_check_generic_table<C: CatalogStore, S: SecretStore>(
     };
     let generic_table = state
         .authz
-        .require_generic_table_action(metadata, generic_table, action)
+        .require_generic_table_action(deciding, generic_table, action)
         .await?;
 
     Ok((warehouse_id, generic_table.tabular().generic_table_id()).to_openfga())

@@ -117,8 +117,8 @@ pub enum PrivilegeSource {
 /// The id of one request, as everything that names the request carries it: the response's
 /// `x-request-id`, the log lines written while serving it, its audit records and its events.
 ///
-/// The client's `x-request-id` when it sent one, whatever its form; otherwise a UUIDv7
-/// generated for the request.
+/// The client's `x-request-id` when it sent one, whatever its form, cut after
+/// 256 bytes; otherwise a UUIDv7 generated for the request.
 // Set once by the router's `SetRequestId` layer and read from there, so every layer names
 // the request the same way.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, schemars::JsonSchema)]
@@ -142,6 +142,12 @@ impl RequestId {
 impl From<Uuid> for RequestId {
     fn from(id: Uuid) -> Self {
         Self(id.to_string().into())
+    }
+}
+
+impl From<&str> for RequestId {
+    fn from(id: &str) -> Self {
+        Self(id.into())
     }
 }
 
@@ -838,7 +844,7 @@ pub(crate) async fn create_request_metadata_with_trace_and_project_fn(
         .get::<tower_http::request_id::RequestId>()
         .and_then(|id| id.header_value().to_str().ok())
         .filter(|id| !id.is_empty())
-        .map_or_else(RequestId::generate, |id| RequestId(id.into()));
+        .map_or_else(RequestId::generate, RequestId::from);
 
     let Some(base_uri) = determine_base_uri(&headers) else {
         return iceberg_ext::catalog::rest::IcebergErrorResponse::from(ErrorModel::bad_request(

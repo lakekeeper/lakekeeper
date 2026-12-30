@@ -234,11 +234,11 @@ async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: Secret
     );
     let authz_result = require_file_takeover(
         &state.v1_state.authz,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_scope,
     )
     .await;
-    let Err(refusal) = event_ctx.record_authorization_result(authz_result) else {
+    let Err(refusal) = event_ctx.record_decided(authz_result) else {
         return Ok(());
     };
     // The insert refuses a name in use with 409 whatever the decision, so a re-create gets that.
@@ -298,17 +298,16 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
         action.clone(),
     );
 
-    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
-        require_namespace_by_name(
-            &state.v1_state,
-            &request_metadata,
-            CachePolicy::Use,
-            warehouse_id,
-            namespace,
-            action,
-        )
-        .await,
-    )?;
+    let decided = require_namespace_by_name(
+        &state.v1_state,
+        &event_ctx.deciding(),
+        CachePolicy::Use,
+        warehouse_id,
+        namespace,
+        action,
+    )
+    .await;
+    let (event_ctx, namespace_scope) = event_ctx.record_decided(decided)?;
     let warehouse_scope = namespace_scope.to_warehouse_scope();
     let (warehouse, ns_hierarchy) = namespace_scope.into_parts();
 

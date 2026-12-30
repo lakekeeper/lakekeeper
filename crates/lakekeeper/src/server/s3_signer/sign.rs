@@ -21,7 +21,7 @@ use crate::{
             v1::{TableIdent, s3_signer::SignTarget},
         },
     },
-    request_metadata::RequestMetadata,
+    request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::require_warehouse_id,
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId, GenericTabularInfo,
@@ -30,14 +30,16 @@ use crate::{
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
             Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
-            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
+            CatalogWarehouseAction, DecidingRequest, RefusalAnsweredAsNotFound,
+            RequireTableActionError,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
-            context::authz_to_error_no_audit,
+            context::{APIEventActions, Unresolved, UserProvidedEntity, UserProvidedTableLocation},
         },
         requested_objects::{
-            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
+            AwaitingAuthorization, WarehouseDecisionScope, resolve_found_tabular_in_warehouse,
+            resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
@@ -88,6 +90,15 @@ enum Operation {
     Read,
     Write,
     Delete,
+}
+
+impl Operation {
+    fn table_action(self) -> CatalogTableAction {
+        match self {
+            Self::Read => CatalogTableAction::ReadData,
+            Self::Write | Self::Delete => CatalogTableAction::WriteData,
+        }
+    }
 }
 
 /// A tabular the signer can sign requests for. Views are not signable.
@@ -159,50 +170,49 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         request_metadata: RequestMetadata,
     ) -> Result<(HeaderMap, S3SignResponse)> {
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
-        let authorizer = state.v1_state.authz.clone();
 
         let request_metadata = Arc::new(request_metadata);
-        let warehouse_event_ctx = APIEventContext::for_warehouse(
-            request_metadata.clone(),
-            state.v1_state.events.clone(),
-            warehouse_id,
-            CatalogWarehouseAction::Use,
-        );
-        let warehouse = async {
-            let warehouse = resolve_warehouse_by_id(
-                &state.v1_state,
-                CachePolicy::Use,
-                WarehouseStatus::active(),
-                warehouse_id,
-            )
-            .await?;
-            let warehouse = authorizer
-                .require_warehouse_action(
-                    warehouse_event_ctx.request_metadata(),
-                    warehouse,
-                    warehouse_event_ctx.action().clone(),
-                )
-                .await?;
-            Ok::<_, AuthZError>(warehouse)
-        }
-        .await
-        // Too noisy otherwise
-        .map_err(authz_to_error_no_audit)?;
 
-        let StorageProfile::S3(s3_profile) = &warehouse.warehouse().storage_profile else {
-            return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
-                "Remote signing is only supported for S3 storage",
-                "UnsupportedStorageType",
-                None,
-            )));
+        let warehouse = resolve_warehouse_by_id(
+            &state.v1_state,
+            CachePolicy::Use,
+            WarehouseStatus::active(),
+            warehouse_id,
+        )
+        .await;
+        // Read before the caller's use of the warehouse is decided, so that the record of a
+        // refusal names the file. An error in it is returned only to a caller who may use the
+        // warehouse.
+        let requested = warehouse
+            .as_ref()
+            .ok()
+            .and_then(AwaitingAuthorization::storage_profile)
+            .map(|profile| RequestedSignature::read(profile, &request));
+        let warehouse_event_ctx = SignedWarehouseContext::new(
+            &state.v1_state,
+            &request_metadata,
+            warehouse_id,
+            requested
+                .as_ref()
+                .and_then(|requested| requested.as_ref().ok()),
+        );
+        let used = match warehouse {
+            Ok(warehouse) => {
+                warehouse_event_ctx
+                    .require_use(&state.v1_state.authz, warehouse)
+                    .await
+            }
+            Err(error) => Err(error.into()),
         };
-        if !s3_profile.settings.remote_signing_enabled {
-            return Err(IcebergErrorResponse::from(ErrorModel::forbidden(
-                "Remote signing is disabled for this storage profile",
-                "RemoteSigningDisabled",
-                None,
-            )));
-        }
+        let warehouse = warehouse_event_ctx.record_if_refused(used)?;
+        let RequestedSignature {
+            parsed_url,
+            operation,
+            first_location,
+        } = requested.ok_or_else(|| {
+            ErrorModel::internal("The warehouse was not read", "WarehouseNotRead", None)
+        })??;
+        let first_location = &first_location;
 
         let S3SignRequest {
             region: request_region,
@@ -212,40 +222,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             body: request_body,
             // Accepted per spec; we advertise no properties to echo back.
             properties: _,
-            provider: request_provider,
+            provider: _,
         } = request;
-
-        // Absent means S3 per the spec's backwards-compatibility rule. Anything
-        // else is refused rather than signed as S3 — we reached this point only
-        // because the warehouse is an S3 profile, so a different provider means
-        // the client is asking for something we cannot produce.
-        if let Some(provider) = request_provider.as_deref()
-            && !provider.eq_ignore_ascii_case("s3")
-        {
-            return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
-                format!(
-                    "Cannot sign requests for storage provider '{provider}'. Only 's3' is supported."
-                ),
-                "UnsupportedSignerProvider",
-                None,
-            )));
-        }
-
-        let (parsed_url, operation) = check_request(
-            s3_profile,
-            &request_url,
-            &request_method,
-            request_body.as_deref(),
-            &request_headers,
-        )?;
-
-        let first_location = parsed_url.locations.first().ok_or_else(|| {
-            ErrorModel::internal(
-                "Request URI does not contain a location",
-                "UriNoLocation",
-                None,
-            )
-        })?;
 
         let resolved = match target {
             SignTarget::TabularId(tabular_id) => {
@@ -291,41 +269,38 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     gt_info.requested_ident.clone(),
                     action,
                 );
+                warehouse_event_ctx.repeat_in(&event_ctx);
                 let authz_result = authorize_generic_table_action_for_sign(
                     &state.v1_state,
                     &warehouse,
                     gt_info,
                     Arc::new(first_location.clone()),
-                    event_ctx.request_metadata(),
+                    &event_ctx.deciding(),
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, gt_info) = event_ctx.record_decided(authz_result)?;
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
             ResolvedSignable::Iceberg(table_info) => {
-                let action = match operation {
-                    Operation::Read => CatalogTableAction::ReadData,
-                    Operation::Write | Operation::Delete => CatalogTableAction::WriteData,
-                };
                 let event_ctx = APIEventContext::for_table_location(
                     request_metadata,
                     state.v1_state.events.clone(),
                     warehouse_id,
                     Arc::new(first_location.clone()),
-                    action,
+                    operation.table_action(),
                 );
+                warehouse_event_ctx.repeat_in(&event_ctx);
                 let authz_result = authorize_table_action_for_sign(
                     &state.v1_state,
                     &warehouse,
                     table_info,
-                    event_ctx.user_provided_entity().table_location.clone(),
-                    event_ctx.request_metadata(),
+                    event_ctx.user_provided_entity(),
+                    &event_ctx.deciding(),
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, table_info) =
-                    event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, table_info) = event_ctx.record_decided(authz_result)?;
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };
@@ -383,6 +358,137 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await
         .map_err(extend_err)
+    }
+}
+
+/// What a request asks to sign.
+struct RequestedSignature {
+    parsed_url: s3_utils::ParsedSignRequest,
+    operation: Operation,
+    first_location: S3Location,
+}
+
+impl RequestedSignature {
+    fn read(storage_profile: &StorageProfile, request: &S3SignRequest) -> Result<Self> {
+        let StorageProfile::S3(s3_profile) = storage_profile else {
+            return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
+                "Remote signing is only supported for S3 storage",
+                "UnsupportedStorageType",
+                None,
+            )));
+        };
+        if !s3_profile.settings.remote_signing_enabled {
+            return Err(IcebergErrorResponse::from(ErrorModel::forbidden(
+                "Remote signing is disabled for this storage profile",
+                "RemoteSigningDisabled",
+                None,
+            )));
+        }
+
+        // Absent means S3 per the spec's backwards-compatibility rule. Anything
+        // else is refused rather than signed as S3 — we reached this point only
+        // because the warehouse is an S3 profile, so a different provider means
+        // the client is asking for something we cannot produce.
+        if let Some(provider) = request.provider.as_deref()
+            && !provider.eq_ignore_ascii_case("s3")
+        {
+            return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
+                format!(
+                    "Cannot sign requests for storage provider '{provider}'. Only 's3' is supported."
+                ),
+                "UnsupportedSignerProvider",
+                None,
+            )));
+        }
+
+        let (parsed_url, operation) = check_request(
+            s3_profile,
+            &request.uri,
+            &request.method,
+            request.body.as_deref(),
+            &request.headers,
+        )?;
+        let first_location = parsed_url.locations.first().cloned().ok_or_else(|| {
+            ErrorModel::internal(
+                "Request URI does not contain a location",
+                "UriNoLocation",
+                None,
+            )
+        })?;
+        Ok(Self {
+            parsed_url,
+            operation,
+            first_location,
+        })
+    }
+}
+
+/// The record of a request whose caller may not use the warehouse. It names the file to sign, or
+/// the warehouse if the request does not tell which file.
+enum SignedWarehouseContext {
+    File(APIEventContext<UserProvidedTableLocation, Unresolved, CatalogTableAction>),
+    Warehouse(APIEventContext<WarehouseId, Unresolved, CatalogWarehouseAction>),
+}
+
+impl SignedWarehouseContext {
+    fn new<A: Authorizer, C: CatalogStore, S: SecretStore>(
+        state: &State<A, C, S>,
+        request_metadata: &ArcRequestMetadata,
+        warehouse_id: WarehouseId,
+        requested: Option<&RequestedSignature>,
+    ) -> Self {
+        let request_metadata = Arc::clone(request_metadata);
+        let events = state.events.clone();
+        match requested {
+            Some(requested) => Self::File(APIEventContext::for_table_location(
+                request_metadata,
+                events,
+                warehouse_id,
+                Arc::new(requested.first_location.clone()),
+                requested.operation.table_action(),
+            )),
+            None => Self::Warehouse(APIEventContext::for_warehouse(
+                request_metadata,
+                events,
+                warehouse_id,
+                CatalogWarehouseAction::Use,
+            )),
+        }
+    }
+
+    /// An engine signs each file request of a query, so the use of the warehouse is a routine
+    /// question.
+    async fn require_use<A: Authorizer>(
+        &self,
+        authorizer: &A,
+        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
+    ) -> Result<WarehouseDecisionScope, AuthZError> {
+        let deciding = match self {
+            Self::File(context) => context.deciding().routine(),
+            Self::Warehouse(context) => context.deciding(),
+        };
+        let warehouse = authorizer
+            .require_warehouse_action(&deciding, warehouse, CatalogWarehouseAction::Use)
+            .await?;
+        Ok(warehouse)
+    }
+
+    fn record_if_refused<T>(&self, result: Result<T, AuthZError>) -> Result<T, ErrorModel> {
+        match self {
+            Self::File(context) => context.record_if_refused(result),
+            Self::Warehouse(context) => context.record_if_refused(result),
+        }
+    }
+
+    /// Lists the decisions of this context in the record of `event_ctx` too.
+    fn repeat_in<P: UserProvidedEntity, A: APIEventActions>(
+        &self,
+        event_ctx: &APIEventContext<P, Unresolved, A>,
+    ) {
+        match self {
+            Self::File(context) => event_ctx.repeat_decisions_of(context),
+            Self::Warehouse(context) => event_ctx.repeat_decisions_of(context),
+        }
     }
 }
 
@@ -822,31 +928,41 @@ async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S:
     .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
 }
 
+/// The entries name the table as `requested` does, by the location to sign.
 async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
     table_info: Result<Option<TableInfo>, RequireTableActionError>,
-    table_location: Arc<S3Location>,
-    request_metadata: &RequestMetadata,
+    requested: &UserProvidedTableLocation,
+    deciding: &DecidingRequest<'_>,
     action: CatalogTableAction,
 ) -> Result<TableInfo, AuthZError> {
-    let Some(table_info) = table_info? else {
-        let warehouse_id = warehouse.warehouse().warehouse_id;
-        return Err(
-            AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
-        );
-    };
+    let table_location = Arc::clone(&requested.table_location);
+    let deciding = deciding.on_object_named(requested.descriptor()).step();
+    let decided = async {
+        let Some(table_info) = table_info? else {
+            let warehouse_id = warehouse.warehouse().warehouse_id;
+            return Err(
+                AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
+            );
+        };
 
-    // We also need to check later if the path matches the table location.
-    let requested = TableIdentOrId::from(table_info.requested_ident.clone());
-    let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
-    let table = state
-        .authz
-        .require_table_action(request_metadata, table, action)
-        .await
-        .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()))?;
-    let (_, _, table_info) = table.into_parts();
-    Ok(table_info)
+        // We also need to check later if the path matches the table location.
+        let ident = TableIdentOrId::from(table_info.requested_ident.clone());
+        let table = resolve_found_tabular_in_warehouse(state, warehouse, ident, table_info).await?;
+        let decided = state
+            .authz
+            .require_table_action(&deciding, table, action)
+            .await
+            .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()));
+        let table = decided?;
+        let (_, _, table_info) = table.into_parts();
+        Ok(table_info)
+    }
+    .await;
+    // The engine loaded the table before it asks for signatures, and asks for each file.
+    deciding.is_routine(&CatalogTableAction::GetMetadata);
+    decided
 }
 
 async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -854,19 +970,26 @@ async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore,
     warehouse: &WarehouseDecisionScope,
     gt_info: GenericTabularInfo,
     location: Arc<S3Location>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     action: CatalogGenericTableAction,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let requested = GenericTableIdentOrId::from(gt_info.requested_ident.clone());
-    let generic_table =
-        resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
-    let generic_table = state
-        .authz
-        .require_generic_table_action(request_metadata, generic_table, action)
-        .await
-        .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()))?;
-    let (_, _, gt_info) = generic_table.into_parts();
-    Ok(gt_info)
+    let deciding = deciding.step();
+    let decided = async {
+        let requested = GenericTableIdentOrId::from(gt_info.requested_ident.clone());
+        let generic_table =
+            resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
+        let decided = state
+            .authz
+            .require_generic_table_action(&deciding, generic_table, action)
+            .await
+            .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()));
+        let generic_table = decided?;
+        let (_, _, gt_info) = generic_table.into_parts();
+        Ok(gt_info)
+    }
+    .await;
+    deciding.is_routine(&CatalogGenericTableAction::GetMetadata);
+    decided
 }
 
 /// `refusal` of a tabular found at `location`, answered like no tabular at the location when

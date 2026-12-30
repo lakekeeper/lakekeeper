@@ -1569,7 +1569,7 @@ async fn a_soft_deleted_listing_of_a_hidden_namespace_answers_like_a_missing_one
     let not_found = (404, "NoSuchNamespaceException".to_string());
     assert_eq!(list(NamespaceId::new_random()).await, not_found);
     assert_eq!(list(hidden_id).await, not_found);
-    assert_eq!(listener.settled_counts(2, 2).await, (2, 2));
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
     assert_eq!(
         listener.failure_reasons(),
         vec![

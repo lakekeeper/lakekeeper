@@ -37,7 +37,7 @@ use lakekeeper::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
         },
-        events::{AuthorizationFailureReason, EventListener},
+        events::{Authorization, AuthorizationFailureReason, EventListener},
         storage::{
             S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings, StorageCredential,
             StorageProfile, s3::S3AccessKeyCredential,
@@ -564,11 +564,12 @@ async fn test_sign_generic_table_requires_read_data(pool: PgPool) {
     assert_signed(&response);
 }
 
-/// The signer asks warehouse `Use` for every S3 request, so a refusal there writes no audit
-/// record. It answers like a missing warehouse. The decision on the tabular of an allowed
-/// request is recorded.
+/// A warehouse the caller may not use refuses a signing request and answers like a missing
+/// one. The file a request names is known once its warehouse is, so the refusal of a missing
+/// warehouse is recorded as the request itself. The record of an allowed request leaves out the
+/// warehouse check and the visibility of the table, unless a policy failed in them.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_sign_refused_warehouse_check_writes_no_record(pool: PgPool) {
+async fn test_sign_records_the_warehouse_check_when_it_matters(pool: PgPool) {
     let authz = HidingAuthorizer::new();
     let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
     let base_location =
@@ -578,12 +579,26 @@ async fn test_sign_refused_warehouse_check_writes_no_record(pool: PgPool) {
         .events
         .append(listener.clone() as Arc<dyn EventListener>)
         .await;
+    let warehouse = format!("warehouse:{warehouse_id}");
 
     let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
         .await
         .expect("the caller may use the warehouse and read the generic table");
     assert_signed(&response);
-    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+    authz.fail_policy_in(&format!("{warehouse} Use"));
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect("a policy that failed refuses nothing");
+    assert_signed(&response);
+
+    let tabular_id = generic_table_id(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    authz.fail_policy_in(&format!(
+        "generic_table:{warehouse_id}/{tabular_id} GetMetadata"
+    ));
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect("a policy that failed refuses nothing");
+    assert_signed(&response);
 
     let missing = WarehouseId::new_random();
     let err = sign_warehouse_scoped(&ctx, missing, &base_location, Method::GET)
@@ -591,13 +606,42 @@ async fn test_sign_refused_warehouse_check_writes_no_record(pool: PgPool) {
         .expect_err("a missing warehouse must be refused");
     assert_warehouse_not_found(&err, missing);
 
-    authz.hide(&format!("warehouse:{warehouse_id}"));
+    authz.hide(&warehouse);
     let err = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
         .await
         .expect_err("a warehouse the caller may not use must be refused");
     assert_warehouse_not_found(&err, warehouse_id);
 
-    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+    assert_eq!(listener.settled_counts(3, 2).await, (3, 2));
+    let (succeeded, failed) = listener.recorded_authorizations();
+    let line = |entry: &Authorization| {
+        let kind = entry.entity.entity_type.as_wire().to_string();
+        let action = &entry.action.action_name;
+        let errors = entry.evaluation_errors.len();
+        format!(
+            "{:?} {action} on {kind}: {:?}, {errors} failed",
+            entry.purpose, entry.allowed
+        )
+    };
+    let lines = |records: Vec<Vec<Authorization>>| -> Vec<Vec<String>> {
+        let record = |entries: &Vec<Authorization>| entries.iter().map(line).collect();
+        records.iter().map(record).collect()
+    };
+    let read = "Requested read_data on generic-table: Some(true), 0 failed";
+    let see = "Required get_metadata on generic-table: Some(true), 1 failed";
+    let used = "Required use on warehouse: Some(true), 1 failed";
+    assert_eq!(
+        lines(succeeded),
+        [vec![read], vec![read, used], vec![read, used, see]]
+    );
+    let refused = "Requested use on warehouse: Some(false), 0 failed";
+    assert_eq!(
+        lines(failed),
+        [
+            [refused],
+            ["Required use on warehouse: Some(false), 1 failed"]
+        ]
+    );
 }
 
 /// Bulk deletes reach the signer as `POST /{bucket}?delete` rather than as `DELETE`,

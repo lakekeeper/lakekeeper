@@ -4,16 +4,15 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::service::authz::{ActingPrincipal, tabular::decide_actions_on_scope};
 use crate::{
     WarehouseId,
-    api::RequestMetadata,
     service::{
         AuthZGenericTableInfo, CatalogBackendError, GenericTableIdentOrId, GenericTabularInfo,
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
         SerializationError, TabularNotFound, UnexpectedTabularInResponse,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AskedAction, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
-            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            DecidingRequest, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             load_chain::decide_load_chain,
             tabular::{
                 GenericTableKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
@@ -264,13 +263,19 @@ pub trait AuthZGenericTableOps: Authorizer {
     /// Decides a load of a generic table through `chain`: the generic table's scope, and the
     /// storage permissions its read and write decisions give. The first refused view of the
     /// chain answers "view not found"; a missing entry, or a generic table the principal
-    /// cannot see, answers "not found".
+    /// cannot see, answers "not found". `requested` is the action the request asks for, as for
+    /// the load of a table.
     async fn require_generic_table_load(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         chain: AwaitingAuthorization<LoadChain>,
+        requested: CatalogGenericTableAction,
     ) -> Result<(GenericTableDecisionScope, Option<StoragePermissions>), AuthZError> {
-        decide_load_chain::<GenericTableKind, Self, GenericTabularInfo>(self, metadata, chain).await
+        let requested = requested.into();
+        decide_load_chain::<GenericTableKind, Self, GenericTabularInfo>(
+            self, deciding, chain, requested,
+        )
+        .await
     }
 
     /// Decides, for the caller, `action` on each of `generic_tables`, all of them in the
@@ -279,10 +284,10 @@ pub trait AuthZGenericTableOps: Authorizer {
     /// there, is refused.
     async fn are_allowed_generic_table_actions_in_batch<T: AuthZGenericTableInfo>(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
         generic_tables: &[T],
-        action: impl Into<Self::GenericTableAction> + Send,
+        action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let generic_tables: Vec<_> = generic_tables
@@ -291,7 +296,7 @@ pub trait AuthZGenericTableOps: Authorizer {
             .collect();
         are_allowed_actions_in_batch::<GenericTableKind, Self, T>(
             self,
-            metadata,
+            deciding,
             batch,
             &generic_tables,
         )
@@ -303,13 +308,13 @@ pub trait AuthZGenericTableOps: Authorizer {
     /// see it. A refusal names the generic table as the request named it.
     async fn require_generic_table_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         generic_table: AwaitingAuthorization<GenericTableDecisionScope>,
-        action: impl Into<Self::GenericTableAction> + Send,
+        action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<GenericTableDecisionScope, RequireGenericTableActionError> {
         require_actions_on_tabular::<GenericTableKind, Self, GenericTabularInfo>(
             self,
-            metadata,
+            deciding,
             generic_table,
             &[action.into()],
         )
@@ -320,18 +325,18 @@ pub trait AuthZGenericTableOps: Authorizer {
     /// `None`, and requires none of them.
     async fn are_allowed_generic_table_actions_arr<
         const N: usize,
-        A: Into<Self::GenericTableAction> + Send,
+        A: Into<AskedAction<Self::GenericTableAction>> + Send,
     >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         generic_table: &GenericTableDecisionScope,
         actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
         let actions = actions.map(Into::into);
-        are_allowed_actions_on_scope_arr::<GenericTableKind, Self, GenericTabularInfo, _, N>(
+        are_allowed_actions_on_scope_arr::<GenericTableKind, Self, GenericTabularInfo, N>(
             self,
-            metadata,
+            deciding,
             generic_table,
             for_user,
             actions,
@@ -345,19 +350,19 @@ pub trait AuthZGenericTableOps: Authorizer {
     /// user.
     #[cfg(feature = "test-utils")]
     async fn are_allowed_generic_table_actions_for_tests<
-        A: Into<Self::GenericTableAction> + Clone + Send + Sync,
+        A: Into<AskedAction<Self::GenericTableAction>> + Clone + Send + Sync,
     >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         principal: &ActingPrincipal,
         generic_table: &GenericTableDecisionScope,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<Self::GenericTableAction> =
+        let actions: Vec<AskedAction<Self::GenericTableAction>> =
             actions.iter().cloned().map(Into::into).collect();
-        decide_actions_on_scope::<GenericTableKind, Self, GenericTabularInfo, _>(
+        decide_actions_on_scope::<GenericTableKind, Self, GenericTabularInfo>(
             self,
-            metadata,
+            deciding,
             generic_table,
             principal,
             &actions,

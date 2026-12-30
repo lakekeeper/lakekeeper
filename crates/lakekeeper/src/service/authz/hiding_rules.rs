@@ -11,12 +11,14 @@
 //!    `cannot_see_resource` or `action_forbidden`.
 //!
 //! A decision method asks whether the caller can see an object in the same call as its
-//! actions, in the order of [`require_asks`], and turns the decisions into an
+//! actions, as [`RequiredActions`] orders them, and turns the decisions into an
 //! [`ObjectAccessOutcome`] with [`conclude_require`], for rules 1 and 2. It turns the outcome
-//! into its kind's error for rule 4. [`apply_hiding_rules`] holds rule 3. [`decided_together`]
+//! into its kind's error for rule 4. [`apply_hiding_rules`] holds rule 3. [`both_allowed`]
 //! holds it for two objects decided at the same time; there, an error that decides nothing,
 //! such as an authorizer that could not answer, answers before both.
 
+#[cfg(doc)]
+use super::{both_allowed, guard::RequiredActions};
 use crate::service::events::{AuthorizationFailureReason, AuthorizationFailureSource};
 
 /// What a decision concluded for one object.
@@ -31,6 +33,17 @@ pub(super) enum ObjectAccessOutcome<A> {
     Forbidden(A),
 }
 
+impl<A> ObjectAccessOutcome<A> {
+    /// The same outcome, with the refused action given by `f`.
+    pub(super) fn map<B>(self, f: impl FnOnce(A) -> B) -> ObjectAccessOutcome<B> {
+        match self {
+            Self::Allowed => ObjectAccessOutcome::Allowed,
+            Self::Hidden => ObjectAccessOutcome::Hidden,
+            Self::Forbidden(action) => ObjectAccessOutcome::Forbidden(f(action)),
+        }
+    }
+}
+
 /// Tells whether an action on a warehouse, namespace, table, view or generic table reads the
 /// grants on its object.
 pub trait ReadsGrants {
@@ -39,17 +52,8 @@ pub trait ReadsGrants {
     fn reads_grants(&self) -> bool;
 }
 
-/// The actions a `require` asks, in this order: `can_see`, then each of `actions` that is
-/// not `can_see`.
-pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> Vec<A> {
-    std::iter::once(can_see)
-        .chain(actions.iter().filter(|action| *action != can_see))
-        .cloned()
-        .collect()
-}
-
 /// The outcome of a `require` for one object that was found, from each action it asked
-/// with its decision, in the order of [`require_asks`]: the first decides whether the
+/// with its decision, "can see" first: that one decides whether the
 /// caller can see the object.
 ///
 /// The actions that read the object's grants also make the object visible: reading who
@@ -57,7 +61,7 @@ pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> 
 /// manages only grants could write grants but never read them back. [`ReadsGrants`] tells
 /// those actions. They stand in for the first decision only if the caller did not require the
 /// can-see action itself: `can_see_is_required` tells whether it did, because
-/// [`require_asks`] asks that action once.
+/// [`RequiredActions`] asks that action once.
 pub(super) fn conclude_require<A: ReadsGrants>(
     decided: impl IntoIterator<Item = (A, bool)>,
     can_see_is_required: bool,
@@ -85,22 +89,15 @@ pub(super) enum Refusal<E> {
     Forbids(E),
 }
 
-impl<E: AuthorizationFailureSource> Refusal<E> {
-    /// The refusal that `error` states, or `error` itself if it decides nothing, such as an
-    /// authorizer that could not answer.
-    pub(super) fn of(error: E) -> Result<Self, E> {
-        match error.to_failure_reason() {
-            AuthorizationFailureReason::ResourceNotFound
-            | AuthorizationFailureReason::CannotSeeResource => Ok(Self::Hides(error)),
-            AuthorizationFailureReason::ActionForbidden => Ok(Self::Forbids(error)),
-            AuthorizationFailureReason::InternalAuthorizationError
-            | AuthorizationFailureReason::InternalCatalogError
-            | AuthorizationFailureReason::InvalidRequestData => Err(error),
+impl<E> Refusal<E> {
+    /// The same refusal, answered by `f` of its error.
+    pub(super) fn map<F>(self, f: impl FnOnce(E) -> F) -> Refusal<F> {
+        match self {
+            Self::Hides(error) => Refusal::Hides(f(error)),
+            Self::Forbids(error) => Refusal::Forbids(f(error)),
         }
     }
-}
 
-impl<E> Refusal<E> {
     /// The error that answers for this refusal.
     fn into_error(self) -> E {
         match self {
@@ -109,21 +106,20 @@ impl<E> Refusal<E> {
     }
 }
 
-/// The results of two objects a request decided at the same time, given in request order, or
-/// the error that answers for them: an error that decides nothing first, such as an
-/// authorizer that could not answer, then an object that is missing or hidden, then a
-/// refusal. Within each kind, `first` answers before `second`.
-pub(crate) fn decided_together<T, U, E: AuthorizationFailureSource>(
-    first: Result<T, E>,
-    second: Result<U, E>,
-) -> Result<(T, U), E> {
-    match (first, second) {
-        (Ok(first), Ok(second)) => Ok((first, second)),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
-        (Err(first), Err(second)) => {
-            Err(answering_refusal(Refusal::of(first)?, Refusal::of(second)?).into_error())
-        }
-    }
+/// Whether `second` answers for two objects that a request decided at the same time and that
+/// both failed, given in request order: an error that decides nothing first, such as an
+/// authorizer that could not answer, then an object that is missing or hidden, then a refusal.
+/// Within each kind, `first` answers before `second`.
+pub(super) fn second_answers<E: AuthorizationFailureSource>(first: &E, second: &E) -> bool {
+    let rank = |error: &E| match error.to_failure_reason() {
+        AuthorizationFailureReason::InternalAuthorizationError
+        | AuthorizationFailureReason::InternalCatalogError
+        | AuthorizationFailureReason::InvalidRequestData => 0,
+        AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource => 1,
+        AuthorizationFailureReason::ActionForbidden => 2,
+    };
+    rank(second) < rank(first)
 }
 
 /// Of two refusals in request order, the one that answers: `second` if it hides its object
@@ -150,15 +146,10 @@ mod tests {
     use ObjectAccessOutcome::{Allowed, Forbidden, Hidden};
 
     use super::*;
-
-    #[test]
-    fn test_require_asks_can_see_first_and_once() {
-        assert_eq!(
-            require_asks(&"see", &["drop", "see", "rename"]),
-            ["see", "drop", "rename"]
-        );
-        assert_eq!(require_asks(&"see", &[]), ["see"]);
-    }
+    use crate::{
+        request_metadata::RequestMetadata,
+        service::authz::{DecidingRequest, both_allowed},
+    };
 
     #[test]
     fn test_require_hides_what_the_caller_cannot_see() {
@@ -312,7 +303,9 @@ mod tests {
         ];
         for (first, second, expected) in cases {
             let case = format!("{first:?}, {second:?}");
-            let answered = decided_together(first, second)
+            let metadata = RequestMetadata::new_unauthenticated();
+            let steps = DecidingRequest::unrecorded(&metadata).steps();
+            let answered = both_allowed(&steps, first, second)
                 .err()
                 .map(|Answer(name, _)| name);
             assert_eq!(answered, expected, "{case}");

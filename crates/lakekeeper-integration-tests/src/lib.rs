@@ -275,6 +275,13 @@ impl CapturingAuthzListener {
         (events.succeeded.len(), events.failed.len())
     }
 
+    /// Forgets the records so far.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    pub fn clear(&self) {
+        *self.events.lock().unwrap() = CapturedAuthzEvents::default();
+    }
+
     /// Both counts, after letting the dispatch settle.
     ///
     /// Events are dispatched from a spawned task, so wait until each count has
@@ -365,6 +372,31 @@ impl CapturingAuthzListener {
                 .failed
                 .iter()
                 .map(|e| recorded(&e.authorizations))
+                .collect(),
+        )
+    }
+
+    /// The entries of each succeeded and each failed record, in order.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn recorded_authorizations(
+        &self,
+    ) -> (
+        Vec<Vec<lakekeeper::service::events::Authorization>>,
+        Vec<Vec<lakekeeper::service::events::Authorization>>,
+    ) {
+        let events = self.events.lock().unwrap();
+        (
+            events
+                .succeeded
+                .iter()
+                .map(|e| e.authorizations.to_vec())
+                .collect(),
+            events
+                .failed
+                .iter()
+                .map(|e| e.authorizations.to_vec())
                 .collect(),
         )
     }

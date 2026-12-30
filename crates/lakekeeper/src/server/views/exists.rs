@@ -32,13 +32,13 @@ pub async fn view_exists<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
     let authz_result = super::require_view_by_name(
         &state.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         warehouse_id,
         &view,
         event_ctx.action().clone(),
     )
     .await;
-    event_ctx.record_authorization_result(authz_result)?;
+    event_ctx.record_decided(authz_result)?;
 
     Ok(())
 }

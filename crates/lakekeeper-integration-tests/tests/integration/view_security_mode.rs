@@ -320,7 +320,10 @@ async fn setting_the_owner_asks_the_principal_and_the_owner(pool: PgPool) {
             vec![
                 vec![decision("change_security_mode", None, true)],
                 vec![decision("change_security_mode", Some("alice"), true)],
-                vec![decision("commit", None, true)],
+                vec![
+                    decision("commit", None, true),
+                    decision("get_metadata", None, true),
+                ],
             ],
             vec![]
         )
@@ -378,7 +381,10 @@ async fn setting_an_owner_without_the_permission_is_refused(pool: PgPool) {
         (
             vec![
                 vec![decision("change_security_mode", None, true)],
-                vec![decision("commit", None, true)],
+                vec![
+                    decision("commit", None, true),
+                    decision("get_metadata", None, true),
+                ],
             ],
             vec![vec![decision("change_security_mode", Some("alice"), false)]]
         )

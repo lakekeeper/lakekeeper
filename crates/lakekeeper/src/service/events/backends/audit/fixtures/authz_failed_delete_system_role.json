@@ -1,0 +1,73 @@
+{
+  "event_source": "audit",
+  "audit_format": "2.0",
+  "record_type": "authorization",
+  "emitters": {
+    "lakekeeper": "2.0"
+  },
+  "event_id": "019b76da-a800-7000-8000-000000000000",
+  "request_id": "019684ff-0000-7000-8000-000000000005",
+  "time": "2026-01-01T00:00:00.000000Z",
+  "actions": [
+    {
+      "action_name": "delete",
+      "force": false
+    }
+  ],
+  "entities": [
+    {
+      "entity_type": "role",
+      "role_id": "019684ff-0000-7000-8000-000000000007"
+    }
+  ],
+  "actor": {
+    "actor_type": "principal",
+    "principal": "oidc~alice"
+  },
+  "privilege_source": "authorizer",
+  "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
+  "authorizations": [
+    {
+      "purpose": "requested",
+      "action": {
+        "action_name": "delete",
+        "force": false
+      },
+      "entity": {
+        "entity_type": "role",
+        "role_id": "019684ff-0000-7000-8000-000000000007"
+      },
+      "allowed": true,
+      "determined_by": [],
+      "evaluation_errors": []
+    },
+    {
+      "purpose": "required",
+      "action": {
+        "action_name": "delete",
+        "force": false
+      },
+      "entity": {
+        "entity_type": "role",
+        "role_id": "019684ff-0000-7000-8000-000000000007"
+      },
+      "allowed": false,
+      "determined_by": [
+        {
+          "type": "catalog-rule",
+          "rule": "SystemRoleImmutable"
+        }
+      ],
+      "evaluation_errors": []
+    }
+  ],
+  "decision": "denied",
+  "failure_reason": "action_forbidden",
+  "error": {
+    "type": "SystemRoleImmutable",
+    "code": 400,
+    "message": "Cannot modify or delete a catalog-managed system role. System roles are seeded by the catalog and are immutable through the role-management API.",
+    "stack": [],
+    "error_id": "019684ff-0000-7000-8000-000000000006"
+  }
+}

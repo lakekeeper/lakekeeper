@@ -30,12 +30,16 @@ use crate::{
 };
 
 mod access_check;
-pub use access_check::{ActingPrincipal, DecisionConsistency};
+pub(crate) use access_check::is_another_principal;
+pub use access_check::{ActingPrincipal, AuthorizerQuestion, DecisionConsistency};
 mod batch_check;
+pub(crate) use batch_check::{CheckAnswers, ChecksToAnswer, answer_checks, view_commit};
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
 };
-pub(crate) use batch_check::{answer_checks, view_commit};
+mod decision_log;
+pub use decision_log::{AskedAction, DecidingRequest, DecisionLog, DecisionRole};
+pub(crate) use decision_log::{ListedPage, LoggedDecision, entry};
 mod decision;
 pub use decision::*;
 mod error;
@@ -43,12 +47,13 @@ pub mod implementations;
 pub use error::*;
 mod grant;
 pub use grant::*;
+mod guard;
+pub(crate) use guard::{behind_gate, both_allowed, single_answer};
 mod hiding_rules;
 pub use hiding_rules::ReadsGrants;
-pub(crate) use hiding_rules::decided_together;
 mod instance_admin;
 mod introspection;
-pub(crate) use introspection::allowed_actions;
+pub(crate) use introspection::{Introspection, allowed_actions, as_response};
 mod load_chain;
 mod tabular;
 pub use instance_admin::*;
@@ -313,7 +318,7 @@ display_as_log_string!(
     CatalogTagAction,
 );
 
-#[derive(Clone, Debug, typed_builder::TypedBuilder)]
+#[derive(Clone, Debug, PartialEq, Eq, typed_builder::TypedBuilder)]
 #[builder(mutators(
     /// Add one context key, holding its value.
     #[allow(unreachable_pub)]
@@ -2724,10 +2729,17 @@ pub enum ApiRoleProviders {
 /// For metadata passed into all methods except `check_actor`, the `actor()` in `RequestMetadata`
 /// has been validate with `check_actor` beforehand during the auth middleware step.
 ///
-/// If the `for_user` argument to `is_allowed_x_action` methods is `Some`, then the request user
-/// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
-/// Authorizers must return the error `CannotInspectPermissions` if the request user is not authorized to know about the permissions
-/// of `for_user`.
+/// # Questions about another principal
+///
+/// The `are_allowed_x_actions_impl` methods and [`Self::are_allowed_grants_impl`] answer a list
+/// of [`AuthorizerQuestion`]s, one decision per question, in order. An
+/// [`AuthorizerQuestion::Action`] is decided for `for_user`, or for the caller if `None`. When a
+/// caller asks about another principal, Lakekeeper also asks
+/// [`AuthorizerQuestion::InspectPermissions`] for each object: may the *caller* know what that
+/// principal may do there? It comes first in the list, and it is always decided for the caller.
+/// Lakekeeper refuses the request if the answer is no, and records the decision. An authorizer
+/// that decides it first may then skip the other questions of the call and answer them with
+/// [`AuthorizationDecision::deny`]: Lakekeeper reads none of them.
 ///
 /// # Single vs batch checks
 ///
@@ -2831,7 +2843,7 @@ where
         principal: &UserId,
         assumed_role: &Role,
         request_metadata: &RequestMetadata,
-    ) -> Result<bool, AuthzBackendErrorOrBadRequest>;
+    ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest>;
 
     /// Check if this server can be bootstrapped by the provided user.
     async fn can_bootstrap(&self, metadata: &RequestMetadata) -> Result<()>;
@@ -2861,9 +2873,12 @@ where
         metadata: &RequestMetadata,
         projects: &[&ArcProjectId],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        let batch: Vec<(&ArcProjectId, Self::ProjectAction)> = projects
+        let batch: Vec<(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)> = projects
             .iter()
-            .map(|project_id| (*project_id, CatalogProjectAction::IncludeInList.into()))
+            .map(|project_id| {
+                let include = CatalogProjectAction::IncludeInList.into();
+                (*project_id, AuthorizerQuestion::Action(include))
+            })
             .collect();
         self.are_allowed_project_actions_impl(metadata, None, &batch)
             .await
@@ -2879,42 +2894,45 @@ where
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        users_with_actions: &[(&UserId, Self::UserAction)],
+        users_with_actions: &[(&UserId, AuthorizerQuestion<Self::UserAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_role_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        roles_with_actions: &[(&Role, Self::RoleAction)],
+        roles_with_actions: &[(&Role, AuthorizerQuestion<Self::RoleAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_tag_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        tags_with_actions: &[(&TagDefinition, Self::TagAction)],
+        tags_with_actions: &[(&TagDefinition, AuthorizerQuestion<Self::TagAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_server_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        actions: &[Self::ServerAction],
+        actions: &[AuthorizerQuestion<Self::ServerAction>],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_project_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
+        projects_with_actions: &[(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_warehouse_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        warehouses_with_actions: &[(
+            &ResolvedWarehouse,
+            AuthorizerQuestion<Self::WarehouseAction>,
+        )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
@@ -2924,16 +2942,18 @@ where
         for_user: Option<&UserOrRole>,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        actions: &[(
+            &impl AuthZNamespaceInfo,
+            AuthorizerQuestion<Self::NamespaceAction>,
+        )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     /// Decides each of `actions` on its table for `principal`, one decision per action, in
     /// order. An authorizer may decide them in batches.
     ///
-    /// For a principal other than the caller, the authorizer returns
-    /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
-    /// unless [`ActingPrincipal::is_delegated_execution`] is set.
+    /// For the owner of a DEFINER view ([`ActingPrincipal::is_delegated_execution`]) the
+    /// questions hold no [`AuthorizerQuestion::InspectPermissions`].
     ///
     /// [`ActingPrincipal::consistency`] says which writes the decisions must see. For
     /// [`DecisionConsistency::ReadYourWrites`], an authorizer whose reads can lag behind its
@@ -2941,8 +2961,8 @@ where
     /// such as [`Self::create_table`].
     ///
     /// # Errors
-    /// `CannotInspectPermissions` as above, or an error of the authorizer.
-    async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
+    /// An error of the authorizer.
+    async fn are_allowed_table_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2950,14 +2970,14 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, AuthorizerQuestion<Self::TableAction>>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     /// Decides each of `actions` on its view for `principal`, as
     /// [`Self::are_allowed_table_actions_impl`] does for tables.
-    async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
+    async fn are_allowed_view_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2965,16 +2985,14 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, AuthorizerQuestion<Self::ViewAction>>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     /// Decides each of `actions` on its generic table for `principal`, as
     /// [`Self::are_allowed_table_actions_impl`] does for tables.
-    async fn are_allowed_generic_table_actions_impl<
-        A: Into<Self::GenericTableAction> + Send + Clone + Sync,
-    >(
+    async fn are_allowed_generic_table_actions_impl(
         &self,
         metadata: &RequestMetadata,
         principal: &ActingPrincipal,
@@ -2982,7 +3000,11 @@ where
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<
+                '_,
+                impl AuthZGenericTableInfo,
+                AuthorizerQuestion<Self::GenericTableAction>,
+            >,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
@@ -3116,11 +3138,9 @@ where
         })
     }
 
-    /// **The implementation gates `for_user`.** Answering for another principal discloses
-    /// that principal's access, so return `CannotInspectPermissions` when the actor may
-    /// not inspect `for_user`'s permissions on `target`, as the `are_allowed_*_actions`
-    /// methods do. No caller checks it beforehand. An answer that does not depend on
-    /// `for_user`, such as denying everything, discloses nothing and needs no gate.
+    /// Whether the principal of the call may grant each privilege on `target`. A question about
+    /// another principal comes with [`AuthorizerQuestion::InspectPermissions`] for `target`, as
+    /// for the `are_allowed_*_actions_impl` methods.
     ///
     /// Deliberately *not* required to mask an invisible resource. Authority to grant is
     /// independent of authority to see — a security administrator may manage a
@@ -3129,7 +3149,7 @@ where
     ///
     /// Each check names a privilege and, where the caller knows them, the grantee it is
     /// destined for and which way it would move. Whether either changes the answer is the
-    /// authorizer's business; either way, return one decision per check, in order.
+    /// authorizer's business; either way, return one decision per question, in order.
     ///
     /// `target` carries the resource's resolved ancestry, not just its id, so an authorizer
     /// that resolves inheritance itself can place the resource in its hierarchy — see
@@ -3145,7 +3165,7 @@ where
         _metadata: &RequestMetadata,
         _for_user: Option<&UserOrRole>,
         _target: &GrantTarget<'_>,
-        checks: &[GrantAuthorityCheck<'_>],
+        checks: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
         _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::deny(); checks.len()])
@@ -3447,7 +3467,7 @@ pub mod tests {
         let alice = UserOrRole::User(UserId::new_unchecked("oidc", "alice"));
         let decisions = authz
             .are_allowed_grants(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 RequestedGrantTarget::Server,
                 &[
@@ -4749,6 +4769,10 @@ pub mod tests {
         /// The table property that denies every check on a table that has it. See
         /// [`Self::deny_when_table_property`].
         deny_when_table_property: Arc<RwLock<Option<String>>>,
+        /// Whether each decision names a policy. See [`Self::name_policies`].
+        names_policies: Arc<std::sync::atomic::AtomicBool>,
+        /// The questions a policy fails in. See [`Self::fail_policy_in`].
+        failing_policies: Arc<RwLock<HashSet<String>>>,
         /// Every `create_table` and `delete_table` hook call. See [`Self::table_hooks`].
         table_hooks: Arc<std::sync::Mutex<Vec<TableHook>>>,
     }
@@ -4846,6 +4870,8 @@ pub mod tests {
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
                 deny_when_table_property: Arc::default(),
+                names_policies: Arc::default(),
+                failing_policies: Arc::default(),
                 table_hooks: Arc::default(),
             }
         }
@@ -4865,6 +4891,72 @@ pub mod tests {
         /// Panics if the internal `RwLock` is poisoned.
         pub fn deny_when_table_property(&self, key: &str) {
             *self.deny_when_table_property.write().unwrap() = Some(key.to_string());
+        }
+
+        /// Name a policy of its own in each decision on a warehouse or an object below it, so a
+        /// test can tell which decision an audit entry shows. The policy's id is the question,
+        /// `<object>:<id> <Action>`. An allowed action names a `permit`, a blocked one a
+        /// `forbid`. A hidden object names none: the caller has no right on it.
+        pub fn name_policies(&self, on: bool) {
+            self.names_policies
+                .store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Report a `forbid` policy that failed in the decision on `question`, named as
+        /// [`Self::name_policies`] names it.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn fail_policy_in(&self, question: &str) {
+            self.failing_policies
+                .write()
+                .unwrap()
+                .insert(question.to_string());
+        }
+
+        /// Adds the policies of [`Self::name_policies`] and [`Self::fail_policy_in`] to
+        /// `decisions`, each on the object and action (in its `Debug` form) given with it.
+        fn with_policies(
+            &self,
+            decisions: Vec<AuthorizationDecision>,
+            questions: impl IntoIterator<Item = (String, String)>,
+        ) -> Vec<AuthorizationDecision> {
+            let names_policies = self
+                .names_policies
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let failing = self.failing_policies.read().unwrap();
+            decisions
+                .into_iter()
+                .zip(questions)
+                .map(|(mut decision, (object, action))| {
+                    let kind = object.split(':').next().unwrap_or_default();
+                    let is_blocked = self.action_is_blocked(&format!("{kind}:{action}"));
+                    let name = action.split([' ', '(']).next().unwrap_or_default();
+                    let question = format!("{object} {name}");
+                    if names_policies && (decision.allowed || is_blocked) {
+                        decision.determined_by.push(DeterminingFactor::Policy {
+                            policy_id: question.clone(),
+                            name: None,
+                            effect: if decision.allowed {
+                                PolicyEffect::Permit
+                            } else {
+                                PolicyEffect::Forbid
+                            },
+                            source: None,
+                        });
+                    }
+                    if failing.contains(&question) {
+                        decision.evaluation_errors.push(PolicyEvaluationError {
+                            policy_id: question,
+                            name: None,
+                            effect: PolicyEffect::Forbid,
+                            source: None,
+                            kind: PolicyEvaluationErrorKind::Other,
+                        });
+                    }
+                    decision
+                })
+                .collect()
         }
 
         /// Fail every table batch with a backend error (503); view and generic-table
@@ -5134,18 +5226,18 @@ pub mod tests {
                 || self.blocked_actions_exact.read().unwrap().contains(action)
         }
 
-        /// Answering for another principal discloses that principal's access, so the
-        /// [`Authorizer`] trait requires a gate. Blocking `<kind>:ReadGrants` closes it,
-        /// keyed like the action checks.
-        fn require_inspect_permissions(
-            &self,
-            kind: &str,
-            for_other_principal: bool,
-        ) -> Result<(), IsAllowedActionError> {
-            if for_other_principal && self.action_is_blocked(&format!("{kind}:ReadGrants")) {
-                return Err(CannotInspectPermissions::new(&kind).into());
+        /// Whether the caller may know what another principal may do on objects of `kind`: no
+        /// if `{kind}:ReadGrants` is blocked.
+        fn may_inspect_permissions(&self, kind: &str) -> bool {
+            !self.action_is_blocked(&format!("{kind}:ReadGrants"))
+        }
+
+        /// The name of the action that blocks `question`, for [`Self::block_action`].
+        fn blocked_by<A: std::fmt::Debug>(question: &AuthorizerQuestion<A>) -> String {
+            match question {
+                AuthorizerQuestion::InspectPermissions => "ReadGrants".to_string(),
+                AuthorizerQuestion::Action(action) => format!("{action:?}"),
             }
-            Ok(())
         }
 
         /// # Panics
@@ -5262,9 +5354,9 @@ pub mod tests {
         async fn are_allowed_grants_impl(
             &self,
             _metadata: &RequestMetadata,
-            for_user: Option<&UserOrRole>,
+            _for_user: Option<&UserOrRole>,
             target: &GrantTarget<'_>,
-            checks: &[GrantAuthorityCheck<'_>],
+            questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
             _tags: &TagsOfRequestedObjects,
         ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let level = match target.resource_type() {
@@ -5277,17 +5369,17 @@ pub mod tests {
                 ResourceType::GenericTable => "generic_table",
                 ResourceType::Tag => "tag",
             };
-            self.require_inspect_permissions(level, for_user.is_some())?;
             // Authority per direction, so a test can hold revoke authority alone and
             // watch the grant side of a diff be refused.
-            Ok(checks
+            Ok(questions
                 .iter()
-                .map(|check| {
-                    if self.grant_ops.contains(&check.op) {
-                        AuthorizationDecision::allow()
-                    } else {
-                        AuthorizationDecision::deny()
-                    }
+                .map(|question| {
+                    AuthorizationDecision::from(match question {
+                        AuthorizerQuestion::InspectPermissions => {
+                            self.may_inspect_permissions(level)
+                        }
+                        AuthorizerQuestion::Action(check) => self.grant_ops.contains(&check.op),
+                    })
                 })
                 .collect())
         }
@@ -5308,7 +5400,7 @@ pub mod tests {
             _principal: &UserId,
             _assumed_role: &Role,
             request_metadata: &RequestMetadata,
-        ) -> Result<bool, AuthzBackendErrorOrBadRequest> {
+        ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest> {
             let admission_roles = request_metadata.admission_roles().map(|roles| {
                 let mut roles: Vec<String> = roles.iter().map(ToString::to_string).collect();
                 roles.sort();
@@ -5318,7 +5410,7 @@ pub mod tests {
                 .lock()
                 .unwrap()
                 .push(admission_roles);
-            Ok(true)
+            Ok(AuthorizationDecision::allow())
         }
 
         /// Refused when `server:Bootstrap` is blocked.
@@ -5360,7 +5452,7 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            users_with_actions: &[(&UserId, Self::UserAction)],
+            users_with_actions: &[(&UserId, AuthorizerQuestion<Self::UserAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             Ok(vec![
                 AuthorizationDecision::allow();
@@ -5372,11 +5464,14 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            roles_with_actions: &[(&Role, Self::RoleAction)],
+            roles_with_actions: &[(&Role, AuthorizerQuestion<Self::RoleAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let results: Vec<bool> = roles_with_actions
                 .iter()
-                .map(|(role, action)| {
+                .map(|(role, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("role");
+                    };
                     if self.action_is_blocked(format!("role:{action:?}").as_str()) {
                         return false;
                     }
@@ -5393,11 +5488,14 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            tags_with_actions: &[(&TagDefinition, Self::TagAction)],
+            tags_with_actions: &[(&TagDefinition, AuthorizerQuestion<Self::TagAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let results: Vec<bool> = tags_with_actions
                 .iter()
-                .map(|(tag, action)| {
+                .map(|(tag, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("tag");
+                    };
                     if self.action_is_blocked(format!("tag:{action:?}").as_str()) {
                         return false;
                     }
@@ -5414,16 +5512,15 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            actions: &[Self::ServerAction],
+            actions: &[AuthorizerQuestion<Self::ServerAction>],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             // The server itself is never hidden, so only `block_action` applies here.
             Ok(actions
                 .iter()
-                .map(|action| {
-                    AuthorizationDecision::from(
-                        !self.action_is_blocked(format!("server:{action:?}").as_str()),
-                    )
+                .map(|question| {
+                    let blocked_by = format!("server:{}", Self::blocked_by(question));
+                    AuthorizationDecision::from(!self.action_is_blocked(&blocked_by))
                 })
                 .collect())
         }
@@ -5432,12 +5529,15 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
+            projects_with_actions: &[(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             let results: Vec<bool> = projects_with_actions
                 .iter()
-                .map(|(project_id, action)| {
+                .map(|(project_id, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("project");
+                    };
                     if self.action_is_blocked(format!("project:{action:?}").as_str()) {
                         return false;
                     }
@@ -5454,18 +5554,23 @@ pub mod tests {
             &self,
             metadata: &RequestMetadata,
             for_user: Option<&UserOrRole>,
-            warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+            warehouses_with_actions: &[(
+                &ResolvedWarehouse,
+                AuthorizerQuestion<Self::WarehouseAction>,
+            )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
-            self.require_inspect_permissions("warehouse", for_user.is_some())?;
             // `None` means the caller, whose per-user hiding still applies.
             let subject = for_user
                 .cloned()
                 .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = warehouses_with_actions
                 .iter()
-                .map(|(warehouse, action)| {
+                .map(|(warehouse, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("warehouse");
+                    };
                     if self.action_is_blocked(format!("warehouse:{action:?}").as_str()) {
                         return false;
                     }
@@ -5478,9 +5583,23 @@ pub mod tests {
                 tags,
                 warehouses_with_actions
                     .iter()
-                    .map(|(warehouse, _)| vec![TagTarget::Warehouse(warehouse.warehouse_id)]),
+                    .map(|(warehouse, question)| match question {
+                        AuthorizerQuestion::InspectPermissions => Vec::new(),
+                        AuthorizerQuestion::Action(_) => {
+                            vec![TagTarget::Warehouse(warehouse.warehouse_id)]
+                        }
+                    }),
             )?;
-            Ok(Self::unless_denied(results, denied))
+            let decisions = Self::unless_denied(results, denied);
+            Ok(self.with_policies(
+                decisions,
+                warehouses_with_actions.iter().map(|(warehouse, question)| {
+                    (
+                        format!("warehouse:{}", warehouse.warehouse_id),
+                        Self::blocked_by(question),
+                    )
+                }),
+            ))
         }
 
         async fn are_allowed_namespace_actions_impl(
@@ -5489,18 +5608,23 @@ pub mod tests {
             for_user: Option<&UserOrRole>,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-            actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+            actions: &[(
+                &impl AuthZNamespaceInfo,
+                AuthorizerQuestion<Self::NamespaceAction>,
+            )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
-            self.require_inspect_permissions("namespace", for_user.is_some())?;
             // `None` means the caller, whose per-user hiding still applies.
             let subject = for_user
                 .cloned()
                 .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = actions
                 .iter()
-                .map(|(namespace, action)| {
+                .map(|(namespace, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("namespace");
+                    };
                     if self.action_is_blocked(format!("namespace:{action:?}").as_str()) {
                         return false;
                     }
@@ -5511,16 +5635,26 @@ pub mod tests {
                 .collect();
             let denied = self.denied_by_tags(
                 tags,
-                actions.iter().map(|(namespace, _)| {
-                    namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
+                actions.iter().map(|(namespace, question)| match question {
+                    AuthorizerQuestion::InspectPermissions => Vec::new(),
+                    AuthorizerQuestion::Action(_) => {
+                        namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
+                    }
                 }),
             )?;
-            Ok(Self::unless_denied(results, denied))
+            let decisions = Self::unless_denied(results, denied);
+            Ok(self.with_policies(
+                decisions,
+                actions.iter().map(|(namespace, question)| {
+                    (
+                        format!("namespace:{}", namespace.namespace().namespace_id),
+                        Self::blocked_by(question),
+                    )
+                }),
+            ))
         }
 
-        async fn are_allowed_table_actions_impl<
-            A: Into<Self::TableAction> + Send + Clone + Sync,
-        >(
+        async fn are_allowed_table_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5528,7 +5662,7 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnTable<'_, impl AuthZTableInfo, A>,
+                ActionOnTable<'_, impl AuthZTableInfo, AuthorizerQuestion<Self::TableAction>>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5537,16 +5671,21 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "table:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.table_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "table:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.table_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
             )?;
@@ -5558,11 +5697,6 @@ pub mod tests {
                     AuthorizationBackendUnavailable::new(InjectedTabularCheckFailure).into(),
                 );
             }
-            // A delegated check runs as the DEFINER owner and needs no inspection.
-            self.require_inspect_permissions(
-                "table",
-                principal.user().is_some() && !principal.is_delegated_execution(),
-            )?;
             // No user means "acting as self" (subject = actor), so per-user hiding for the
             // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5571,7 +5705,9 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    let table_action: CatalogTableAction = action.action.clone().into();
+                    let AuthorizerQuestion::Action(table_action) = &action.action else {
+                        return self.may_inspect_permissions("table");
+                    };
                     if self.action_is_blocked(format!("table:{table_action:?}").as_str())
                         || (matches!(table_action, CatalogTableAction::Commit { .. })
                             && !table_action.is_data_commit()
@@ -5591,6 +5727,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::Table(action.info.table_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
@@ -5600,10 +5739,23 @@ pub mod tests {
                     )
                 }),
             )?;
-            Ok(Self::unless_denied(results, denied))
+            let decisions = Self::unless_denied(results, denied);
+            Ok(self.with_policies(
+                decisions,
+                actions.iter().map(|(_, action)| {
+                    (
+                        format!(
+                            "table:{}/{}",
+                            action.info.warehouse_id(),
+                            action.info.table_id()
+                        ),
+                        Self::blocked_by(&action.action),
+                    )
+                }),
+            ))
         }
 
-        async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
+        async fn are_allowed_view_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5611,7 +5763,7 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnView<'_, impl AuthZViewInfo, A>,
+                ActionOnView<'_, impl AuthZViewInfo, AuthorizerQuestion<Self::ViewAction>>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5620,22 +5772,23 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "view:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.view_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "view:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.view_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
-            )?;
-            self.require_inspect_permissions(
-                "view",
-                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5643,9 +5796,10 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    if self.action_is_blocked(
-                        format!("view:{:?}", action.action.clone().into()).as_str(),
-                    ) {
+                    let AuthorizerQuestion::Action(asked) = &action.action else {
+                        return self.may_inspect_permissions("view");
+                    };
+                    if self.action_is_blocked(&format!("view:{asked:?}")) {
                         return false;
                     }
                     let view_id = action.info.view_id();
@@ -5657,6 +5811,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::View(action.info.view_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
@@ -5666,12 +5823,23 @@ pub mod tests {
                     )
                 }),
             )?;
-            Ok(Self::unless_denied(results, denied))
+            let decisions = Self::unless_denied(results, denied);
+            Ok(self.with_policies(
+                decisions,
+                actions.iter().map(|(_, action)| {
+                    (
+                        format!(
+                            "view:{}/{}",
+                            action.info.warehouse_id(),
+                            action.info.view_id()
+                        ),
+                        Self::blocked_by(&action.action),
+                    )
+                }),
+            ))
         }
 
-        async fn are_allowed_generic_table_actions_impl<
-            A: Into<Self::GenericTableAction> + Send + Clone + Sync,
-        >(
+        async fn are_allowed_generic_table_actions_impl(
             &self,
             metadata: &RequestMetadata,
             principal: &ActingPrincipal,
@@ -5679,7 +5847,11 @@ pub mod tests {
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
+                ActionOnGenericTable<
+                    '_,
+                    impl AuthZGenericTableInfo,
+                    AuthorizerQuestion<Self::GenericTableAction>,
+                >,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5688,22 +5860,23 @@ pub mod tests {
                 metadata,
                 actions
                     .iter()
-                    .map(|(_, action)| RecordedTabularCheck {
-                        object: format!(
-                            "generic_table:{}/{}",
-                            action.info.warehouse_id(),
-                            action.info.generic_table_id()
-                        ),
-                        action: format!("{:?}", action.action.clone().into()),
-                        user: principal.user().cloned(),
-                        is_delegated_execution: principal.is_delegated_execution(),
-                        consistency: principal.consistency(),
+                    .filter_map(|(_, action)| {
+                        let AuthorizerQuestion::Action(asked) = &action.action else {
+                            return None;
+                        };
+                        Some(RecordedTabularCheck {
+                            object: format!(
+                                "generic_table:{}/{}",
+                                action.info.warehouse_id(),
+                                action.info.generic_table_id()
+                            ),
+                            action: format!("{asked:?}"),
+                            user: principal.user().cloned(),
+                            is_delegated_execution: principal.is_delegated_execution(),
+                            consistency: principal.consistency(),
+                        })
                     })
                     .collect(),
-            )?;
-            self.require_inspect_permissions(
-                "generic_table",
-                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
@@ -5711,8 +5884,10 @@ pub mod tests {
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
-                    let converted: Self::GenericTableAction = action.action.clone().into();
-                    if self.action_is_blocked(format!("generic_table:{converted:?}").as_str()) {
+                    let AuthorizerQuestion::Action(asked) = &action.action else {
+                        return self.may_inspect_permissions("generic_table");
+                    };
+                    if self.action_is_blocked(&format!("generic_table:{asked:?}")) {
                         return false;
                     }
                     let gt_id = action.info.generic_table_id();
@@ -5724,6 +5899,9 @@ pub mod tests {
             let denied = self.denied_by_tags(
                 tags,
                 actions.iter().map(|(namespace, action)| {
+                    if matches!(action.action, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     let tabular_id = TabularId::GenericTable(action.info.generic_table_id());
                     tabular_tag_targets(
                         warehouse.warehouse_id,
@@ -5733,7 +5911,20 @@ pub mod tests {
                     )
                 }),
             )?;
-            Ok(Self::unless_denied(results, denied))
+            let decisions = Self::unless_denied(results, denied);
+            Ok(self.with_policies(
+                decisions,
+                actions.iter().map(|(_, action)| {
+                    (
+                        format!(
+                            "generic_table:{}/{}",
+                            action.info.warehouse_id(),
+                            action.info.generic_table_id()
+                        ),
+                        Self::blocked_by(&action.action),
+                    )
+                }),
+            ))
         }
 
         async fn delete_user(&self, _metadata: &RequestMetadata, _user_id: UserId) -> Result<()> {
@@ -5883,7 +6074,7 @@ pub mod tests {
                     // Nothing is hidden, so the action is allowed.
                     assert!(authz
                         .[<is_allowed_ $entity _action>](
-                            &RequestMetadata::new_unauthenticated(),
+                            &DecidingRequest::unrecorded(&RequestMetadata::new_unauthenticated()),
                             None,
                             $($check_arguments),+,
                             $action
@@ -5899,7 +6090,7 @@ pub mod tests {
                     // After blocking the action it must not be allowed anymore.
                     assert!(!authz
                         .[<is_allowed_ $entity _action>](
-                            &RequestMetadata::new_unauthenticated(),
+                            &DecidingRequest::unrecorded(&RequestMetadata::new_unauthenticated()),
                             None,
                             $($check_arguments),+,
                             $action
@@ -5921,7 +6112,7 @@ pub mod tests {
                     let allowed = || async {
                         let [allowed] = authz
                             .[<are_allowed_ $entity _actions_arr>](
-                                &RequestMetadata::new_unauthenticated(),
+                                &DecidingRequest::unrecorded(&RequestMetadata::new_unauthenticated()),
                                 None,
                                 &scope,
                                 [$action],
@@ -6089,7 +6280,12 @@ pub mod tests {
         let role = Role::new_random();
 
         let allowed = authz
-            .is_allowed_role_action(&md, None, &role, CatalogRoleAction::Delete { force: false })
+            .is_allowed_role_action(
+                &DecidingRequest::unrecorded(&md),
+                None,
+                &role,
+                CatalogRoleAction::Delete { force: false },
+            )
             .await
             .unwrap()
             .into_inner();
@@ -6112,7 +6308,12 @@ pub mod tests {
         let role = Role::new_random();
 
         let allowed = authz
-            .is_allowed_role_action(&md, None, &role, CatalogRoleAction::Delete { force: false })
+            .is_allowed_role_action(
+                &DecidingRequest::unrecorded(&md),
+                None,
+                &role,
+                CatalogRoleAction::Delete { force: false },
+            )
             .await
             .unwrap()
             .into_inner();
@@ -6156,7 +6357,7 @@ pub mod tests {
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
         let [allowed] = authz
             .are_allowed_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &table_info),
                 [CatalogTableAction::WriteData],
@@ -6172,7 +6373,7 @@ pub mod tests {
         // ReadData same.
         let [allowed] = authz
             .are_allowed_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &table_info),
                 [CatalogTableAction::ReadData],
@@ -6200,7 +6401,7 @@ pub mod tests {
         );
         let [allowed] = authz
             .are_allowed_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &table_info),
                 [CatalogTableAction::Drop {
@@ -6252,7 +6453,7 @@ pub mod tests {
         // Select is blocked → instance admin gets denied (data-plane is NOT bypassed).
         let [allowed] = authz
             .are_allowed_view_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &view_info),
                 [CatalogViewAction::Select],
@@ -6270,7 +6471,7 @@ pub mod tests {
         authz.block_action(format!("view:{:?}", CatalogViewAction::GetMetadata).as_str());
         let [allowed] = authz
             .are_allowed_view_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &view_info),
                 [CatalogViewAction::GetMetadata],
@@ -6323,7 +6524,7 @@ pub mod tests {
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
         let [allowed] = authz
             .are_allowed_generic_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &gt_info),
                 [CatalogGenericTableAction::WriteData],
@@ -6339,7 +6540,7 @@ pub mod tests {
         // ReadData same.
         let [allowed] = authz
             .are_allowed_generic_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &gt_info),
                 [CatalogGenericTableAction::ReadData],
@@ -6366,7 +6567,7 @@ pub mod tests {
         );
         let [allowed] = authz
             .are_allowed_generic_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &gt_info),
                 [CatalogGenericTableAction::Drop {
@@ -6415,7 +6616,7 @@ pub mod tests {
 
         let [allowed] = authz
             .are_allowed_generic_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &gt_info),
                 [CatalogGenericTableAction::WriteData],
@@ -6459,7 +6660,7 @@ pub mod tests {
 
         let [allowed] = authz
             .are_allowed_view_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &view_info),
                 [CatalogViewAction::Select],
@@ -6503,7 +6704,7 @@ pub mod tests {
 
         let [allowed] = authz
             .are_allowed_table_actions_arr(
-                &md,
+                &DecidingRequest::unrecorded(&md),
                 None,
                 &tabular_scope(&warehouse, &hierarchy, &table_info),
                 [CatalogTableAction::WriteData],

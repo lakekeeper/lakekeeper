@@ -275,17 +275,18 @@ async fn authorize_table_load<C: CatalogStore, A: Authorizer + Clone, S: SecretS
         table.clone(),
         CatalogTableAction::GetMetadata,
     );
-    let authz_result = async {
-        let chain =
-            resolve_load_chain(state, CachePolicy::Use, &chain, list_flags, target_tags).await?;
-        state
-            .authz
-            .require_table_load(&request_metadata, chain)
-            .await
-    }
-    .await;
-    let (event_ctx, (table_scope, storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let chain = resolve_load_chain(state, CachePolicy::Use, &chain, list_flags, target_tags).await;
+    let requested = event_ctx.action().clone();
+    let decided = match chain {
+        Ok(chain) => {
+            state
+                .authz
+                .require_table_load(&event_ctx.deciding(), chain, requested)
+                .await
+        }
+        Err(error) => Err(error.into()),
+    };
+    let (event_ctx, (table_scope, storage_permissions)) = event_ctx.record_decided(decided)?;
     let labels = match target_tags {
         TargetTags::Read => build_table_labels(&table_scope, &state.running_task_labels)
             .map_err(ErrorModel::from)?,

@@ -3,12 +3,9 @@ use std::sync::Arc;
 use iceberg::spec::TableMetadata;
 
 use crate::{
-    api::{
-        RequestMetadata,
-        iceberg::v1::{
-            LoadTableResult, Result,
-            tables::{DataAccessMode, SnapshotsQuery},
-        },
+    api::iceberg::v1::{
+        LoadTableResult, Result,
+        tables::{DataAccessMode, SnapshotsQuery},
     },
     request_metadata::ArcRequestMetadata,
     server::tables::{
@@ -19,16 +16,13 @@ use crate::{
     service::{
         CatalogStore, State, TableInfo,
         authz::{
-            AuthZCannotSeeTable, AuthZError, Authorizer, CatalogTableAction, CreatedTableAccess,
+            AuthZError, Authorizer, CatalogNamespaceAction, CatalogTableAction, EventAction as _,
             RequireTableActionError, access_to_created_table,
         },
         events::APIEventContext,
-        requested_objects::{NamespaceDecisionScope, TableDecisionScope, resolve_created_table},
+        requested_objects::{NamespaceDecisionScope, resolve_created_table},
         secrets::SecretStore,
-        storage::{
-            StorageCredential, StoragePermissions, TableConfig, VendEndpoint,
-            credential_revalidate_after_ms,
-        },
+        storage::{StorageCredential, TableConfig, VendEndpoint, credential_revalidate_after_ms},
     },
 };
 
@@ -62,31 +56,6 @@ impl CreatingRoute {
             Self::RegisterTable => VendEndpoint::RegisterTable,
         }
     }
-
-    /// What the caller may do with the storage of `table`, which this route has just created.
-    ///
-    /// # Errors
-    /// "Not found" for a register when the caller may not see the table, or the authorizer's
-    /// error.
-    async fn storage_permissions<A: Authorizer>(
-        self,
-        authorizer: &A,
-        metadata: &RequestMetadata,
-        table: &TableDecisionScope,
-    ) -> Result<Option<StoragePermissions>, RequireTableActionError> {
-        match (
-            access_to_created_table(authorizer, metadata, table).await?,
-            self,
-        ) {
-            (CreatedTableAccess::Visible(permissions), _) => Ok(permissions),
-            (CreatedTableAccess::Hidden, Self::CreateTable) => Ok(None),
-            (CreatedTableAccess::Hidden, Self::RegisterTable) => {
-                let warehouse_id = table.warehouse().warehouse_id;
-                let table_ident = table.tabular().requested_ident.clone();
-                Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table_ident).into())
-            }
-        }
-    }
 }
 
 /// A table that a create or a register has committed, and what its response is built from.
@@ -95,6 +64,8 @@ pub(super) struct CreatedTable<'a, A: Authorizer + Clone, C: CatalogStore, S: Se
     route: CreatingRoute,
     state: &'a State<A, C, S>,
     request_metadata: &'a ArcRequestMetadata,
+    /// The action that created the table, for the record of what the response shows.
+    action: CatalogNamespaceAction,
     /// The namespace the table was created in, as the decision on the creation saw it.
     namespace: &'a NamespaceDecisionScope,
     /// The table [`InsertedTable::commit`] returned, named as the request names it.
@@ -116,36 +87,50 @@ pub(super) async fn created_table_result<A: Authorizer + Clone, C: CatalogStore,
         route,
         state,
         request_metadata,
+        action,
         namespace,
         table,
         table_metadata,
         data_access,
         storage_secret,
     } = created;
-    let (warehouse_id, table_ident) = (table.warehouse_id, table.requested_ident.clone());
-    // A successful decision gets no authorization record: the request's own action is recorded,
-    // and the vend record, when there is one, shows what was handed out. A failure, including a
-    // register by a caller who may not see the table, fails the request and is recorded on the
-    // table.
-    let failed = |failure: AuthZError| {
-        APIEventContext::for_table(
-            Arc::clone(request_metadata),
-            state.events.clone(),
-            warehouse_id,
-            table_ident.clone(),
-            CatalogTableAction::GetMetadata,
-        )
-        .record_early_authorization_failure(failure)
-    };
+    let event_ctx = APIEventContext::for_namespace(
+        Arc::clone(request_metadata),
+        state.events.clone(),
+        table.warehouse_id,
+        table.requested_ident.namespace.clone(),
+        action,
+    );
+    // What the caller may do with the new table is decided once the table is committed, so that
+    // the authorizer sees the rights that creating it gave, such as ownership. The record of the
+    // creation is written before the table is created, so these decisions get a second one.
     let table = resolve_created_table(state, namespace, table)
         .await
-        .map_err(|error| failed(error.into()))?;
-    // Asked once the table is committed, so the authorizer sees the rights that creating it gave,
-    // such as ownership.
-    let storage_permissions = route
-        .storage_permissions(&state.authz, request_metadata, &table)
-        .await
-        .map_err(|error| failed(error.into()))?;
+        .map_err(|error| event_ctx.record_refused_response(AuthZError::from(error)))?;
+    let deciding = event_ctx.deciding();
+    let access = match access_to_created_table(&state.authz, &deciding, &table).await {
+        // The response shows only what the request sent.
+        Err(RequireTableActionError::AuthZCannotSeeTable(_))
+            if matches!(route, CreatingRoute::CreateTable) =>
+        {
+            Ok(None)
+        }
+        Err(refusal @ RequireTableActionError::AuthZCannotSeeTable(_)) => {
+            let can_see = CatalogTableAction::GetMetadata;
+            deciding.had_no_effect_where(|logged| logged.action != can_see.action_descriptor());
+            deciding.refused_by_extra(&can_see);
+            Err(refusal)
+        }
+        access => access,
+    };
+    let storage_permissions = match access {
+        Ok(permissions) => {
+            event_ctx
+                .record_decided(Ok::<_, AuthZError>(permissions))?
+                .1
+        }
+        Err(refusal) => return Err(event_ctx.record_refused_response(refusal).into()),
+    };
 
     let warehouse = table.warehouse();
     let tabular = table.tabular();

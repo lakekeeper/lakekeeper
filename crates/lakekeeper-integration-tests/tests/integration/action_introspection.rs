@@ -1,6 +1,8 @@
 //! `GET .../actions` lists the actions a principal may take on one object. A missing object,
 //! and one the principal cannot see, answer "not found".
 
+use std::sync::Arc;
+
 use lakekeeper::{
     ProjectId, WarehouseId,
     api::{ApiContext, RequestMetadata, management::v1::ApiServer},
@@ -14,23 +16,24 @@ use lakekeeper::{
         CachePolicy, CatalogCreateRoleRequest, CatalogRoleOps as _, CatalogStore,
         CatalogTabularOps as _, RoleId, RoleProviderId, RoleSourceId, State, TabularListFlags,
         Transaction as _, UserId,
-        authz::{RoleAssignee, UserOrRole, tests::HidingAuthorizer},
+        authz::{RoleAssignee, UserOrRole, UserOrRoleId, tests::HidingAuthorizer},
+        events::{AuthorizationPurpose, EventListener},
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_ns, create_table, create_view, memory_io_profile,
-    random_request_metadata, setup,
+    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_view,
+    memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
+pub(crate) type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
 type Server = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
 
 /// The status and error type of a failed request, or the action names of a successful one.
-type Answer = Result<Vec<String>, (StatusCode, String)>;
+pub(crate) type Answer = Result<Vec<String>, (StatusCode, String)>;
 
 struct Fixture {
     ctx: Ctx,
@@ -205,7 +208,7 @@ fn missing_uri(uri: &str, object: &str) -> String {
 }
 
 /// What `GET uri` answers, through the built router.
-async fn actions(ctx: &Ctx, metadata: RequestMetadata, uri: String) -> Answer {
+pub(crate) async fn actions(ctx: &Ctx, metadata: RequestMetadata, uri: String) -> Answer {
     let router: Router = Router::new()
         .nest("/management/v1", Server::new_v1_router(&ctx.v1_state.authz))
         .with_state(ctx.clone());
@@ -435,6 +438,12 @@ async fn the_actions_of_another_principal_are_that_principals(pool: PgPool) {
 #[lakekeeper_storage_postgres::db_test]
 async fn the_actions_of_another_principal_need_the_inspect_permission(pool: PgPool) {
     let f = fixture(pool, HidingAuthorizer::new()).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
     let principals = [Fixture::user("alice"), f.role("analysts").await];
     // The test authorizer keys the inspection gate of each kind by the kind's `ReadGrants`.
     for ((uri, object), every) in f.objects().into_iter().zip(every_action()) {
@@ -456,6 +465,21 @@ async fn the_actions_of_another_principal_need_the_inspect_permission(pool: PgPo
                 "{object} for {}",
                 principal.query
             );
+            let (_, refused) = listener.settled_counts(1, 1).await;
+            assert_eq!(refused, 1, "{object} for {}", principal.query);
+            let [record] = listener.recorded_authorizations().1.try_into().unwrap();
+            let [entry] = record.try_into().unwrap();
+            assert_eq!(entry.purpose, AuthorizationPurpose::Requested);
+            assert_eq!(
+                entry.action.action_name.to_string(),
+                "introspect_permissions"
+            );
+            assert_eq!(entry.allowed, Some(false));
+            assert_eq!(
+                entry.for_principal,
+                Some(UserOrRoleId::from(&principal.authz))
+            );
+            listener.clear();
         }
     }
 }

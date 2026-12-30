@@ -1,24 +1,27 @@
 {
   "event_source": "audit",
-  "audit_format": "1.2",
+  "audit_format": "2.0",
   "record_type": "authorization",
   "emitters": {
-    "lakekeeper": "1.2"
+    "lakekeeper": "2.0"
   },
   "event_id": "019b76da-a800-7000-8000-000000000000",
   "request_id": "019684ff-0000-7000-8000-000000000005",
   "time": "2026-01-01T00:00:00.000000Z",
   "actions": [
     {
-      "action_name": "get_metadata"
+      "action_name": "create_table",
+      "name": "orders",
+      "table_id": "019684ff-0000-7000-8000-000000000002",
+      "properties": {}
     }
   ],
   "entities": [
     {
-      "entity_type": "table",
+      "entity_type": "namespace",
       "warehouse_id": "019684ff-0000-7000-8000-000000000001",
-      "namespace": "sales",
-      "table": "orders"
+      "namespace_id": "019684ff-0000-7000-8000-000000000003",
+      "namespace": "sales"
     }
   ],
   "actor": {
@@ -29,14 +32,15 @@
   "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
   "authorizations": [
     {
+      "purpose": "required",
       "action": {
         "action_name": "get_metadata"
       },
       "entity": {
         "entity_type": "table",
         "warehouse_id": "019684ff-0000-7000-8000-000000000001",
-        "namespace": "sales",
-        "table": "orders"
+        "table_id": "019684ff-0000-7000-8000-000000000002",
+        "table": "sales.orders"
       },
       "allowed": false,
       "determined_by": [],

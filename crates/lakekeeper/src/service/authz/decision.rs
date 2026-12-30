@@ -46,6 +46,42 @@ impl AuthorizationDecision {
         }
     }
 
+    /// Adds the errors of `errors` that this decision does not list yet.
+    pub(super) fn add_evaluation_errors(&mut self, errors: &[PolicyEvaluationError]) {
+        for error in errors {
+            if !self.evaluation_errors.contains(error) {
+                self.evaluation_errors.push(error.clone());
+            }
+        }
+    }
+
+    /// The answer to a question that is allowed only if both `self` and `other` are, decided by
+    /// what decided the outcome: a refusal carries the factors of the refusals. It carries the
+    /// evaluation errors of both, whatever their outcome.
+    #[must_use]
+    pub fn and(mut self, other: Self) -> Self {
+        self.add_evaluation_errors(&other.evaluation_errors);
+        if self.allowed && !other.allowed {
+            self.allowed = false;
+            self.determined_by = other.determined_by;
+        } else if self.allowed == other.allowed {
+            for factor in other.determined_by {
+                if !self.determined_by.contains(&factor) {
+                    self.determined_by.push(factor);
+                }
+            }
+        }
+        self
+    }
+
+    /// "Yes" to whether the caller may inspect another principal's permissions, where no right is
+    /// needed: everyone gets the same answer to the questions, so it discloses nothing.
+    #[must_use]
+    pub fn same_answer_for_everyone() -> Self {
+        let rule = "same_answer_for_everyone".to_string();
+        Self::new(true, vec![DeterminingFactor::CatalogRule { rule }])
+    }
+
     /// A decision carrying the factors that determined it, and no evaluation errors.
     #[must_use]
     pub fn new(allowed: bool, determined_by: Vec<DeterminingFactor>) -> Self {
@@ -148,6 +184,15 @@ pub enum DeterminingFactor {
         /// lockout-recovery grant). Absent when the authorizer gives none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// A fixed rule decided, and no policy. Most of these rules refuse, such as the one that no
+    /// one may delete a system role. An authorizer can also name a rule that allows.
+    #[cfg_attr(feature = "open-api", schema(title = "DeterminingFactorCatalogRule"))]
+    #[serde(rename_all = "kebab-case")]
+    CatalogRule {
+        /// The rule: the type of the error it answers with, or `same_answer_for_everyone` if
+        /// no right was needed, because the answer says nothing about anyone.
+        rule: String,
     },
     /// The user would be refused at admission by this gate, so the request is
     /// denied whatever the policies say.

@@ -1,10 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::ErrorModel;
+use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -20,13 +18,13 @@ use crate::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogServerAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
-            CheckedAction, ChecksInWarehouse, DeterminingFactor, EventAction, MustUse,
-            PrincipalChecks, RequireWarehouseActionError, RoleAssignee as AuthZRoleAssignee,
-            UserOrRole as AuthzUserOrRole, UserOrRoleId, ViewCheck, answer_checks,
-            objects_of_checks, view_commit,
+            CheckAnswers, CheckedAction, ChecksInWarehouse, ChecksToAnswer, DecidingRequest,
+            DeterminingFactor, EventAction, MustUse, PrincipalChecks, RequireWarehouseActionError,
+            RoleAssignee as AuthZRoleAssignee, UserOrRole as AuthzUserOrRole, UserOrRoleId,
+            ViewCheck, answer_checks, objects_of_checks, view_commit,
         },
         events::{
-            APIEventContext, Authorization,
+            APIEventContext, Authorization, AuthorizationPurpose,
             context::{
                 ActionContextKey, ENTITY_TYPE_GENERIC_TABLE, ENTITY_TYPE_NAMESPACE,
                 ENTITY_TYPE_PROJECT, ENTITY_TYPE_SERVER, ENTITY_TYPE_TABLE, ENTITY_TYPE_VIEW,
@@ -542,6 +540,7 @@ fn check_to_authorization(
     }
     Authorization {
         id: Some(item.id.clone().unwrap_or_else(|| index.to_string())),
+        purpose: AuthorizationPurpose::Requested,
         for_principal: item.identity.as_ref().map(principal_for_audit),
         action,
         entity,
@@ -552,6 +551,7 @@ fn check_to_authorization(
         evaluation_errors: decision
             .map(|decision| decision.evaluation_errors.clone())
             .unwrap_or_default(),
+        refused_grants: Vec::new(),
     }
 }
 
@@ -562,8 +562,10 @@ type ProjectChecksMap =
 /// The checks on the objects of each warehouse, by the principal each names.
 type WarehouseChecksMap =
     HashMap<WarehouseId, HashMap<Option<UserOrRole>, Vec<(usize, CheckedAction)>>>;
-type AuthzTaskJoinSet =
-    tokio::task::JoinSet<Result<(Vec<usize>, MustUse<Vec<AuthorizationDecision>>), AuthZError>>;
+type AuthzTaskJoinSet = tokio::task::JoinSet<(
+    Vec<usize>,
+    Result<MustUse<Vec<AuthorizationDecision>>, AuthZError>,
+)>;
 
 /// Grouped checks by resource type
 #[derive(Default)]
@@ -751,19 +753,27 @@ fn spawn_server_checks<A: Authorizer>(
     authz_tasks: &mut AuthzTaskJoinSet,
     server_checks: ServerChecksMap,
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     roles: &HashMap<RoleId, ArcRole>,
 ) {
-    for (for_user, actions) in server_checks {
+    let in_request_order = server_checks
+        .into_iter()
+        .sorted_by_key(|(_, actions)| actions[0].0);
+    for (for_user, actions) in in_request_order {
         let authz_for_user = resolve_identity(for_user, roles);
         let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
+        let metadata = deciding.metadata().clone();
+        let deciding = deciding.step().for_task();
         authz_tasks.spawn(async move {
             let (original_indices, actions): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
             let allowed = authorizer
-                .are_allowed_server_actions_vec(&metadata, authz_for_user.as_ref(), &actions)
-                .await?;
-            Ok::<_, AuthZError>((original_indices, allowed))
+                .are_allowed_server_actions_vec(
+                    &deciding(&metadata),
+                    authz_for_user.as_ref(),
+                    &actions,
+                )
+                .await;
+            (original_indices, allowed.map_err(AuthZError::from))
         });
     }
 }
@@ -773,90 +783,95 @@ fn spawn_project_checks<A: Authorizer>(
     authz_tasks: &mut AuthzTaskJoinSet,
     project_checks: ProjectChecksMap,
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     roles: &HashMap<RoleId, ArcRole>,
 ) {
-    for (project_id, user_map) in project_checks {
-        for (for_user, actions) in user_map {
-            let authz_for_user = resolve_identity(for_user, roles);
-            let authorizer = authorizer.clone();
-            let metadata = metadata.clone();
-            let project_id = project_id.clone();
-            authz_tasks.spawn(async move {
-                let (original_indices, projects_with_actions): (Vec<_>, Vec<_>) = actions
-                    .into_iter()
-                    .map(|(i, a)| (i, (&project_id, a)))
-                    .unzip();
-                let allowed = authorizer
-                    .are_allowed_project_actions_vec(
-                        &metadata,
-                        authz_for_user.as_ref(),
-                        &projects_with_actions,
-                    )
-                    .await?;
-                Ok::<_, AuthZError>((original_indices, allowed))
-            });
-        }
+    let in_request_order = project_checks
+        .into_iter()
+        .flat_map(|(project_id, checks)| {
+            checks
+                .into_iter()
+                .map(move |(for_user, actions)| (project_id.clone(), for_user, actions))
+        })
+        .sorted_by_key(|(_, _, actions)| actions[0].0);
+    for (project_id, for_user, actions) in in_request_order {
+        let authz_for_user = resolve_identity(for_user, roles);
+        let authorizer = authorizer.clone();
+        let metadata = deciding.metadata().clone();
+        let deciding = deciding.step().for_task();
+        authz_tasks.spawn(async move {
+            let (original_indices, projects_with_actions): (Vec<_>, Vec<_>) = actions
+                .into_iter()
+                .map(|(i, a)| (i, (&project_id, a)))
+                .unzip();
+            let allowed = authorizer
+                .are_allowed_project_actions_vec(
+                    &deciding(&metadata),
+                    authz_for_user.as_ref(),
+                    &projects_with_actions,
+                )
+                .await;
+            (original_indices, allowed.map_err(AuthZError::from))
+        });
     }
 }
 
-/// Collect authorization results and update the results array
+/// Puts the decisions of all tasks into `results`, also if one of them failed.
+///
+/// # Errors
+/// Of several failures, the one on the first check in request order.
 async fn collect_authz_results(
     authz_tasks: &mut AuthzTaskJoinSet,
-    results: &mut [AuthorizationDecision],
+    results: &mut [Option<AuthorizationDecision>],
 ) -> Result<(), AuthZError> {
-    let mut decided = HashSet::new();
+    let mut failures: Vec<(usize, AuthZError)> = Vec::new();
     while let Some(res) = authz_tasks.join_next().await {
-        let (original_indices, allowed) = res.map_err(|e| {
-            RequireWarehouseActionError::from(
-                AuthorizationBackendUnavailable::new(Box::new(e))
-                    .append_detail("Failed to join authorization check task"),
-            )
-        })??;
-        let decision_vec = allowed.into_inner();
-        if original_indices.len() != decision_vec.len() {
-            return Err(AuthorizationCountMismatch::new(
-                original_indices.len(),
-                decision_vec.len(),
-                "check endpoint",
-            )
-            .into());
+        let (original_indices, decided) = match res {
+            Ok(answer) => answer,
+            Err(e) => {
+                let error = RequireWarehouseActionError::from(
+                    AuthorizationBackendUnavailable::new(Box::new(e))
+                        .append_detail("Failed to join authorization check task"),
+                );
+                failures.push((0, error.into()));
+                continue;
+            }
+        };
+        let first = original_indices.first().copied().unwrap_or_default();
+        let decisions = match decided {
+            Ok(decisions) => decisions.into_inner(),
+            Err(error) => {
+                failures.push((first, error));
+                continue;
+            }
+        };
+        if original_indices.len() != decisions.len() {
+            let (asked, answered) = (original_indices.len(), decisions.len());
+            let error = AuthorizationCountMismatch::new(asked, answered, "check endpoint");
+            failures.push((first, error.into()));
+            continue;
         }
-        record_decisions(
-            results,
-            &mut decided,
-            original_indices.into_iter().zip(decision_vec),
-        );
+        record_decisions(results, original_indices.into_iter().zip(decisions));
     }
-    Ok(())
+    match failures.into_iter().min_by_key(|(index, _)| *index) {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Puts each decision on the result of its check. A check that asks several actions is
 /// allowed only if each is, and is decided by what decided its outcome. It carries the
-/// evaluation errors of all its decisions, whatever their outcome. `decided` holds the checks
-/// that have a decision already.
+/// evaluation errors of all its decisions, whatever their outcome.
 fn record_decisions(
-    results: &mut [AuthorizationDecision],
-    decided: &mut HashSet<usize>,
+    results: &mut [Option<AuthorizationDecision>],
     decisions: impl IntoIterator<Item = (usize, AuthorizationDecision)>,
 ) {
     for (i, decision) in decisions {
         let result = &mut results[i];
-        if decided.insert(i) {
-            *result = decision;
-            continue;
-        }
-        result.evaluation_errors.extend(decision.evaluation_errors);
-        match (result.allowed, decision.allowed) {
-            (true, false) => {
-                result.allowed = false;
-                result.determined_by = decision.determined_by;
-            }
-            (true, true) | (false, false) => {
-                result.determined_by.extend(decision.determined_by);
-            }
-            (false, true) => {}
-        }
+        *result = Some(match result.take() {
+            Some(known) => known.and(decision),
+            None => decision,
+        });
     }
 }
 
@@ -886,7 +901,7 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
         ));
     }
 
-    let mut event_ctx = APIEventContext::new(
+    let event_ctx = APIEventContext::new(
         Arc::new(metadata),
         api_context.v1_state.events.clone(),
         (api_context.v1_state.authz.server_id(), checks.clone()),
@@ -897,30 +912,32 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     // `Authorization` per tuple on the audit event, and one result per tuple in the response.
     let requested_checks = checks.clone();
 
+    let mut results = BatchCheckResults::unanswered(checks.len());
     let authz_result = spawn_check_and_collect_results(
         checks,
         &api_context.v1_state,
-        event_ctx.request_metadata(),
+        &event_ctx.deciding(),
         error_on_not_found,
+        &mut results,
     )
     .await;
+    if authz_result.is_ok() {
+        results.deny_unanswered();
+    }
 
     // Resolve the ambient project once so `Project` checks that omit
     // `project_id` in the request body still record a fully-populated
     // entity (matching what the authorizer actually evaluated).
     let ambient_project_id = event_ctx.request_metadata().preferred_project_id();
-    let authorizations = audit_authorizations(
-        &requested_checks,
-        authz_result.as_ref().ok(),
-        ambient_project_id.as_deref(),
-    );
     // An empty batch (`POST {"checks": []}`) records an empty list: the call
     // succeeded and checked nothing.
-    event_ctx.set_authorizations(authorizations);
+    let deciding = event_ctx.deciding();
+    for entry in audit_authorizations(&requested_checks, &results, ambient_project_id.as_deref()) {
+        deciding.log(entry);
+    }
+    let _ = event_ctx.record_decided(authz_result)?;
 
-    let (_event_ctx, BatchCheckResults { decisions, .. }) =
-        event_ctx.record_authorization_result(authz_result)?;
-
+    let decisions = results.decisions.into_iter().flatten().collect();
     Ok(batch_check_response(requested_checks, decisions))
 }
 
@@ -944,77 +961,93 @@ fn batch_check_response(
 }
 
 /// One structured `Authorization` per input tuple. Each entry carries its own `id`,
-/// `for_principal`, `entity`, `action` and, when the batch produced decisions, the `allowed`
-/// flag, `determined_by` and `evaluation_errors`. So the single `introspect_permissions`
+/// `for_principal`, `entity`, `action` and, when the check was answered, the `allowed` flag,
+/// `determined_by` and `evaluation_errors`. So the single `introspect_permissions`
 /// audit event records each check and its answer in the same shape as every other audit
 /// event, with no index-zipping required by log consumers. Order matches the input.
 ///
 /// An entry's `action` is the check's action. When a path in it names a namespace that was
-/// found and that the caller may see, the action spells that namespace as stored.
+/// found and that the caller may see, the action spells that namespace as stored. Whether the
+/// caller may see it is a decision of its own, an entry with the `id` of the check.
 fn audit_authorizations(
     checks: &[CatalogActionCheckItem],
-    answered: Option<&BatchCheckResults>,
+    results: &BatchCheckResults,
     ambient_project_id: Option<&ProjectId>,
 ) -> Vec<Authorization> {
     checks
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let decision = answered.and_then(|answered| answered.decisions.get(i));
-            let stored_path = answered
-                .and_then(|answered| answered.stored_paths.get(&i))
-                .map(Vec::as_slice);
-            check_to_authorization(c, i, ambient_project_id, decision, stored_path)
+        .flat_map(|(i, c)| {
+            let decision = results.decisions.get(i).and_then(Option::as_ref);
+            let stored_path = results.stored_paths.get(&i).map(Vec::as_slice);
+            let check = check_to_authorization(c, i, ambient_project_id, decision, stored_path);
+            let mut visibility = results.path_visibility.get(&i).cloned();
+            if let Some(visibility) = &mut visibility {
+                visibility.id.clone_from(&check.id);
+            }
+            std::iter::once(check).chain(visibility)
         })
         .collect()
 }
 
 /// The final decision on each check of a batch check, server and project checks included, and
 /// what its audit record takes from them.
+#[derive(Default)]
 struct BatchCheckResults {
-    /// The decision on each check, in request order.
-    decisions: Vec<AuthorizationDecision>,
+    /// The decision on each check, in request order. `None` if the check has no answer.
+    decisions: Vec<Option<AuthorizationDecision>>,
     /// The paths that the audit record names in place of those of the request, as
     /// [`answer_checks`] returns them.
     stored_paths: HashMap<usize, Vec<String>>,
+    /// Whether the caller may see the namespace a check's path names, as [`answer_checks`]
+    /// returns it.
+    path_visibility: HashMap<usize, Authorization>,
 }
 
+impl BatchCheckResults {
+    fn unanswered(n_checks: usize) -> Self {
+        Self {
+            decisions: vec![None; n_checks],
+            ..Self::default()
+        }
+    }
+
+    /// Denies the checks nothing was asked for, such as one on a missing object.
+    fn deny_unanswered(&mut self) {
+        for decision in &mut self.decisions {
+            decision.get_or_insert_with(AuthorizationDecision::deny);
+        }
+    }
+}
+
+/// Puts the answers to `checks` into `results`, also those of a batch that fails. The log of `deciding` gets, before the checks, whether the caller may
+/// inspect the permissions of the principals they name: once for each principal and object. The
+/// caller lists each check with its final answer.
+///
+/// # Errors
+/// What fails the batch: a missing object, found before anything is asked, or the first failure
+/// in request order, those on the objects of a warehouse before the others.
 async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: SecretStore>(
     checks: Vec<CatalogActionCheckItem>,
     state: &State<A, C, S>,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     error_on_not_found: bool,
-) -> Result<BatchCheckResults, AuthZError> {
+    results: &mut BatchCheckResults,
+) -> Result<(), AuthZError> {
+    let deciding = &deciding.required().only_inspections();
     // The roles the checks name, in one catalog call; an unknown role fails the batch. Must
     // run before `group_checks` consumes `checks`.
     let roles = fetch_identity_roles::<C>(&checks, state.catalog.clone()).await?;
 
-    let mut decisions = vec![AuthorizationDecision::deny(); checks.len()];
-    let grouped = group_checks(checks, metadata)?;
+    let grouped = group_checks(checks, deciding)?;
     let GroupedChecks {
         server: server_checks,
         projects: project_checks,
         warehouses: warehouse_checks,
     } = grouped;
 
-    let mut authz_tasks = tokio::task::JoinSet::new();
-    spawn_server_checks(
-        &mut authz_tasks,
-        server_checks,
-        &state.authz,
-        metadata,
-        &roles,
-    );
-    spawn_project_checks(
-        &mut authz_tasks,
-        project_checks,
-        &state.authz,
-        metadata,
-        &roles,
-    );
-
     // The objects of each warehouse load at the same time as those of the other warehouses.
-    let warehouses = futures::future::try_join_all(warehouse_checks.into_iter().map(
+    let mut warehouses = futures::future::try_join_all(warehouse_checks.into_iter().map(
         |(warehouse_id, checks)| {
             let checks: Vec<PrincipalChecks> = checks
                 .into_iter()
@@ -1022,6 +1055,7 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
                     principal: resolve_identity(for_user, &roles),
                     checks,
                 })
+                .sorted_by_key(|principal| principal.checks[0].0)
                 .collect();
             async move {
                 let (namespaces, tabulars) = objects_of_checks(&checks);
@@ -1032,20 +1066,45 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
         },
     ))
     .await?;
-    let answers = answer_checks(&state.authz, metadata, warehouses, error_on_not_found).await?;
-    record_decisions(&mut decisions, &mut HashSet::new(), answers.decisions);
+    warehouses.sort_by_key(|warehouse| warehouse.checks[0].checks[0].0);
+    let warehouses = ChecksToAnswer::open(warehouses, error_on_not_found)?;
 
-    collect_authz_results(&mut authz_tasks, &mut decisions).await?;
+    let mut authz_tasks = tokio::task::JoinSet::new();
+    spawn_server_checks(
+        &mut authz_tasks,
+        server_checks,
+        &state.authz,
+        deciding,
+        &roles,
+    );
+    spawn_project_checks(
+        &mut authz_tasks,
+        project_checks,
+        &state.authz,
+        deciding,
+        &roles,
+    );
 
-    Ok(BatchCheckResults {
+    let CheckAnswers {
         decisions,
-        stored_paths: answers.stored_paths,
-    })
+        stored_paths,
+        path_visibility,
+        failure,
+    } = answer_checks(&state.authz, deciding, &warehouses).await;
+    record_decisions(&mut results.decisions, decisions);
+    results.stored_paths = stored_paths;
+    results.path_visibility = path_visibility;
+
+    let others = collect_authz_results(&mut authz_tasks, &mut results.decisions).await;
+    match failure {
+        Some((_, error)) => Err(error),
+        None => others,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use super::{
         AuthorizationDecision, AuthzTaskJoinSet, BatchCheckResults, CatalogActionCheckItem,
@@ -1191,39 +1250,32 @@ mod tests {
     }
 
     /// A check that asks two actions with the same outcome is explained by both decisions, in
-    /// order. A factor or an error that both decisions report appears twice.
+    /// order. A factor or an error that both decisions report appears once.
     #[test]
-    fn two_decisions_of_one_check_with_the_same_outcome_keep_both_lists() {
+    fn two_decisions_of_one_check_with_the_same_outcome_join_their_lists() {
         let decision = |own: &str| AuthorizationDecision {
             allowed: true,
             determined_by: vec![policy("shared"), policy(own)],
             evaluation_errors: vec![evaluation_error("skipped"), evaluation_error(own)],
         };
-        let mut results = vec![AuthorizationDecision::deny()];
+        let mut results = vec![None];
 
         record_decisions(
             &mut results,
-            &mut HashSet::new(),
             [(0, decision("first")), (0, decision("second"))],
         );
 
         assert_eq!(
             results,
-            vec![AuthorizationDecision {
+            vec![Some(AuthorizationDecision {
                 allowed: true,
-                determined_by: vec![
-                    policy("shared"),
-                    policy("first"),
-                    policy("shared"),
-                    policy("second"),
-                ],
+                determined_by: vec![policy("shared"), policy("first"), policy("second"),],
                 evaluation_errors: vec![
                     evaluation_error("skipped"),
                     evaluation_error("first"),
-                    evaluation_error("skipped"),
                     evaluation_error("second"),
                 ],
-            }]
+            })]
         );
     }
 
@@ -1236,21 +1288,20 @@ mod tests {
             determined_by: vec![policy(own)],
             evaluation_errors: vec![evaluation_error(own)],
         };
-        let mut results = vec![AuthorizationDecision::deny()];
+        let mut results = vec![None];
 
         record_decisions(
             &mut results,
-            &mut HashSet::new(),
             [(0, decision(true, "allow")), (0, decision(false, "deny"))],
         );
 
         assert_eq!(
             results,
-            vec![AuthorizationDecision {
+            vec![Some(AuthorizationDecision {
                 allowed: false,
                 determined_by: vec![policy("deny")],
                 evaluation_errors: vec![evaluation_error("allow"), evaluation_error("deny")],
-            }]
+            })]
         );
     }
 
@@ -1263,21 +1314,20 @@ mod tests {
             determined_by: vec![policy(own)],
             evaluation_errors: vec![evaluation_error(own)],
         };
-        let mut results = vec![AuthorizationDecision::deny()];
+        let mut results = vec![None];
 
         record_decisions(
             &mut results,
-            &mut HashSet::new(),
             [(0, decision(false, "deny")), (0, decision(true, "allow"))],
         );
 
         assert_eq!(
             results,
-            vec![AuthorizationDecision {
+            vec![Some(AuthorizationDecision {
                 allowed: false,
                 determined_by: vec![policy("deny")],
                 evaluation_errors: vec![evaluation_error("deny"), evaluation_error("allow")],
-            }]
+            })]
         );
     }
 
@@ -1295,22 +1345,24 @@ mod tests {
         let checks = vec![check("decided-by-a-policy"), check("decided-by-nothing")];
         let answered = BatchCheckResults {
             decisions: vec![
-                AuthorizationDecision {
+                Some(AuthorizationDecision {
                     allowed: true,
                     determined_by: vec![policy("allow-listing")],
                     evaluation_errors: vec![evaluation_error("skipped-first")],
-                },
-                AuthorizationDecision {
+                }),
+                Some(AuthorizationDecision {
                     allowed: false,
                     determined_by: Vec::new(),
                     evaluation_errors: vec![evaluation_error("skipped-second")],
-                },
+                }),
             ],
             stored_paths: HashMap::new(),
+            path_visibility: HashMap::new(),
         };
 
-        let entries = audit_authorizations(&checks, Some(&answered), None);
-        let response = batch_check_response(checks, answered.decisions);
+        let entries = audit_authorizations(&checks, &answered, None);
+        let response =
+            batch_check_response(checks, answered.decisions.into_iter().flatten().collect());
 
         assert_eq!(entries[0].determined_by, vec![policy("allow-listing")]);
         assert_eq!(
@@ -1351,26 +1403,26 @@ mod tests {
         let mut tasks: AuthzTaskJoinSet = tokio::task::JoinSet::new();
         let spawned = factor.clone();
         tasks.spawn(async move {
-            Ok((
+            (
                 vec![1_usize, 0_usize],
-                MustUse::from(vec![
+                Ok(MustUse::from(vec![
                     AuthorizationDecision::new(true, vec![spawned]),
                     AuthorizationDecision::deny(),
-                ]),
-            ))
+                ])),
+            )
         });
-        let mut results = vec![
-            AuthorizationDecision::allow(),
-            AuthorizationDecision::allow(),
-        ];
+        let mut results = vec![None, None];
 
         collect_authz_results(&mut tasks, &mut results)
             .await
             .expect("collecting the decisions must succeed");
 
-        assert!(results[1].allowed);
-        assert_eq!(results[1].determined_by, vec![factor]);
-        assert!(!results[0].allowed);
-        assert!(results[0].determined_by.is_empty());
+        assert_eq!(
+            results,
+            [
+                Some(AuthorizationDecision::deny()),
+                Some(AuthorizationDecision::new(true, vec![factor])),
+            ]
+        );
     }
 }

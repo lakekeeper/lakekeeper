@@ -30,19 +30,20 @@ use crate::{
         authz::{
             ActionDescriptor, AuthZWarehouseActionForbidden, CatalogNamespaceAction,
             CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
+            CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantOp, GrantResource,
             PolicyEffect, PolicyEvaluationError, PolicyEvaluationErrorKind, ResourceType,
             RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal, SubtreeGrantPrivileges,
             SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
         },
         events::{
-            Authorization, EventDispatcher,
+            Authorization, AuthorizationFailureSource as _, AuthorizationPurpose, EventDispatcher,
+            RefusedGrant,
             context::{
                 APIEventActions as _, APIEventContext, EntityDescriptor, EntityType, EventEntities,
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
                 FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_WAREHOUSE_ID, HandlerContextKey,
-                UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations, synthesised_allowed_for_failure,
+                IntrospectPermissions, UserProvidedEntity as _, UserProvidedNamespace,
+                UserProvidedTable, UserProvidedView, requested_entries,
             },
         },
         idempotency::IdempotencyKey,
@@ -109,6 +110,8 @@ fn succeeded_event(request_metadata: RequestMetadata) -> AuthorizationSucceededE
         actions,
         extra_context: Arc::new(std::collections::BTreeMap::new()),
         authorizations: Arc::new(vec![sample(Vec::new())]),
+        hidden_objects: None,
+        repeated_decisions: None,
     }
 }
 
@@ -412,7 +415,7 @@ fn fixture_warehouse_entity() -> EntityDescriptor {
         .field(FIELD_NAME_WAREHOUSE_ID, &FIXTURE_WAREHOUSE_ID)
 }
 
-/// A succeeded event whose per-decision entries are the ones the handler synthesises for a
+/// A succeeded event whose per-decision entries are the ones the event context writes for a
 /// call site that supplies none: one per (entity, action) pair.
 ///
 /// Synthesised, not written by hand, so a fixture's `authorizations[]` only names actions
@@ -427,12 +430,7 @@ fn fixture_succeeded_event(
 ) -> AuthorizationSucceededEvent {
     let entities = Arc::new(entities);
     let actions = Arc::new(actions);
-    let authorizations = Arc::new(synthesise_authorizations(
-        &entities,
-        &actions,
-        None,
-        Some(true),
-    ));
+    let authorizations = Arc::new(requested_entries(&entities, &actions, None, Some(true)));
     AuthorizationSucceededEvent {
         request_metadata: Arc::new(request_metadata),
         occurred_at: chrono::Utc::now(),
@@ -440,6 +438,8 @@ fn fixture_succeeded_event(
         actions,
         extra_context,
         authorizations,
+        hidden_objects: None,
+        repeated_decisions: None,
     }
 }
 
@@ -457,12 +457,14 @@ fn fixture_decision(
 ) -> Authorization {
     Authorization {
         id: None,
+        purpose: AuthorizationPurpose::Requested,
         for_principal: None,
         action,
         entity,
         allowed: Some(allowed),
         determined_by: Vec::new(),
         evaluation_errors: Vec::new(),
+        refused_grants: Vec::new(),
     }
 }
 
@@ -475,6 +477,7 @@ fn fixture_decision(
 fn fixture_detailed_decision(action: ActionDescriptor, entity: EntityDescriptor) -> Authorization {
     Authorization {
         id: Some("check-0".to_string()),
+        purpose: AuthorizationPurpose::Requested,
         for_principal: Some(UserOrRoleId::User(
             crate::service::authn::UserId::try_from("oidc~bob").expect("valid test user id"),
         )),
@@ -494,6 +497,7 @@ fn fixture_detailed_decision(action: ActionDescriptor, entity: EntityDescriptor)
             source: Some("cedar".to_string()),
             kind: PolicyEvaluationErrorKind::AttributeDoesNotExist,
         }],
+        refused_grants: Vec::new(),
     }
 }
 
@@ -546,6 +550,10 @@ fn fixture_error() -> Arc<crate::service::events::AuthorizationError> {
 const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_single",
     "authz_succeeded_break_glass",
+    "authz_succeeded_listing",
+    "authz_succeeded_actions_of_another_user",
+    "authz_succeeded_grantable_privileges",
+    "authz_succeeded_batch_check_about_another_user",
     "authz_succeeded_plural",
     "authz_succeeded_action_entities",
     "authz_succeeded_actions_entity",
@@ -557,8 +565,10 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_register_view",
     "authz_failed_register_view_owner_property",
     "authz_failed_cannot_see_registered_table",
+    "authz_failed_apply_grants",
     "authz_failed_backend_error_on_created_table",
     "authz_failed_namespace_in_missing_warehouse",
+    "authz_failed_delete_system_role",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
     "authz_failed_view_commit_owner_property",
@@ -575,7 +585,9 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_update_storage",
     "authz_succeeded_update_storage_settings",
     "authz_succeeded_empty_collections",
+    "authz_succeeded_created_table_response",
     "authz_succeeded_empty_batch_check",
+    "authz_succeeded_split_part",
     "grant_created",
     "grant_created_server",
     "grant_revoked",
@@ -779,6 +791,48 @@ fn fixture_authz_succeeded_break_glass() {
     assert_matches_fixture("authz_succeeded_break_glass", &contract_fields(record));
 }
 
+/// The first part of a batch check whose second check has an entry longer than a line. The part
+/// names the entity of its own check only, and the batch's action.
+#[test]
+fn fixture_authz_succeeded_split_part() {
+    let checks = [
+        (fixture_table_entity(), "policy-42".to_string()),
+        (fixture_warehouse_entity(), "p".repeat(9000)),
+    ];
+    let authorizations = checks
+        .iter()
+        .zip(["check-0", "check-1"])
+        .map(|((entity, policy_id), id)| Authorization {
+            id: Some(id.to_string()),
+            determined_by: vec![DeterminingFactor::Policy {
+                policy_id: policy_id.clone(),
+                name: None,
+                effect: PolicyEffect::Permit,
+                source: Some("cedar".to_string()),
+            }],
+            ..fixture_decision(fixture_read_action(), entity.clone(), true)
+        })
+        .collect();
+    let mut records = emit_and_capture(|| {
+        LISTENER.authorization_succeeded(AuthorizationSucceededEvent {
+            request_metadata: Arc::new(fixture_metadata()),
+            occurred_at: chrono::Utc::now(),
+            entities: Arc::new(EventEntities::many(checks.map(|(entity, _)| entity))),
+            actions: Arc::new(IntrospectPermissions {}.event_actions()),
+            extra_context: Arc::new(std::collections::BTreeMap::new()),
+            authorizations: Arc::new(authorizations),
+            hidden_objects: None,
+            repeated_decisions: None,
+        })
+    });
+
+    assert_eq!(records.len(), 2);
+    assert_matches_fixture(
+        "authz_succeeded_split_part",
+        &contract_fields(records.swap_remove(0)),
+    );
+}
+
 /// Several actions and several entities in the same lists the single-item case uses. Also
 /// carries `extra_context`, an action with its own context, and a fully-populated
 /// per-decision entry.
@@ -804,6 +858,8 @@ fn fixture_authz_succeeded_plural_actions_plural_entities() {
                     fixture_namespace_entity(),
                 ),
             ]),
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     });
 
@@ -843,7 +899,7 @@ fn fixture_authz_succeeded_plural_actions_single_entity() {
 /// Action context that real traffic emits but the other fixtures do not: `name`,
 /// `table_id`, `force`, `purge` and `recursive`, the last carried by no other fixture.
 ///
-/// Both actions are a namespace's, so the synthesised decision per (action, entity) pair
+/// Both actions are a namespace's, so each (action, entity) pair
 /// describes a request the server can actually serve.
 #[test]
 fn fixture_authz_succeeded_rich_action_context() {
@@ -1149,6 +1205,8 @@ fn fixture_authz_failed_single_action_single_entity() {
                 fixture_read_action(),
                 fixture_table_entity(),
             )]),
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     });
 
@@ -1173,6 +1231,8 @@ fn fixture_authz_failed_with_context() {
                 fixture_table_entity(),
                 false,
             )]),
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     });
 
@@ -1200,13 +1260,38 @@ fn fixture_authz_failed_tabular_move() {
         }
         .event_entities(),
     );
+    let destination = UserProvidedNamespace::new(
+        crate::service::WarehouseId::new(uuid(FIXTURE_WAREHOUSE_ID)),
+        NamespaceIdent::new("archive".to_string()),
+    )
+    .descriptor();
     let actions = Arc::new(action.event_actions());
-    let authorizations = Arc::new(synthesise_authorizations(
-        &entities,
-        &actions,
-        None,
-        Some(false),
-    ));
+    let table = &entities.entities[0];
+    let mut authorizations = vec![fixture_decision(actions[0].clone(), table.clone(), false)];
+    for needed in [CatalogTableAction::GetMetadata, CatalogTableAction::Rename] {
+        authorizations.push(Authorization {
+            purpose: AuthorizationPurpose::Required,
+            ..fixture_decision(needed.action_descriptor(), table.clone(), true)
+        });
+    }
+    for needed in [
+        CatalogNamespaceAction::GetMetadata.action_descriptor(),
+        crate::server::tabular::ask_create_at_destination::<CatalogNamespaceAction>(
+            CatalogNamespaceAction::CreateTable {
+                name: Some("orders".to_string()),
+                table_id: None,
+                properties: Arc::default(),
+            },
+        )
+        .recorded_as()
+        .clone(),
+    ] {
+        authorizations.push(Authorization {
+            purpose: AuthorizationPurpose::Required,
+            ..fixture_decision(needed, destination.clone(), true)
+        });
+    }
+    let authorizations = Arc::new(authorizations);
 
     let record = emit_and_capture_one(|| {
         LISTENER.authorization_failed(AuthorizationFailedEvent {
@@ -1222,6 +1307,8 @@ fn fixture_authz_failed_tabular_move() {
             }),
             extra_context: fixture_context(&[]),
             authorizations,
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     });
 
@@ -1248,11 +1335,11 @@ fn refusal_record_for(
     let entities = Arc::new(entities);
     let actions = Arc::new(actions);
     let failure_reason = refusal.to_failure_reason();
-    let authorizations = Arc::new(synthesise_authorizations(
+    let authorizations = Arc::new(requested_entries(
         &entities,
         &actions,
         for_principal,
-        synthesised_allowed_for_failure(&failure_reason),
+        failure_reason.is_definitive().then_some(false),
     ));
     let failure_entity_type = refusal.failure_entity_type();
     let error = crate::service::events::AuthorizationError {
@@ -1272,6 +1359,8 @@ fn refusal_record_for(
             error: Arc::new(error),
             extra_context: fixture_context(&[]),
             authorizations,
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     })
 }
@@ -1497,8 +1586,74 @@ fn fixture_authz_failed_register_view_owner_property() {
     );
 }
 
-/// A register whose caller may not see the table it registered: recorded as `loadTable`
-/// records it, `get_metadata` on the table by name, refused as not found.
+/// The entry of `action` on the table that a create or a register committed.
+fn fixture_created_table_decision(
+    purpose: AuthorizationPurpose,
+    action: &CatalogTableAction,
+    allowed: bool,
+) -> Authorization {
+    Authorization {
+        purpose,
+        ..fixture_decision(action.action_descriptor(), fixture_table_entity(), allowed)
+    }
+}
+
+/// The second record of a create: what its response may hold is decided once the table exists.
+#[test]
+fn fixture_authz_succeeded_created_table_response() {
+    use AuthorizationPurpose::Response;
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_namespace_entity()),
+        vec![fixture_create_table_action()],
+        fixture_context(&[]),
+    );
+    event.authorizations = Arc::new(vec![
+        fixture_created_table_decision(Response, &CatalogTableAction::GetMetadata, true),
+        fixture_created_table_decision(Response, &CatalogTableAction::ReadData, true),
+        fixture_created_table_decision(Response, &CatalogTableAction::WriteData, false),
+    ]);
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_matches_fixture(
+        "authz_succeeded_created_table_response",
+        &contract_fields(record),
+    );
+}
+
+/// `refusal` of the response to a create or a register, recorded beside its first record on the
+/// namespace, with the `authorizations` it made on the new table.
+fn created_table_refusal_record(
+    refusal: impl crate::service::events::AuthorizationFailureSource,
+    authorizations: Vec<Authorization>,
+) -> serde_json::Value {
+    let failure_reason = refusal.to_failure_reason();
+    let failure_entity_type = refusal.failure_entity_type();
+    let error = crate::service::events::AuthorizationError {
+        error_id: FIXTURE_ERROR_ID.to_string(),
+        ..crate::service::events::AuthorizationError::clone_from_error_model(
+            &refusal.into_error_model(),
+        )
+    };
+    emit_and_capture_one(|| {
+        LISTENER.authorization_failed(AuthorizationFailedEvent {
+            request_metadata: Arc::new(fixture_metadata()),
+            occurred_at: chrono::Utc::now(),
+            entities: Arc::new(EventEntities::one(fixture_namespace_entity())),
+            actions: Arc::new(vec![fixture_create_table_action()]),
+            failure_reason,
+            failure_entity_type,
+            error: Arc::new(error),
+            extra_context: fixture_context(&[]),
+            authorizations: Arc::new(authorizations),
+            hidden_objects: None,
+            repeated_decisions: None,
+        })
+    })
+}
+
+/// A register that commits a table its caller may not see: the table exists, and the response is
+/// refused.
 #[test]
 fn fixture_authz_failed_cannot_see_registered_table() {
     let warehouse_id = crate::service::WarehouseId::new(
@@ -1510,14 +1665,14 @@ fn fixture_authz_failed_cannot_see_registered_table() {
         NamespaceIdent::new("sales".to_string()),
         "orders".to_string(),
     );
-    let record = refusal_record(
-        UserProvidedTable {
-            warehouse_id,
-            table: table.clone().into(),
-        }
-        .event_entities(),
-        CatalogTableAction::GetMetadata.event_actions(),
+    let required = AuthorizationPurpose::Required;
+    let record = created_table_refusal_record(
         crate::service::authz::AuthZCannotSeeTable::new_forbidden(warehouse_id, table),
+        vec![fixture_created_table_decision(
+            required,
+            &CatalogTableAction::GetMetadata,
+            false,
+        )],
     );
 
     assert_matches_fixture(
@@ -1527,40 +1682,242 @@ fn fixture_authz_failed_cannot_see_registered_table() {
 }
 
 /// A create or register whose decision on the table it created fails because the authorizer is
-/// unavailable: recorded on the table by name, as `get_metadata`. A failure is no verdict, so
-/// its `authorizations` entry carries no `allowed`.
+/// unavailable. A failure is no verdict, so no entry is there.
 #[test]
 fn fixture_authz_failed_backend_error_on_created_table() {
-    let warehouse_id = crate::service::WarehouseId::new(
-        FIXTURE_WAREHOUSE_ID
-            .parse::<uuid::Uuid>()
-            .expect("fixed test uuid"),
-    );
-    let table = TableIdent::new(
-        NamespaceIdent::new("sales".to_string()),
-        "orders".to_string(),
-    );
     let unavailable = crate::service::authz::AuthorizationBackendUnavailable::new(
         std::io::Error::other("authorizer unreachable"),
     );
-    let record = refusal_record(
-        UserProvidedTable {
-            warehouse_id,
-            table: table.into(),
-        }
-        .event_entities(),
-        CatalogTableAction::GetMetadata.event_actions(),
+    let record = created_table_refusal_record(
         crate::service::authz::AuthZError::from(
             crate::service::authz::RequireTableActionError::from(
                 crate::service::authz::IsAllowedActionError::from(unavailable),
             ),
         ),
+        Vec::new(),
     );
 
     assert_matches_fixture(
         "authz_failed_backend_error_on_created_table",
         &contract_fields(record),
     );
+}
+
+/// The actions of another user: whether the caller may ask is a decision of its own, before the
+/// answers.
+#[test]
+fn fixture_authz_succeeded_actions_of_another_user() {
+    let bob = || {
+        Some(UserOrRoleId::User(
+            crate::service::authn::UserId::try_from("oidc~bob").expect("valid test user id"),
+        ))
+    };
+    let introspect = crate::service::events::context::IntrospectPermissions {}
+        .event_actions()
+        .remove(0);
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_table_entity()),
+        vec![introspect.clone()],
+        fixture_context(&[]),
+    );
+    event.authorizations = Arc::new(vec![
+        Authorization {
+            for_principal: bob(),
+            determined_by: vec![DeterminingFactor::Policy {
+                policy_id: "policy-3".to_string(),
+                name: Some("support-may-ask".to_string()),
+                effect: PolicyEffect::Permit,
+                source: Some("cedar".to_string()),
+            }],
+            ..fixture_decision(introspect, fixture_table_entity(), true)
+        },
+        Authorization {
+            purpose: AuthorizationPurpose::Response,
+            for_principal: bob(),
+            ..fixture_decision(
+                CatalogTableAction::ReadData.action_descriptor(),
+                fixture_table_entity(),
+                false,
+            )
+        },
+    ]);
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_matches_fixture(
+        "authz_succeeded_actions_of_another_user",
+        &contract_fields(record),
+    );
+}
+
+/// A listing: an entry for each object it shows, and the number of those it hides.
+#[test]
+fn fixture_authz_succeeded_listing() {
+    let list = CatalogNamespaceAction::ListTables.action_descriptor();
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_namespace_entity()),
+        vec![list.clone()],
+        fixture_context(&[]),
+    );
+    event.authorizations = Arc::new(vec![
+        fixture_decision(list, fixture_namespace_entity(), true),
+        Authorization {
+            purpose: AuthorizationPurpose::Response,
+            ..fixture_decision(
+                CatalogTableAction::IncludeInList.action_descriptor(),
+                fixture_table_entity(),
+                true,
+            )
+        },
+    ]);
+    event.hidden_objects = Some(2);
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_matches_fixture("authz_succeeded_listing", &contract_fields(record));
+}
+
+/// The privileges the caller may grant: an entry for each of them, and no question about the right
+/// to ask.
+#[test]
+fn fixture_authz_succeeded_grantable_privileges() {
+    let introspect =
+        crate::service::events::context::ManagementAction::IntrospectPermissions.descriptor();
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_warehouse_entity()),
+        vec![introspect],
+        fixture_context(&[]),
+    );
+    event.authorizations = Arc::new(
+        [("describe", true), ("modify", false)]
+            .map(|(privilege, allowed)| Authorization {
+                purpose: AuthorizationPurpose::Response,
+                ..fixture_decision(
+                    crate::api::management::v1::grant::granting(privilege),
+                    fixture_warehouse_entity(),
+                    allowed,
+                )
+            })
+            .to_vec(),
+    );
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_matches_fixture(
+        "authz_succeeded_grantable_privileges",
+        &contract_fields(record),
+    );
+}
+
+/// A batch check about another user. The right to ask rests on the same policies on both tables,
+/// so the second one is only counted.
+#[test]
+fn fixture_authz_succeeded_batch_check_about_another_user() {
+    let introspect =
+        crate::service::events::context::ManagementAction::IntrospectPermissions.descriptor();
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_table_entity()),
+        vec![introspect.clone()],
+        fixture_context(&[]),
+    );
+    let read = CatalogTableAction::ReadData.action_descriptor();
+    let bob = Some(UserOrRoleId::User(UserId::new_unchecked("oidc", "bob")));
+    event.authorizations = Arc::new(vec![
+        Authorization {
+            id: Some("check-0".to_string()),
+            for_principal: bob.clone(),
+            ..fixture_decision(read, fixture_table_entity(), false)
+        },
+        Authorization {
+            purpose: AuthorizationPurpose::Required,
+            for_principal: bob,
+            ..fixture_decision(introspect, fixture_table_entity(), true)
+        },
+    ]);
+    event.repeated_decisions = Some(1);
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_matches_fixture(
+        "authz_succeeded_batch_check_about_another_user",
+        &contract_fields(record),
+    );
+}
+
+/// A diff of grants, of which the caller may not apply one part.
+#[test]
+fn fixture_authz_failed_apply_grants() {
+    let action = fixture_apply_grants_action();
+    let role = crate::service::RoleId::new(FIXTURE_ROLE_ID.parse().expect("fixed test uuid"));
+    let refused = RefusedGrant {
+        operation: GrantOp::Grant,
+        privilege: "describe".to_string(),
+        principal: UserOrRoleId::Role(role),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_failed(AuthorizationFailedEvent {
+            request_metadata: Arc::new(fixture_metadata()),
+            occurred_at: chrono::Utc::now(),
+            entities: Arc::new(EventEntities::one(fixture_warehouse_entity())),
+            actions: Arc::new(vec![action.clone()]),
+            failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
+            error: fixture_error(),
+            extra_context: fixture_context(&[]),
+            authorizations: Arc::new(vec![Authorization {
+                refused_grants: vec![refused],
+                ..fixture_decision(action.clone(), fixture_warehouse_entity(), false)
+            }]),
+            hidden_objects: None,
+            repeated_decisions: None,
+        })
+    });
+
+    assert_matches_fixture("authz_failed_apply_grants", &contract_fields(record));
+}
+
+/// The authorizer allows the delete of a role, and a rule of Lakekeeper refuses it: both are
+/// there.
+#[test]
+fn fixture_authz_failed_delete_system_role() {
+    let refusal =
+        crate::service::authz::AuthZError::from(crate::service::SystemRoleImmutable::new());
+    let role_id = crate::service::RoleId::new(FIXTURE_ROLE_ID.parse().expect("fixed test uuid"));
+    let role = crate::service::authz::role_entity(role_id);
+    let delete =
+        crate::service::authz::CatalogRoleAction::Delete { force: false }.action_descriptor();
+    let failure_reason = refusal.to_failure_reason();
+    let error = crate::service::events::AuthorizationError {
+        error_id: FIXTURE_ERROR_ID.to_string(),
+        ..crate::service::events::AuthorizationError::clone_from_error_model(
+            &refusal.into_error_model(),
+        )
+    };
+    let error_type = error.r#type.clone();
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_failed(AuthorizationFailedEvent {
+            request_metadata: Arc::new(fixture_metadata()),
+            occurred_at: chrono::Utc::now(),
+            entities: Arc::new(EventEntities::one(role.clone())),
+            actions: Arc::new(vec![delete.clone()]),
+            failure_reason,
+            failure_entity_type: None,
+            error: Arc::new(error),
+            extra_context: fixture_context(&[]),
+            authorizations: Arc::new(vec![
+                fixture_decision(delete.clone(), role.clone(), true),
+                Authorization {
+                    purpose: AuthorizationPurpose::Required,
+                    determined_by: vec![DeterminingFactor::CatalogRule { rule: error_type }],
+                    ..fixture_decision(delete.clone(), role.clone(), false)
+                },
+            ]),
+            hidden_objects: None,
+            repeated_decisions: None,
+        })
+    });
+
+    assert_matches_fixture("authz_failed_delete_system_role", &contract_fields(record));
 }
 
 /// A namespace load in a warehouse that does not exist: recorded on the namespace with the
@@ -1642,6 +1999,7 @@ fn fixture_authz_failed_admission_gate() {
             authorizations: Arc::new(vec![
                 Authorization {
                     id: Some("check-0".to_string()),
+                    purpose: AuthorizationPurpose::Requested,
                     for_principal: for_bob(),
                     action: fixture_metadata_action(),
                     entity: fixture_table_entity(),
@@ -1651,9 +2009,11 @@ fn fixture_authz_failed_admission_gate() {
                         check: Some("check-a".to_string()),
                     }],
                     evaluation_errors: Vec::new(),
+                    refused_grants: Vec::new(),
                 },
                 Authorization {
                     id: Some("check-1".to_string()),
+                    purpose: AuthorizationPurpose::Requested,
                     for_principal: for_bob(),
                     action: fixture_metadata_action(),
                     entity: fixture_namespace_entity(),
@@ -1663,8 +2023,11 @@ fn fixture_authz_failed_admission_gate() {
                         check: None,
                     }],
                     evaluation_errors: Vec::new(),
+                    refused_grants: Vec::new(),
                 },
             ]),
+            hidden_objects: None,
+            repeated_decisions: None,
         })
     });
 
@@ -1957,7 +2320,7 @@ fn an_allowed_check_and_a_replay_are_written_before_the_call_returns() {
     };
     let records = emit_and_capture(|| async {
         let _checked = event_ctx()
-            .record_authorization_result(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
+            .record_answer(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
             .expect("an allowed check");
         event_ctx().emit_idempotent_replay(
             IdempotencyKey::parse(FIXTURE_IDEMPOTENCY_KEY).expect("fixed test key"),
@@ -2681,11 +3044,10 @@ fn the_schema_root_validates_a_whole_record() {
     assert!(validator.is_valid(&newer));
 }
 
-/// Every per-decision entry in a fixture names an action and an entity that the same record
-/// lists at the top level.
-///
-/// The handler synthesises `authorizations[]` from those two lists, so a record naming
-/// anything else is one it cannot produce.
+/// Every `requested` entry in a fixture names an action and an entity that the same record lists
+/// at the top level: those two lists say what the request asked for. An entry with another
+/// purpose is about something the request did not name. An entry with an `id` is a check of a
+/// batch, whose record lists only the action `introspect_permissions`.
 #[test]
 fn every_fixture_decides_only_on_what_it_lists() {
     let mut wrong = Vec::new();
@@ -2705,11 +3067,18 @@ fn every_fixture_decides_only_on_what_it_lists() {
                 .unwrap_or_default()
         };
         let (actions, entities) = (listed("actions"), listed("entities"));
-        for (index, entry) in entries.iter().enumerate() {
+        let requested = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry["purpose"] == "requested");
+        for (index, entry) in requested {
             for (field, list, listed) in [
                 ("action", "actions", &actions),
                 ("entity", "entities", &entities),
             ] {
+                if field == "action" && entry.get("id").is_some() {
+                    continue;
+                }
                 let Some(value) = entry.get(field) else {
                     continue;
                 };
@@ -2735,12 +3104,14 @@ fn every_fixture_decides_only_on_what_it_lists() {
 fn sample(determined_by: Vec<DeterminingFactor>) -> Authorization {
     Authorization {
         id: None,
+        purpose: AuthorizationPurpose::Requested,
         for_principal: None,
         action: CatalogTableAction::ReadData.action_descriptor(),
         entity: EntityDescriptor::new(EntityType::Table),
         allowed: Some(true),
         determined_by,
         evaluation_errors: Vec::new(),
+        refused_grants: Vec::new(),
     }
 }
 

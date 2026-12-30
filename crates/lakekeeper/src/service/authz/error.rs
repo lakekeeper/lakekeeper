@@ -90,16 +90,19 @@ impl AuthorizationFailureSource for AuthorizationCountMismatch {
     }
 }
 
+/// The caller may not know what another principal may do on an object.
 #[derive(Debug, PartialEq, thiserror::Error)]
-#[error("Not allowed to inspect permissions for object {object}")]
+#[error("Not allowed to inspect permissions for {kind} {id}")]
 pub struct CannotInspectPermissions {
-    object: String,
+    kind: &'static str,
+    id: String,
 }
 impl CannotInspectPermissions {
     #[must_use]
-    pub fn new(object: &impl ToString) -> Self {
+    pub fn new(kind: &'static str, id: &impl ToString) -> Self {
         Self {
-            object: object.to_string(),
+            kind,
+            id: id.to_string(),
         }
     }
 }

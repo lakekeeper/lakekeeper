@@ -12,7 +12,12 @@ pub mod tables;
 pub(crate) mod tabular;
 pub mod views;
 
-use std::{collections::HashMap, fmt::Debug, marker::PhantomData, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::{Debug, Display},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 pub use compression_codec::{
     CompressionCodec, MAX_DECOMPRESSED_BYTES, decompress_metadata, metadata_reader,
@@ -20,7 +25,6 @@ pub use compression_codec::{
 use futures::future::BoxFuture;
 use iceberg::spec::{TableMetadata, ViewMetadata};
 use iceberg_ext::catalog::rest::IcebergErrorResponse;
-use itertools::{FoldWhile, Itertools};
 pub use namespace::{MAX_NAMESPACE_DEPTH, NAMESPACE_ID_PROPERTY, UNSUPPORTED_NAMESPACE_PROPERTIES};
 
 use crate::{
@@ -32,7 +36,7 @@ use crate::{
     request_metadata::ArcRequestMetadata,
     service::{
         CatalogStore, ReadTransaction,
-        authz::{Authorizer, CatalogWarehouseAction, require_soft_deletion_skip},
+        authz::{Authorizer, CatalogWarehouseAction, ListedPage, require_soft_deletion_skip},
         events::{APIEventContext, EventDispatcher},
         requested_objects::WarehouseDecisionScope,
         secrets::SecretStore,
@@ -132,9 +136,8 @@ pub(crate) async fn authorize_soft_deletion_skip<A: Authorizer>(
         warehouse.warehouse().warehouse_id,
         CatalogWarehouseAction::ModifySoftDeletion,
     );
-    let result =
-        require_soft_deletion_skip(authorizer, event_ctx.request_metadata(), warehouse).await;
-    event_ctx.record_authorization_result(result)?;
+    let result = require_soft_deletion_skip(authorizer, &event_ctx.deciding(), warehouse).await;
+    event_ctx.record_decided(result)?;
     Ok(())
 }
 
@@ -159,6 +162,8 @@ pub struct UnfilteredPage<Entity, EntityId> {
     pub authz_approved: Vec<bool>,
     pub n_filtered: usize,
     pub page_size: usize,
+    /// The step that decided `authz_approved`.
+    decided_in: ListedPage,
 }
 
 impl<T, Z> Debug for UnfilteredPage<T, Z> {
@@ -172,7 +177,7 @@ impl<T, Z> Debug for UnfilteredPage<T, Z> {
     }
 }
 
-impl<Entity, EntityId> UnfilteredPage<Entity, EntityId> {
+impl<Entity, EntityId: Display> UnfilteredPage<Entity, EntityId> {
     #[must_use]
     pub(crate) fn new(
         entities: Vec<Entity>,
@@ -180,6 +185,7 @@ impl<Entity, EntityId> UnfilteredPage<Entity, EntityId> {
         page_tokens: Vec<String>,
         authz_approved_items: Vec<bool>,
         page_size: usize,
+        decided_in: ListedPage,
     ) -> Self {
         let n_filtered = authz_approved_items
             .iter()
@@ -192,6 +198,7 @@ impl<Entity, EntityId> UnfilteredPage<Entity, EntityId> {
             authz_approved: authz_approved_items,
             n_filtered,
             page_size,
+            decided_in,
         }
     }
 
@@ -203,28 +210,29 @@ impl<Entity, EntityId> UnfilteredPage<Entity, EntityId> {
         self,
         n: usize,
     ) -> (Vec<Entity>, Vec<EntityId>, Option<String>) {
-        let (entities, ids, token) = self
+        let mut entities = Vec::new();
+        let mut entity_ids = Vec::new();
+        let mut last_token = None;
+        let mut rows = self
             .authz_approved
             .into_iter()
             .zip(self.entities)
             .zip(self.entity_ids)
-            .zip(self.page_tokens)
-            .fold_while(
-                (vec![], vec![], None),
-                |(mut entities, mut entity_ids, _), (((authz, entity), id), token)| {
-                    if authz {
-                        entities.push(entity);
-                        entity_ids.push(id);
-                        if entities.len() == n {
-                            return FoldWhile::Done((entities, entity_ids, Some(token)));
-                        }
-                    }
-                    FoldWhile::Continue((entities, entity_ids, Some(token)))
-                },
-            )
-            .into_inner();
+            .zip(self.page_tokens);
+        for (((is_approved, entity), id), token) in rows.by_ref() {
+            last_token = Some(token);
+            if is_approved {
+                entities.push(entity);
+                entity_ids.push(id);
+                if entities.len() == n {
+                    break;
+                }
+            }
+        }
+        let not_reached = rows.map(|((_, id), _)| id.to_string()).collect();
+        self.decided_in.did_not_reach(&not_reached);
 
-        (entities, ids, token)
+        (entities, entity_ids, last_token)
     }
 
     #[must_use]
@@ -239,7 +247,7 @@ impl<Entity, EntityId> UnfilteredPage<Entity, EntityId> {
 /// page: an authorizer may read the catalog itself, and a connection held meanwhile lets
 /// concurrent lists exhaust the read pool. `fetch_fn` must return fewer rows than asked
 /// only at the end of the data.
-pub(crate) async fn fetch_until_full_page<'a, Entity, EntityId, Page, C: CatalogStore>(
+pub(crate) async fn fetch_until_full_page<'a, Entity, EntityId: Display, Page, C: CatalogStore>(
     page_size: Option<i64>,
     page_token: PageToken,
     catalog_state: C::State,
@@ -328,7 +336,7 @@ async fn read_page<C: CatalogStore, Page>(
 
 #[cfg(test)]
 mod tests {
-    use super::UnfilteredPage;
+    use super::{ListedPage, UnfilteredPage};
 
     #[test]
     fn test_full_page_ends_at_token_of_last_approved_entity() {
@@ -342,6 +350,7 @@ mod tests {
             ],
             vec![true, false, true],
             3,
+            ListedPage::default(),
         );
 
         let (entities, ids, token) = page.take_n_authz_approved(1);

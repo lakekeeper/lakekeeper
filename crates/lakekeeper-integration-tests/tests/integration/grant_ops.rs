@@ -44,7 +44,7 @@ use lakekeeper::{
             AllowAllAuthorizer, GrantFilter, GrantResource, GrantSpec, ResourceType, UserOrRoleId,
             tests::HidingAuthorizer,
         },
-        events::{EventListener, GrantsChangedEvent},
+        events::{AuthorizationPurpose, EventListener, GrantsChangedEvent},
         warehouse_cache::WAREHOUSE_CACHE,
     },
 };
@@ -2336,6 +2336,13 @@ async fn every_grant_route_is_reachable_through_the_router(pool: PgPool) {
 async fn grantable_privileges_mark_the_whole_vocabulary(pool: PgPool) {
     let f = setup(pool).await;
     let table_id = create_table_returning_id(&f.ctx, f.warehouse_id, "grant_avail", "t1").await;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
 
     let warehouse = Server::get_warehouse_grantable_privileges(
         f.warehouse_id,
@@ -2367,6 +2374,22 @@ async fn grantable_privileges_mark_the_whole_vocabulary(pool: PgPool) {
             .len(),
         "the per-resource list is the same vocabulary the deployment publishes"
     );
+
+    // The record has one answer for each privilege, and no question that nobody decided.
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+    let (succeeded, _) = listener.recorded_authorizations();
+    let answers: Vec<_> = succeeded[0]
+        .iter()
+        .map(|entry| (entry.purpose, entry.action.log_string(), entry.allowed))
+        .collect();
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let granting = format!("apply_grants(privileges=[{name}])");
+            (AuthorizationPurpose::Response, granting, Some(true))
+        })
+        .collect();
+    assert_eq!(answers, expected);
 
     // The table level publishes the table vocabulary, not the warehouse's.
     let table = Server::get_table_grantable_privileges(

@@ -44,7 +44,7 @@ use crate::{
         X_BREAK_GLASS_HEADER_NAME, X_PROJECT_ID_HEADER_NAME, X_REQUEST_ID_HEADER_NAME,
         create_request_metadata_with_trace_and_project_fn,
     },
-    request_tracing::{MakeRequestUuid7, RestMakeSpan},
+    request_tracing::{MakeRequestUuid7, RestMakeSpan, limit_request_id},
     service::{
         CatalogStore, EndpointStatisticsTrackerTx, SecretStore, ServerAuthentication, State,
         admission::AdmissionGates,
@@ -173,6 +173,15 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N: Authenticator + 
     }
 }
 
+/// Logs the body of each request if the configuration asks for it.
+fn with_request_body_logging<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
+    if CONFIG.debug.log_request_bodies {
+        router.layer(axum::middleware::from_fn(print_request_body))
+    } else {
+        router
+    }
+}
+
 /// Create a new router with the given `RouterArgs`
 ///
 /// # Errors
@@ -249,13 +258,11 @@ pub async fn new_full_router<
         .nest("/management/v1", management_routes)
         .nest("/lakekeeper/v1", generic_table_routes);
     // Applied before `/health` is added so liveness/readiness probes are unaffected.
-    let mut router = with_maintenance_gate(router, authorizer.read_only_post_paths())
+    let router = with_maintenance_gate(router, authorizer.read_only_post_paths())
         .layer(DefaultBodyLimit::max(CONFIG.max_request_body_size));
 
-    // Apply request body logging middleware FIRST, before any other middleware that might consume the body
-    if CONFIG.debug.log_request_bodies {
-        router = router.layer(axum::middleware::from_fn(print_request_body));
-    }
+    // Before any other middleware that might consume the body.
+    let router = with_request_body_logging(router);
 
     // Wraps the authentication layer, so that a request rejected there carries
     // the cache directives too. `/health` is mounted below, outside the wrap.
@@ -282,6 +289,7 @@ pub async fn new_full_router<
         ))
         .layer(
             ServiceBuilder::new()
+                .map_request(limit_request_id)
                 .set_x_request_id(MakeRequestUuid7)
                 .layer(SetSensitiveHeadersLayer::new([
                     axum::http::header::AUTHORIZATION,
@@ -777,10 +785,13 @@ mod test {
             ))
             .layer(
                 tower::ServiceBuilder::new()
+                    .map_request(crate::request_tracing::limit_request_id)
                     .set_x_request_id(crate::request_tracing::MakeRequestUuid7)
                     .propagate_x_request_id(),
             )
     }
+
+    use crate::request_tracing::MAX_REQUEST_ID_BYTES;
 
     async fn request_id_seen(sent: Option<&str>) -> (String, String) {
         let mut request = Request::builder()
@@ -803,11 +814,16 @@ mod test {
     }
 
     /// One id names the request in the response header, the span, and `RequestMetadata`, the
-    /// source for audit records and events. A client id is kept whatever its form.
+    /// source for audit records and events. A client id is kept whatever its
+    /// form, up to the longest length.
     #[tokio::test]
     async fn the_request_id_is_one_value_everywhere() {
         let (header, recorded) = request_id_seen(Some("abc")).await;
         assert_eq!((header.as_str(), recorded.as_str()), ("abc", "abc"));
+
+        let longest = "i".repeat(MAX_REQUEST_ID_BYTES);
+        let (header, recorded) = request_id_seen(Some(&format!("{longest}j"))).await;
+        assert_eq!((&header, &recorded), (&longest, &longest));
 
         let (header, recorded) = request_id_seen(None).await;
         assert_eq!(

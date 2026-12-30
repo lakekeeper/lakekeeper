@@ -11,19 +11,14 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        namespace::require_namespace_by_name,
+        namespace::decide_listing_of_namespace,
         require_warehouse_id,
         tabular::{authorize_entities, fetch_entities},
     },
     service::{
-        CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State,
-        authz::{
-            AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogViewAction,
-        },
-        events::{
-            APIEventContext,
-            context::{ResolvedNamespace, authz_to_error_no_audit},
-        },
+        CatalogStore, CatalogTabularOps, SecretStore, State,
+        authz::{AuthZViewOps, Authorizer, CatalogNamespaceAction, CatalogViewAction},
+        events::APIEventContext,
     },
 };
 
@@ -50,37 +45,22 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
         CatalogNamespaceAction::ListViews,
     );
 
-    let authz_result = require_namespace_by_name(
+    let decided = decide_listing_of_namespace(
         &state.v1_state,
-        event_ctx.request_metadata(),
-        CachePolicy::Use,
+        &event_ctx.deciding(),
         warehouse_id,
         &provided_namespace,
-        CatalogNamespaceAction::ListViews,
+        event_ctx.action().clone(),
     )
-    .await
-    .map(|namespace| (namespace.to_batch(), namespace));
+    .await;
     let v1_state = state.v1_state.clone();
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (batch, namespace)) = event_ctx.record_authorization_result(authz_result)?;
-
-    let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-        warehouse: namespace.warehouse().clone(),
-        namespace: namespace.namespace().namespace.clone(),
-    }));
+    let (record, (namespace, can_list_everything)) = event_ctx.record_listing(decided)?;
+    let record = Arc::new(record);
+    let batch = namespace.to_batch();
 
     // ------------------- BUSINESS LOGIC -------------------
-    let [can_list_everything] = authorizer
-        .are_allowed_namespace_actions_arr(
-            event_ctx.request_metadata(),
-            None,
-            &namespace,
-            [CatalogNamespaceAction::ListEverything],
-        )
-        .await
-        .map_err(authz_to_error_no_audit)?
-        .into_inner();
     let (_, namespace) = namespace.into_parts();
     let (view_infos, view_uuids, next_page_token) =
         crate::server::fetch_until_full_page::<_, _, _, C>(
@@ -94,7 +74,7 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
                 can_list_everything,
                 v1_state,
                 authorizer,
-                event_ctx
+                record
             ),
         )
         .await?;

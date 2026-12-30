@@ -1,20 +1,26 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
-use crate::{
-    api::RequestMetadata,
-    service::{
-        Actor, ServerId,
-        authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogServerAction,
-            IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+use crate::service::{
+    Actor, ServerId,
+    authz::{
+        AskedAction, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+        AuthorizationDecision, AuthorizationInternalError, Authorizer,
+        AuthzBackendErrorOrBadRequest, AuthzBadRequest, BackendUnavailableOrCountMismatch,
+        CannotInspectPermissions, CatalogServerAction, DecidingRequest, IsAllowedActionError,
+        MustUse, UserOrRole,
+        access_check::{
+            AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
         },
-        events::{
-            AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedRole,
-            delegate_authorization_failure_source,
+        guard::require_answer,
+        role::role_entity,
+    },
+    events::{
+        AuthorizationFailureReason, AuthorizationFailureSource,
+        context::{
+            AuthnAction, EntityDescriptor, EntityField, EntityType, ManagementAction,
+            UserProvidedRole,
         },
+        delegate_authorization_failure_source,
     },
 };
 pub trait ServerAction
@@ -167,12 +173,12 @@ delegate_authorization_failure_source!(RequireServerActionError => {
 pub trait AuthZServerOps: Authorizer {
     async fn is_allowed_server_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
-        action: impl Into<Self::ServerAction> + Send + Sync + Clone,
+        action: impl Into<AskedAction<Self::ServerAction>> + Send + Sync + Clone,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let decisions = self
-            .are_allowed_server_actions_vec(metadata, for_user, &[action])
+            .are_allowed_server_actions_vec(deciding, for_user, &[action])
             .await?
             .into_allowed();
         let [decision] = decisions[..] else {
@@ -181,28 +187,43 @@ pub trait AuthZServerOps: Authorizer {
         Ok(decision.into())
     }
 
-    async fn are_allowed_server_actions_vec<A: Into<Self::ServerAction> + Send + Sync + Clone>(
+    async fn are_allowed_server_actions_vec<
+        A: Into<AskedAction<Self::ServerAction>> + Send + Sync + Clone,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<(Self::ServerAction, _)> = actions
+        let actions: Vec<ActionToDecide<(), Self::ServerAction>> = actions
             .iter()
-            .map(|action| (action.clone().into(), AccessCheckFacts::CONTROL_PLANE))
+            .map(|action| {
+                let asked: AskedAction<Self::ServerAction> = action.clone().into();
+                let question = deciding.question(&asked, || server_entity(self.server_id()));
+                ActionToDecide {
+                    object: (),
+                    action: asked.action,
+                    facts: AccessCheckFacts::CONTROL_PLANE,
+                    question,
+                }
+            })
             .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::for_user(for_user),
-            "server",
+            ObjectKind {
+                name: "server",
+                id: |(): &()| self.server_id().to_string(),
+            },
             actions,
             |undecided, principal| {
+                let questions: Vec<_> = undecided.into_iter().map(|((), asked)| asked).collect();
                 Box::pin(async move {
                     self.are_allowed_server_actions_impl(
-                        metadata,
+                        deciding,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                     )
                     .await
                 })
@@ -212,28 +233,27 @@ pub trait AuthZServerOps: Authorizer {
         .map(MustUse::from)
     }
 
+    /// Requires `action` on the server, for `for_user`, or for the caller if `None`.
     async fn require_server_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
-        action: impl Into<Self::ServerAction> + Send + Sync + Clone,
+        action: impl Into<AskedAction<Self::ServerAction>> + Send,
     ) -> Result<(), RequireServerActionError> {
-        let action = action.into();
-        if self
-            .is_allowed_server_action(metadata, for_user, action.clone())
-            .await?
-            .into_inner()
-        {
-            Ok(())
-        } else {
-            Err(AuthZServerActionForbidden::new(self.server_id(), &action).into())
-        }
+        let asked: AskedAction<Self::ServerAction> = action.into();
+        let action = asked.action.clone();
+        let decisions = self
+            .are_allowed_server_actions_vec(deciding, for_user, &[asked])
+            .await;
+        require_answer(decisions, || {
+            AuthZServerActionForbidden::new(self.server_id(), &action).into()
+        })
     }
 
     async fn check_actor(
         &self,
+        deciding: &DecidingRequest<'_>,
         actor: &Actor,
-        request_metadata: &RequestMetadata,
     ) -> Result<(), CheckActorError> {
         match actor {
             Actor::Principal(_user_id) => Ok(()),
@@ -242,11 +262,15 @@ pub trait AuthZServerOps: Authorizer {
                 principal,
                 assumed_role,
             } => {
-                let assume_role_allowed = self
-                    .check_assume_role_impl(principal, assumed_role, request_metadata)
-                    .await?;
+                let asked = AskedAction::named((), AuthnAction::AssumeRole.descriptor());
+                let question = deciding.question(&asked, || role_entity(assumed_role.id));
+                let decision = self
+                    .check_assume_role_impl(principal, assumed_role, deciding)
+                    .await;
+                let answer = decision.as_ref().ok().map(std::slice::from_ref);
+                deciding.answered(vec![question], None, answer);
 
-                if assume_role_allowed {
+                if decision?.allowed {
                     Ok(())
                 } else {
                     Err(AssumeRoleForbidden::new(UserProvidedRole::Ident {
@@ -259,25 +283,25 @@ pub trait AuthZServerOps: Authorizer {
         }
     }
 
-    async fn can_search_users(
-        &self,
-        metadata: &RequestMetadata,
-    ) -> Result<MustUse<bool>, AuthzBackendErrorOrBadRequest> {
-        if metadata.bypasses_control_plane_authz(None) {
-            Ok(true)
-        } else {
-            self.can_search_users_impl(metadata).await
-        }
-        .map(MustUse::from)
-    }
-
     async fn require_search_users(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
     ) -> Result<(), RequireServerActionError> {
-        let can_search = self.can_search_users(metadata).await?;
-
-        if can_search.into_inner() {
+        let asked = AskedAction::named((), ManagementAction::SearchUsers.descriptor());
+        let question = deciding.question(&asked, || server_entity(self.server_id()));
+        let can_search = if deciding.bypasses_control_plane_authz(None) {
+            Ok(true)
+        } else {
+            self.can_search_users_impl(deciding).await
+        };
+        let decision = can_search.as_ref().ok().copied();
+        let decision = decision.map(AuthorizationDecision::from);
+        deciding.answered(
+            vec![question],
+            None,
+            decision.as_ref().map(std::slice::from_ref),
+        );
+        if can_search? {
             Ok(())
         } else {
             Err(AuthZServerActionForbidden {
@@ -290,3 +314,8 @@ pub trait AuthZServerOps: Authorizer {
 }
 
 impl<T> AuthZServerOps for T where T: Authorizer {}
+
+/// The server as an entry of a record names it.
+pub(crate) fn server_entity(server_id: ServerId) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::Server).field(EntityField::ServerId, &server_id)
+}

@@ -2,6 +2,8 @@
 //! open.
 
 use super::DecisionScope;
+#[cfg(feature = "s3-signer")]
+use super::WarehouseDecisionScope;
 use crate::{WarehouseId, service::events::context::EntityType};
 
 /// An object a request named that is missing, or whose warehouse or namespace is missing,
@@ -167,6 +169,18 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
         match self.found_or_missing {
             FoundOrMissing::Found(scope) => Ok(scope),
             FoundOrMissing::Missing(missing) => Err(answer(missing)),
+        }
+    }
+}
+
+#[cfg(feature = "s3-signer")]
+impl AwaitingAuthorization<WarehouseDecisionScope> {
+    /// The storage profile of the warehouse, to read what a request asks for in it. Nothing of
+    /// it may reach the caller before the decision.
+    pub(crate) fn storage_profile(&self) -> Option<&crate::service::storage::StorageProfile> {
+        match &self.found_or_missing {
+            FoundOrMissing::Found(scope) => Some(&scope.warehouse().storage_profile),
+            FoundOrMissing::Missing(_) => None,
         }
     }
 }

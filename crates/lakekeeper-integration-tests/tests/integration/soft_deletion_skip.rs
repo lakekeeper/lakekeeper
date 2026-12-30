@@ -763,13 +763,15 @@ async fn register_overwrite_of_an_active_table_in_soft_deletion_warehouse_needs_
         .await
         .unwrap();
     assert_eq!(s.table_id("t").await, source_id);
-    assert_eq!(listener.settled_counts(7, 1).await, (7, 1));
+    // The register that succeeds also records what the caller may do on the new table.
+    assert_eq!(listener.settled_counts(8, 1).await, (8, 1));
     let (succeeded, failed) = listener.recorded_actions();
     assert_eq!(failed, vec![skip_record()]);
     let drops_and_skips = succeeded
         .into_iter()
         .filter(|actions| {
-            !["create_table", "register_table"].contains(&actions[0].action_name.as_str())
+            !["create_table", "register_table", "get_metadata"]
+                .contains(&actions[0].action_name.as_str())
         })
         .collect();
     assert_eq!(
@@ -793,7 +795,7 @@ async fn register_overwrite_with_the_same_table_in_soft_deletion_warehouse_needs
     // The table keeps its record in the authorizer.
     assert_eq!(s.authz.table_hooks().split_off(hooks_before), Vec::new());
     // With the same table UUID, the drop is not recorded as forced.
-    assert_eq!(listener.settled_counts(3, 0).await, (3, 0));
+    assert_eq!(listener.settled_counts(4, 0).await, (4, 0));
     let (succeeded, failed) = listener.recorded_actions();
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(
@@ -825,7 +827,7 @@ async fn register_overwrite_of_a_staged_table_needs_no_extra_right(pool: PgPool)
         .await
         .unwrap();
     assert_eq!(s.state(Kind::Table, "staged").await, Found::Active);
-    assert_eq!(listener.settled_counts(3, 0).await, (3, 0));
+    assert_eq!(listener.settled_counts(4, 0).await, (4, 0));
     let (succeeded, failed) = listener.recorded_actions();
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(

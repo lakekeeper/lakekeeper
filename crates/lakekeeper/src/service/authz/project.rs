@@ -4,18 +4,22 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
     ProjectId,
-    api::RequestMetadata,
     service::{
         ArcProjectId,
         authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogProjectAction,
-            IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            AskedAction, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer,
+            AuthzBackendErrorOrBadRequest, AuthzBadRequest, BackendUnavailableOrCountMismatch,
+            CannotInspectPermissions, CatalogProjectAction, DecidingRequest, IsAllowedActionError,
+            MustUse, UserOrRole,
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
+            },
+            guard::require_answer,
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
+            context::{EntityDescriptor, EntityField, EntityType},
             delegate_authorization_failure_source,
         },
     },
@@ -117,40 +121,50 @@ delegate_authorization_failure_source!(RequireProjectActionError => {
 pub trait AuthZProjectOps: Authorizer {
     async fn list_projects(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
     ) -> Result<ListProjectsResponse, AuthzBackendErrorOrBadRequest> {
-        if metadata.bypasses_control_plane_authz(None) {
+        if deciding.bypasses_control_plane_authz(None) {
             Ok(ListProjectsResponse::All)
         } else {
-            self.list_projects_impl(metadata).await
+            self.list_projects_impl(deciding).await
         }
     }
 
-    async fn are_allowed_project_actions_vec<A: Into<Self::ProjectAction> + Send + Clone + Sync>(
+    async fn are_allowed_project_actions_vec<
+        A: Into<AskedAction<Self::ProjectAction>> + Send + Clone + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         projects_with_actions: &[(&ArcProjectId, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((&ArcProjectId, Self::ProjectAction), _)> = projects_with_actions
-            .iter()
-            .map(|(project_id, action)| {
-                (
-                    (*project_id, action.clone().into()),
-                    AccessCheckFacts::CONTROL_PLANE,
-                )
-            })
-            .collect();
+        let actions: Vec<ActionToDecide<&ArcProjectId, Self::ProjectAction>> =
+            projects_with_actions
+                .iter()
+                .map(|(project_id, action)| {
+                    let asked: AskedAction<Self::ProjectAction> = action.clone().into();
+                    let question = deciding.question(&asked, || project_entity(project_id));
+                    ActionToDecide {
+                        object: *project_id,
+                        action: asked.action,
+                        facts: AccessCheckFacts::CONTROL_PLANE,
+                        question,
+                    }
+                })
+                .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::for_user(for_user),
-            "project",
+            ObjectKind {
+                name: "project",
+                id: |project_id: &&ArcProjectId| project_id.to_string(),
+            },
             actions,
             |undecided, principal| {
                 Box::pin(async move {
                     self.are_allowed_project_actions_impl(
-                        metadata,
+                        deciding,
                         principal.user.as_ref(),
                         &undecided,
                     )
@@ -164,22 +178,33 @@ pub trait AuthZProjectOps: Authorizer {
 
     async fn are_projects_included_in_list(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         projects: &[&ArcProjectId],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        let include =
+            AskedAction::<CatalogProjectAction>::from(CatalogProjectAction::IncludeInList);
         let actions = projects
             .iter()
-            .map(|project_id| (*project_id, AccessCheckFacts::CONTROL_PLANE))
+            .map(|project_id| ActionToDecide {
+                object: *project_id,
+                action: (),
+                facts: AccessCheckFacts::CONTROL_PLANE,
+                question: deciding.question(&include, || project_entity(project_id)),
+            })
             .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::caller(),
-            "project",
+            ObjectKind {
+                name: "project",
+                id: |project_id: &&ArcProjectId| project_id.to_string(),
+            },
             actions,
             |undecided, _| {
+                let projects: Vec<_> = undecided.into_iter().map(|(project, _)| project).collect();
                 Box::pin(async move {
-                    self.are_projects_included_in_list_impl(metadata, &undecided)
+                    self.are_projects_included_in_list_impl(deciding, &projects)
                         .await
                 })
             },
@@ -190,13 +215,13 @@ pub trait AuthZProjectOps: Authorizer {
 
     async fn is_allowed_project_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         project_id: &ArcProjectId,
-        action: impl Into<Self::ProjectAction> + Send + Sync + Clone,
+        action: impl Into<AskedAction<Self::ProjectAction>> + Send + Sync + Clone,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let decisions = self
-            .are_allowed_project_actions_vec(metadata, for_user, &[(project_id, action)])
+            .are_allowed_project_actions_vec(deciding, for_user, &[(project_id, action)])
             .await?
             .into_allowed();
         let [decision] = decisions[..] else {
@@ -207,21 +232,24 @@ pub trait AuthZProjectOps: Authorizer {
 
     async fn require_project_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         project_id: &ArcProjectId,
-        action: impl Into<Self::ProjectAction> + Send + Sync + Clone,
+        action: impl Into<AskedAction<Self::ProjectAction>> + Send,
     ) -> Result<(), RequireProjectActionError> {
-        let action = action.into();
-        if self
-            .is_allowed_project_action(metadata, None, project_id, action.clone())
-            .await?
-            .into_inner()
-        {
-            Ok(())
-        } else {
-            Err(AuthZProjectActionForbidden::new(project_id.clone(), &action).into())
-        }
+        let asked: AskedAction<Self::ProjectAction> = action.into();
+        let action = asked.action.clone();
+        let decisions = self
+            .are_allowed_project_actions_vec(deciding, None, &[(project_id, asked)])
+            .await;
+        require_answer(decisions, || {
+            AuthZProjectActionForbidden::new(project_id.clone(), &action).into()
+        })
     }
 }
 
 impl<T> AuthZProjectOps for T where T: Authorizer {}
+
+/// The entity a record names for a project.
+pub(crate) fn project_entity(project_id: &ProjectId) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::Project).field(EntityField::ProjectId, project_id)
+}

@@ -1,21 +1,22 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
-use crate::{
-    api::RequestMetadata,
-    service::{
-        ArcProjectId, ArcRole, CatalogBackendError, GetRoleInProjectError, InvalidPaginationToken,
-        Role, RoleId, RoleIdNotFoundInProject,
-        authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogRoleAction,
-            IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+use crate::service::{
+    ArcProjectId, ArcRole, CatalogBackendError, GetRoleInProjectError, InvalidPaginationToken,
+    Role, RoleId, RoleIdNotFoundInProject,
+    authz::{
+        AskedAction, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+        AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+        BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogRoleAction,
+        DecidingRequest, IsAllowedActionError, MustUse, UserOrRole,
+        access_check::{
+            AccessCheckFacts, ActingPrincipal, ActionToDecide, ObjectKind, are_allowed_actions,
         },
-        events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
-            delegate_authorization_failure_source,
-        },
+        guard::require_answer,
+    },
+    events::{
+        AuthorizationFailureReason, AuthorizationFailureSource,
+        context::{EntityDescriptor, EntityField, EntityType},
+        delegate_authorization_failure_source,
     },
 };
 
@@ -193,13 +194,13 @@ pub trait AuthZRoleOps: Authorizer {
 
     async fn is_allowed_role_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         role: &Role,
-        action: impl Into<Self::RoleAction> + Send + Clone + Sync,
+        action: impl Into<AskedAction<Self::RoleAction>> + Send + Clone + Sync,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let decisions = self
-            .are_allowed_role_actions_vec(metadata, for_user, &[(role, action)])
+            .are_allowed_role_actions_vec(deciding, for_user, &[(role, action)])
             .await?
             .into_allowed();
         let [decision] = decisions[..] else {
@@ -208,31 +209,40 @@ pub trait AuthZRoleOps: Authorizer {
         Ok(decision.into())
     }
 
-    async fn are_allowed_role_actions_vec<A: Into<Self::RoleAction> + Send + Clone + Sync>(
+    async fn are_allowed_role_actions_vec<
+        A: Into<AskedAction<Self::RoleAction>> + Send + Clone + Sync,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         roles_with_actions: &[(&Role, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((&Role, Self::RoleAction), _)> = roles_with_actions
+        let actions: Vec<ActionToDecide<&Role, Self::RoleAction>> = roles_with_actions
             .iter()
             .map(|(role, action)| {
-                (
-                    (*role, action.clone().into()),
-                    AccessCheckFacts::CONTROL_PLANE,
-                )
+                let asked: AskedAction<Self::RoleAction> = action.clone().into();
+                let question = deciding.question(&asked, || role_entity(role.id));
+                ActionToDecide {
+                    object: *role,
+                    action: asked.action,
+                    facts: AccessCheckFacts::CONTROL_PLANE,
+                    question,
+                }
             })
             .collect();
         are_allowed_actions(
-            metadata,
+            deciding,
             None,
             ActingPrincipal::for_user(for_user),
-            "role",
+            ObjectKind {
+                name: "role",
+                id: |role: &&Role| role.id.to_string(),
+            },
             actions,
             |undecided, principal| {
                 Box::pin(async move {
                     self.are_allowed_role_actions_impl(
-                        metadata,
+                        deciding,
                         principal.user.as_ref(),
                         &undecided,
                     )
@@ -246,23 +256,29 @@ pub trait AuthZRoleOps: Authorizer {
 
     async fn require_role_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         role: Result<ArcRole, GetRoleInProjectError>,
-        action: impl Into<Self::RoleAction> + Send,
+        action: impl Into<AskedAction<Self::RoleAction>> + Send,
     ) -> Result<ArcRole, RequireRoleActionError> {
-        let role = self.require_role_presence(role)?;
-
-        let action = action.into();
-        if self
-            .is_allowed_role_action(metadata, None, &role, action.clone())
-            .await?
-            .into_inner()
-        {
-            Ok(role)
-        } else {
-            Err(AuthZRoleActionForbidden::new(role.id, &action).into())
-        }
+        let role = match self.require_role_presence(role) {
+            Ok(role) => role,
+            Err(error) => return Err(error),
+        };
+        let asked: AskedAction<Self::RoleAction> = action.into();
+        let action = asked.action.clone();
+        let decisions = self
+            .are_allowed_role_actions_vec(deciding, None, &[(&*role, asked)])
+            .await;
+        require_answer(decisions, || {
+            AuthZRoleActionForbidden::new(role.id, &action).into()
+        })
+        .map(|()| role)
     }
 }
 
 impl<T> AuthZRoleOps for T where T: Authorizer {}
+
+/// The entity a record names for a role.
+pub(crate) fn role_entity(role_id: RoleId) -> EntityDescriptor {
+    EntityDescriptor::new(EntityType::Role).field(EntityField::RoleId, &role_id)
+}

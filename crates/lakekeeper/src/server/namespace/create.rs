@@ -5,13 +5,12 @@ use iceberg::NamespaceIdent;
 use super::require_namespace_by_name;
 use crate::{
     WarehouseId,
-    api::RequestMetadata,
     service::{
         ArcResolvedWarehouse, CachePolicy, CatalogStore, NamespaceHierarchy, SecretStore, State,
         WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction,
+            CatalogWarehouseAction, DecidingRequest,
         },
         requested_objects::resolve_warehouse_by_id,
     },
@@ -23,47 +22,44 @@ pub(super) async fn authorize_namespace_create<
     S: SecretStore,
 >(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     new_namespace: &NamespaceIdent,
     properties: Arc<BTreeMap<String, String>>,
 ) -> Result<(ArcResolvedWarehouse, Option<NamespaceHierarchy>), AuthZError> {
-    let authorizer = &state.authz;
     let name = new_namespace.as_ref().last().cloned().unwrap_or_default();
 
-    Ok(if let Some(parent) = new_namespace.parent() {
-        let (warehouse, parent_namespace) = require_namespace_by_name(
+    if let Some(parent) = new_namespace.parent() {
+        let action = CatalogNamespaceAction::CreateNamespace {
+            name: Some(name),
+            properties,
+        };
+        return require_namespace_by_name(
             state,
-            request_metadata,
+            deciding,
             CachePolicy::Use,
             warehouse_id,
             &parent,
-            CatalogNamespaceAction::CreateNamespace {
-                name: Some(name),
-                properties,
-            },
+            action,
         )
-        .await?
-        .into_parts();
-        (warehouse, Some(parent_namespace))
-    } else {
-        let warehouse = resolve_warehouse_by_id(
-            state,
-            CachePolicy::Use,
-            WarehouseStatus::active(),
-            warehouse_id,
-        )
-        .await?;
-        let warehouse = authorizer
-            .require_warehouse_action(
-                request_metadata,
-                warehouse,
-                CatalogWarehouseAction::CreateNamespace {
-                    name: Some(name),
-                    properties,
-                },
-            )
-            .await?;
-        (warehouse.into_warehouse(), None)
-    })
+        .await
+        .map(|parent| {
+            let (warehouse, parent) = parent.into_parts();
+            (warehouse, Some(parent))
+        });
+    }
+    let action = CatalogWarehouseAction::CreateNamespace {
+        name: Some(name),
+        properties,
+    };
+    let status = WarehouseStatus::active();
+    match resolve_warehouse_by_id(state, CachePolicy::Use, status, warehouse_id).await {
+        Ok(warehouse) => state
+            .authz
+            .require_warehouse_action(deciding, warehouse, action)
+            .await
+            .map(|warehouse| (warehouse.into_warehouse(), None))
+            .map_err(AuthZError::from),
+        Err(error) => Err(error.into()),
+    }
 }

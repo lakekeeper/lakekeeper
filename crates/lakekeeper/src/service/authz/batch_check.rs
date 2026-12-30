@@ -6,31 +6,35 @@
 //! found". When the caller may not see it, the check answers no, with or without
 //! `error_on_not_found`.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use itertools::Itertools as _;
 
 use super::{
-    AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
-    AuthZCannotUseWarehouseId, AuthZError, AuthorizationCountMismatch, AuthorizationDecision,
-    Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogTableAction,
-    CatalogViewAction, CatalogWarehouseAction, UserOrRole,
+    AskedAction, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
+    AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthorizationCountMismatch,
+    AuthorizationDecision, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
+    CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, DecidingRequest,
+    EventAction as _, UserOrRole,
     access_check::ActingPrincipal,
-    namespace::{CAN_SEE_PERMISSION, are_allowed_actions_on_namespaces},
+    entry,
+    namespace::{CAN_SEE_PERMISSION, are_allowed_actions_on_namespaces, namespace_entity},
     refusal_on,
-    tabular::{GenericTableKind, TableKind, TabularKind, ViewKind, are_allowed_tabular_actions},
+    tabular::{
+        GenericTableKind, TableKind, TabularCheck as CheckOnTabular, TabularKind, ViewKind,
+        are_allowed_tabular_actions,
+    },
     warehouse::are_allowed_actions_on_warehouses,
 };
 use crate::{
-    api::RequestMetadata,
     config::TRINO_OWNER_PROPERTY,
     service::{
         GenericTableIdentOrId, GenericTabularInfo, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
         NamespaceWithParent, TableIdentOrId, TableInfo, TabularIdentOrId, ViewIdentOrId, ViewInfo,
-        events::context::EntityType,
+        events::{
+            Authorization, AuthorizationPurpose,
+            context::{EntityType, ManagementAction},
+        },
         requested_objects::{
             AwaitingAuthorization, CheckedObjectsDecisionScope, FoundOrMissing, MissingObject,
             NamedTabular, ObjectBatchDecisionScope,
@@ -167,6 +171,69 @@ pub(crate) struct CheckAnswers {
     /// check. The new name at the end of a namespace move's destination stays as the check
     /// gives it.
     pub(crate) stored_paths: HashMap<usize, Vec<String>>,
+    /// Whether the caller may see the namespace that the path in a check's action names, by the
+    /// position of the check: an entry of the check in the record, and never part of the answer,
+    /// which must not tell that a hidden namespace exists. A missing namespace is refused.
+    pub(crate) path_visibility: HashMap<usize, Authorization>,
+    /// What ends the batch, with the position of the first check it leaves without an answer: of
+    /// several failures the one that comes first in the request.
+    pub(crate) failure: Option<(usize, AuthZError)>,
+}
+
+impl CheckAnswers {
+    fn failed(index: usize, error: AuthZError) -> Self {
+        Self {
+            failure: Some((index, error)),
+            ..Self::default()
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.decisions.extend(other.decisions);
+        self.stored_paths.extend(other.stored_paths);
+        self.path_visibility.extend(other.path_visibility);
+        self.failure = self
+            .failure
+            .into_iter()
+            .chain(other.failure)
+            .min_by_key(|(index, _)| *index);
+        self
+    }
+}
+
+/// The checks of a batch check, by warehouse, with their objects found or missing.
+#[derive(Debug)]
+pub(crate) struct ChecksToAnswer(
+    Vec<(
+        FoundOrMissing<CheckedObjectsDecisionScope>,
+        Vec<PrincipalChecks>,
+    )>,
+);
+
+impl ChecksToAnswer {
+    /// With `error_on_not_found`, the first check in request order that names a missing object,
+    /// or whose path names a missing namespace, fails the batch.
+    ///
+    /// # Errors
+    /// The "not found" of that object or namespace.
+    pub(crate) fn open(
+        warehouses: Vec<ChecksInWarehouse>,
+        error_on_not_found: bool,
+    ) -> Result<Self, AuthZError> {
+        let warehouses: Vec<_> = warehouses
+            .into_iter()
+            .map(|warehouse| (warehouse.objects.open_for_decision(), warehouse.checks))
+            .collect();
+        if error_on_not_found
+            && let Some((_, not_found)) = warehouses
+                .iter()
+                .filter_map(|(objects, checks)| first_not_found(objects, checks))
+                .min_by_key(|(index, _)| *index)
+        {
+            return Err(not_found);
+        }
+        Ok(Self(warehouses))
+    }
 }
 
 /// The decisions on the actions of each check of `warehouses`, each with the position of its
@@ -179,57 +246,68 @@ pub(crate) struct CheckAnswers {
 /// depend on whether the identity a check is for may see it.
 ///
 /// A check on a missing object is denied, and so is a check whose path names a missing
-/// namespace. With `error_on_not_found`, the first such check in request order fails the
-/// batch with the "not found" of that object or namespace, before any decision. A check whose
-/// path names a namespace the caller may not see is denied, with or without
-/// `error_on_not_found`.
+/// namespace. A check whose path names a namespace the caller may not see is denied, with or
+/// without `error_on_not_found`.
 ///
-/// # Errors
-/// "Not found" as above, or the authorizer's error.
+/// All checks are answered, also if one fails the batch: the record shows each answer, and
+/// neither the record nor the error depends on which answer comes first. A failure is
+/// `CannotInspectPermissions` or the authorizer's error.
+///
+/// Of the decisions on the tabulars, the log of `deciding` gets only whether the caller may
+/// inspect the permissions of the principals the checks name. The caller lists the checks.
 pub(crate) async fn answer_checks<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
-    warehouses: Vec<ChecksInWarehouse>,
-    error_on_not_found: bool,
-) -> Result<CheckAnswers, AuthZError> {
-    let warehouses: Vec<_> = warehouses
-        .into_iter()
-        .map(|warehouse| (warehouse.objects.open_for_decision(), warehouse.checks))
+    deciding: &DecidingRequest<'_>,
+    ChecksToAnswer(warehouses): &ChecksToAnswer,
+) -> CheckAnswers {
+    // The checks of a step run at the same time. Each step opens before they start, in request
+    // order, so the order of the log does not depend on which answer comes first.
+    let steps: Vec<_> = warehouses
+        .iter()
+        .filter_map(|(objects, checks)| match objects {
+            FoundOrMissing::Found(objects) => Some((objects, checks, deciding.step())),
+            FoundOrMissing::Missing(_) => None,
+        })
         .collect();
-    if error_on_not_found
-        && let Some((_, not_found)) = warehouses
-            .iter()
-            .filter_map(|(objects, checks)| first_not_found(objects, checks))
-            .min_by_key(|(index, _)| *index)
-    {
-        return Err(not_found);
-    }
-    let answers = futures::future::try_join_all(
-        warehouses
-            .iter()
-            .filter_map(|(objects, checks)| match objects {
-                FoundOrMissing::Found(objects) => Some((objects, checks)),
-                FoundOrMissing::Missing(_) => None,
-            })
-            .map(|(objects, checks)| async move {
-                let visible =
-                    path_namespaces_the_caller_may_see(authorizer, metadata, objects, checks)
-                        .await?;
-                futures::future::try_join_all(checks.iter().map(|principal| {
-                    answer_checks_of(authorizer, metadata, objects, principal, &visible)
-                }))
+    let answers =
+        futures::future::join_all(steps.iter().map(|(objects, checks, deciding)| async move {
+            let visible =
+                match path_namespaces_the_caller_may_see(authorizer, deciding, objects, checks)
+                    .await
+                {
+                    Ok(visible) => visible,
+                    Err(error) => return CheckAnswers::failed(first_position(checks), error),
+                };
+            let principals: Vec<_> = checks
+                .iter()
+                .map(|principal| (principal, deciding.step()))
+                .collect();
+            let answers = principals.iter().map(|(principal, deciding)| {
+                answer_checks_of(authorizer, deciding, objects, principal, &visible)
+            });
+            let visibility = CheckAnswers {
+                path_visibility: path_visibility(objects, checks, &visible),
+                ..CheckAnswers::default()
+            };
+            futures::future::join_all(answers)
                 .await
-            }),
-    )
-    .await?;
-    Ok(answers
-        .into_iter()
-        .flatten()
-        .fold(CheckAnswers::default(), |mut all, answers| {
-            all.decisions.extend(answers.decisions);
-            all.stored_paths.extend(answers.stored_paths);
-            all
+                .into_iter()
+                .fold(visibility, CheckAnswers::merge)
         }))
+        .await;
+    answers
+        .into_iter()
+        .fold(CheckAnswers::default(), CheckAnswers::merge)
+}
+
+/// The position of the first of `checks` in the request.
+fn first_position(checks: &[PrincipalChecks]) -> usize {
+    checks
+        .iter()
+        .flat_map(|principal| &principal.checks)
+        .map(|(index, _)| *index)
+        .min()
+        .unwrap_or_default()
 }
 
 /// The first check of `checks` in request order whose object is missing, with the object's
@@ -320,18 +398,44 @@ fn missing_tabular(
     }
 }
 
-/// The ids of the namespaces of `objects` that paths in `checks` name and that the caller may
-/// see, decided in one call of the authorizer. A check whose path names a namespace the caller
+/// The entry of each check of `checks` whose action names a namespace in a path: whether the
+/// caller may see that namespace, named as the check names it.
+fn path_visibility(
+    objects: &CheckedObjectsDecisionScope,
+    checks: &[PrincipalChecks],
+    visible: &HashMap<NamespaceId, AuthorizationDecision>,
+) -> HashMap<usize, Authorization> {
+    let checks = checks.iter().flat_map(|principal| &principal.checks);
+    checks
+        .filter_map(|(index, action)| {
+            let namespace = NamespaceIdentOrId::Name(action.namespace_named_by_path()?);
+            let decision = objects
+                .namespace(&namespace)
+                .and_then(|found| visible.get(&found.namespace_id()).cloned())
+                .unwrap_or_else(AuthorizationDecision::deny);
+            let visibility = entry(
+                AuthorizationPurpose::Required,
+                CAN_SEE_PERMISSION.action_descriptor(),
+                namespace_entity(objects.warehouse().warehouse_id, &namespace),
+                Some(decision),
+            );
+            Some((*index, visibility))
+        })
+        .collect()
+}
+
+/// Whether the caller may see each namespace of `objects` that a path in `checks` names, by its
+/// id, decided in one call of the authorizer. A check whose path names a namespace the caller
 /// may not see answers no, so that without `error_on_not_found` a check does not tell the
 /// caller whether such a namespace exists, as for the object of a check. This asks for
 /// the caller, whatever identity a check is for: asking for the caller needs no right to
 /// inspect another identity's permissions on that namespace.
 async fn path_namespaces_the_caller_may_see<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     objects: &CheckedObjectsDecisionScope,
     checks: &[PrincipalChecks],
-) -> Result<HashSet<NamespaceId>, AuthZError> {
+) -> Result<HashMap<NamespaceId, AuthorizationDecision>, AuthZError> {
     let actions: Vec<_> = checks
         .iter()
         .flat_map(|principal| &principal.checks)
@@ -342,11 +446,11 @@ async fn path_namespaces_the_caller_may_see<A: Authorizer>(
         .map(|namespace| (namespace, CAN_SEE_PERMISSION))
         .collect();
     if actions.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
     let decisions = are_allowed_actions_on_namespaces(
         authorizer,
-        metadata,
+        deciding,
         None,
         objects.warehouse(),
         objects.namespaces(),
@@ -358,33 +462,32 @@ async fn path_namespaces_the_caller_may_see<A: Authorizer>(
     Ok(actions
         .into_iter()
         .zip(decisions)
-        .filter(|(_, decision)| decision.allowed)
-        .map(|((namespace, _), _)| namespace.namespace_id())
+        .map(|((namespace, _), decision)| (namespace.namespace_id(), decision))
         .collect())
 }
 
 /// The decisions on the checks of one principal, as [`answer_checks`] gives them.
-/// `visible_path_namespaces` holds the ids of the namespaces named in paths that the caller
-/// may see.
+/// `visible_path_namespaces` tells for each namespace named in a path whether the caller may see
+/// it.
 async fn answer_checks_of<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     objects: &CheckedObjectsDecisionScope,
     principal: &PrincipalChecks,
-    visible_path_namespaces: &HashSet<NamespaceId>,
-) -> Result<CheckAnswers, AuthZError> {
+    visible_path_namespaces: &HashMap<NamespaceId, AuthorizationDecision>,
+) -> CheckAnswers {
     let for_user = principal.principal.as_ref();
     // The identity the checks are for, as `ViewCheck::Replace` compares it with a view's owner.
     let identity = for_user
         .cloned()
-        .or_else(|| metadata.actor().to_user_or_role());
+        .or_else(|| deciding.actor().to_user_or_role());
     ObjectChecks::of(
         objects,
         principal,
         identity.as_ref(),
         visible_path_namespaces,
     )
-    .decide(authorizer, metadata, objects, for_user)
+    .decide(authorizer, deciding, objects, for_user)
     .await
 }
 
@@ -411,14 +514,14 @@ struct ObjectChecks<'o, A: Authorizer> {
 impl<'o, A: Authorizer> ObjectChecks<'o, A> {
     /// The actions that the checks of `principal` ask of the objects of `objects`, with the
     /// paths in them spelled as stored. A check on a missing object asks none, and so has no
-    /// decision. So does a check whose path names a namespace that is missing, or that is not
-    /// in `visible_path_namespaces`, the ids of those the caller may see. `identity` is the
+    /// decision. So does a check whose path names a namespace that is missing, or that
+    /// `visible_path_namespaces` refuses. `identity` is the
     /// identity the checks are for.
     fn of(
         objects: &'o CheckedObjectsDecisionScope,
         principal: &PrincipalChecks,
         identity: Option<&UserOrRole>,
-        visible_path_namespaces: &HashSet<NamespaceId>,
+        visible_path_namespaces: &HashMap<NamespaceId, AuthorizationDecision>,
     ) -> Self {
         let mut checks = Self {
             warehouse: Vec::new(),
@@ -436,7 +539,10 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
             {
                 let Some(namespace) = objects
                     .namespace(&NamespaceIdentOrId::Name(namespace))
-                    .filter(|found| visible_path_namespaces.contains(&found.namespace_id()))
+                    .filter(|found| {
+                        let visible = visible_path_namespaces.get(&found.namespace_id());
+                        visible.is_some_and(|decision| decision.allowed)
+                    })
                 else {
                     continue;
                 };
@@ -505,10 +611,25 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
     async fn decide(
         self,
         authorizer: &A,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         objects: &'o CheckedObjectsDecisionScope,
         for_user: Option<&UserOrRole>,
-    ) -> Result<CheckAnswers, AuthZError> {
+    ) -> CheckAnswers {
+        // The checks are in request order, so the first of a kind is the first a failure hits.
+        let first_of_kind = [
+            self.warehouse.first().map(|(index, ..)| *index),
+            self.namespaces.first().map(|(index, ..)| *index),
+            self.tables.first().map(|(index, ..)| *index),
+            self.views.first().map(|(index, ..)| *index),
+            self.generic_tables.first().map(|(index, ..)| *index),
+        ];
+        let [
+            on_warehouse,
+            on_namespaces,
+            on_tables,
+            on_views,
+            on_generic_tables,
+        ] = deciding.steps();
         let warehouse = async {
             if self.warehouse.is_empty() {
                 return Ok(Vec::new());
@@ -520,7 +641,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 .unzip();
             let decisions = are_allowed_actions_on_warehouses(
                 authorizer,
-                metadata,
+                &on_warehouse,
                 for_user,
                 &actions,
                 objects.tags(),
@@ -540,7 +661,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 .unzip();
             let decisions = are_allowed_actions_on_namespaces(
                 authorizer,
-                metadata,
+                &on_namespaces,
                 for_user,
                 objects.warehouse(),
                 objects.namespaces(),
@@ -553,14 +674,20 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
         };
         let tabulars = async {
             let FoundOrMissing::Found(batch) = objects.tabulars() else {
-                return Ok((Vec::new(), Vec::new(), Vec::new()));
+                return (Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()));
             };
-            tokio::try_join!(
-                decide_kind::<TableKind, A, _>(authorizer, metadata, batch, for_user, self.tables),
-                decide_kind::<ViewKind, A, _>(authorizer, metadata, batch, for_user, self.views),
+            tokio::join!(
+                decide_kind::<TableKind, A, _>(
+                    authorizer,
+                    &on_tables,
+                    batch,
+                    for_user,
+                    self.tables
+                ),
+                decide_kind::<ViewKind, A, _>(authorizer, &on_views, batch, for_user, self.views),
                 decide_kind::<GenericTableKind, A, _>(
                     authorizer,
-                    metadata,
+                    &on_generic_tables,
                     batch,
                     for_user,
                     self.generic_tables,
@@ -568,18 +695,22 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
             )
         };
         let (warehouse, namespaces, (tables, views, generic_tables)) =
-            tokio::try_join!(warehouse, namespaces, tabulars)?;
-        let decisions = warehouse
-            .into_iter()
-            .chain(namespaces)
-            .chain(tables)
-            .chain(views)
-            .chain(generic_tables)
-            .collect();
-        Ok(CheckAnswers {
-            decisions,
+            tokio::join!(warehouse, namespaces, tabulars);
+        let answers = CheckAnswers {
             stored_paths: self.stored_paths,
-        })
+            ..CheckAnswers::default()
+        };
+        [warehouse, namespaces, tables, views, generic_tables]
+            .into_iter()
+            .zip(first_of_kind)
+            .map(|(decisions, first)| match decisions {
+                Ok(decisions) => CheckAnswers {
+                    decisions,
+                    ..CheckAnswers::default()
+                },
+                Err(error) => CheckAnswers::failed(first.unwrap_or_default(), error),
+            })
+            .fold(answers, CheckAnswers::merge)
     }
 }
 
@@ -587,7 +718,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
 /// `for_user`, each with the position of its check.
 async fn decide_kind<K, A, I>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     batch: &ObjectBatchDecisionScope,
     for_user: Option<&UserOrRole>,
     checks: Vec<TabularCheck<'_, K, A, I>>,
@@ -600,16 +731,27 @@ where
     if checks.is_empty() {
         return Ok(Vec::new());
     }
+    // Only the inspections of these questions are logged, and none of them names its action.
+    let deciding = deciding.only_inspections();
+    let introspect = AskedAction::named((), ManagementAction::IntrospectPermissions.descriptor());
     let (indices, actions): (Vec<_>, Vec<_>) = checks
         .into_iter()
         .map(|(index, namespace, info, action)| {
             let principal = ActingPrincipal::for_user(for_user);
-            (index, (namespace, info, action, principal))
+            let question = deciding.question(&introspect, || K::listed_entity(info));
+            let check = CheckOnTabular {
+                namespace,
+                info,
+                action,
+                principal,
+                question,
+            };
+            (index, check)
         })
         .unzip();
     let decisions = are_allowed_tabular_actions::<K, A, I>(
         authorizer,
-        metadata,
+        &deciding,
         batch.warehouse(),
         batch.namespaces(),
         actions,
@@ -675,7 +817,7 @@ mod tests {
         WarehouseId,
         service::{
             GenericTableId, ResolvedWarehouse, TableId, ViewId,
-            authz::{ActionDescriptor, EventAction as _},
+            authz::ActionDescriptor,
             events::{AuthorizationFailureSource as _, context::ActionContextKey},
         },
     };

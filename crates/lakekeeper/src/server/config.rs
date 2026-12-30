@@ -87,8 +87,7 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
             warehouse_id,
             action.clone(),
         );
-
-        let authz_result = async {
+        let result = async {
             let warehouse = resolve_warehouse_by_id(
                 &api_context.v1_state,
                 CachePolicy::Use,
@@ -97,7 +96,7 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
             )
             .await?;
             let warehouse = authorizer
-                .require_warehouse_action(&request_metadata_arc, warehouse, action)
+                .require_warehouse_action(&event_ctx.deciding(), warehouse, action)
                 .await?;
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
@@ -105,12 +104,12 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
         // Mask "can't see it" as not-found (see above); a forbidden on a warehouse the
         // caller *can* see keeps its native 403, which leaks nothing new.
         let warehouse_hidden = matches!(
-            &authz_result,
+            &result,
             Err(AuthZError::RequireWarehouseActionError(e)) if e.is_warehouse_hidden()
         );
-        let (_event_ctx, warehouse) = match event_ctx.record_authorization_result(authz_result) {
+        let (_event_ctx, warehouse) = match event_ctx.record_decided(result) {
             Ok(checked) => checked,
-            // record_authorization_result has already written the full-detail audit event.
+            // record_decided has already written the full-detail audit event.
             Err(masked) => {
                 return Err(if warehouse_hidden {
                     not_found()

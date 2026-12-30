@@ -54,24 +54,24 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
         CatalogViewAction::GetMetadata,
     );
 
-    let authz_result = async {
-        let flags = TabularListFlags::active();
-        let chain = resolve_load_chain(
-            &state.v1_state,
-            CachePolicy::Use,
-            &chain,
-            flags,
-            TargetTags::Read,
-        )
-        .await?;
-        state
-            .v1_state
-            .authz
-            .require_view_load(&request_metadata, chain)
-            .await
-    }
+    let chain = resolve_load_chain(
+        &state.v1_state,
+        CachePolicy::Use,
+        &chain,
+        TabularListFlags::active(),
+        TargetTags::Read,
+    )
     .await;
-    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_result)?;
+    let authorizer = &state.v1_state.authz;
+    let decided = match chain {
+        Ok(chain) => {
+            authorizer
+                .require_view_load(&event_ctx.deciding(), chain)
+                .await
+        }
+        Err(error) => Err(error.into()),
+    };
+    let (event_ctx, view_scope) = event_ctx.record_decided(decided)?;
     let view_id = TabularId::View(view_scope.tabular().view_id());
     let labels = build_labels_from_tags(view_scope.tags(), view_scope.namespace(), view_id)
         .map_err(ErrorModel::from)?;

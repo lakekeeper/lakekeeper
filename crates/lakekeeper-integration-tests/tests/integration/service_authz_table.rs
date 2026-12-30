@@ -6,7 +6,10 @@ use lakekeeper::{
     service::{
         CatalogNamespaceOps, CatalogTabularOps, CatalogWarehouseOps, GenericTableIdentOrId, State,
         TabularListFlags, WarehouseId,
-        authz::{AuthZGenericTableOps, CatalogGenericTableAction, tests::HidingAuthorizer},
+        authz::{
+            AuthZGenericTableOps, CatalogGenericTableAction, DecidingRequest,
+            tests::HidingAuthorizer,
+        },
         requested_objects::GenericTableDecisionScope,
     },
 };
@@ -84,7 +87,7 @@ async fn test_generic_table_actions_all_allowed(pool: PgPool) {
 
     let allowed = authz
         .are_allowed_generic_table_actions_arr(
-            &random_request_metadata(),
+            &DecidingRequest::unrecorded(&random_request_metadata()),
             None,
             &scope,
             [
@@ -114,7 +117,7 @@ async fn test_generic_table_actions_hidden(pool: PgPool) {
 
     let allowed = authz
         .are_allowed_generic_table_actions_arr(
-            &random_request_metadata(),
+            &DecidingRequest::unrecorded(&random_request_metadata()),
             None,
             &scope,
             [CatalogGenericTableAction::GetMetadata, DROP],
@@ -135,7 +138,7 @@ async fn test_generic_table_actions_blocked(pool: PgPool) {
 
     let allowed = authz
         .are_allowed_generic_table_actions_arr(
-            &random_request_metadata(),
+            &DecidingRequest::unrecorded(&random_request_metadata()),
             None,
             &scope,
             [CatalogGenericTableAction::GetMetadata, DROP],

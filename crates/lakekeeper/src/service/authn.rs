@@ -1004,7 +1004,7 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
     role_id: Option<super::RoleId>,
     request_metadata: &mut RequestMetadata,
 ) -> Option<Response> {
-    use crate::service::authz::AuthZServerOps;
+    use crate::service::authz::{AuthZServerOps, DecidingRequest};
 
     if let Some(refusal) = run_admission_gates(admission_gates, events, request_metadata).await {
         return Some(refusal);
@@ -1020,9 +1020,7 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
         struct AssumeRoleAction;
         impl EventAction for AssumeRoleAction {
             fn action_descriptor(&self) -> ActionDescriptor {
-                ActionDescriptor::builder()
-                    .action_name(AuthnAction::AssumeRole.as_wire())
-                    .build()
+                AuthnAction::AssumeRole.descriptor()
             }
         }
 
@@ -1033,12 +1031,11 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
             AssumeRoleAction,
         );
 
-        event_ctx
-            .record_authorization_result(authorizer.check_actor(actor, request_metadata).await)
-            .map(|_| ())
+        let answer = authorizer.check_actor(&event_ctx.deciding(), actor).await;
+        event_ctx.record_decided(answer).map(|_| ())
     } else {
         authorizer
-            .check_actor(actor, request_metadata)
+            .check_actor(&DecidingRequest::unrecorded(request_metadata), actor)
             .await
             .map_err(crate::service::events::context::authz_to_error_no_audit)
     };

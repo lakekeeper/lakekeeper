@@ -42,8 +42,8 @@ use lakekeeper::{
         NamespaceIdentOrId, State, TabularId, TabularIdentBorrowed, TabularIdentOrId,
         TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId, WriteTransaction,
         authz::{
-            AuthZGenericTableOps as _, AuthZTableOps as _, CatalogNamespaceAction,
-            CatalogTableAction, tests::HidingAuthorizer,
+            AuthZGenericTableOps as _, AuthZTableOps as _, CatalogGenericTableAction,
+            CatalogNamespaceAction, CatalogTableAction, DecidingRequest, tests::HidingAuthorizer,
         },
         requested_objects::{
             RequestedLoadChain, TagTargetNotRead, TargetTags, count_tag_statements,
@@ -764,7 +764,11 @@ async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool)
     );
     let (scope, _) = state
         .authz
-        .require_table_load(&metadata, resolved.await.unwrap())
+        .require_table_load(
+            &DecidingRequest::unrecorded(&metadata),
+            resolved.await.unwrap(),
+            CatalogTableAction::GetMetadata,
+        )
         .await
         .unwrap();
     let table_target = TagTarget::Tabular {
@@ -795,7 +799,11 @@ async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool)
     );
     let (scope, _) = state
         .authz
-        .require_generic_table_load(&metadata, resolved.await.unwrap())
+        .require_generic_table_load(
+            &DecidingRequest::unrecorded(&metadata),
+            resolved.await.unwrap(),
+            CatalogGenericTableAction::GetMetadata,
+        )
         .await
         .unwrap();
     let generic_table_target = TagTarget::Tabular {
@@ -818,7 +826,11 @@ async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool)
     let (resolved, statements) = count_tag_statements(resolved).await;
     let (scope, _) = state
         .authz
-        .require_table_load(&metadata, resolved.unwrap())
+        .require_table_load(
+            &DecidingRequest::unrecorded(&metadata),
+            resolved.unwrap(),
+            CatalogTableAction::GetMetadata,
+        )
         .await
         .unwrap();
     assert_eq!(statements, 0);

@@ -12,11 +12,11 @@ use crate::{
     api::{ArcRequestMetadata, iceberg::v1::DataAccessMode},
     service::{
         ArcResolvedWarehouse, MovedNamespace, NamespaceId, NamespaceIdent, NamespaceWithParent,
-        authz::{CatalogNamespaceAction, CatalogWarehouseAction},
+        authz::{CatalogNamespaceAction, CatalogWarehouseAction, DecidingRequest},
         events::{
             APIEventContext, AuthorizationFailureSource, EventDispatcher,
             context::{
-                AuthzChecked, AuthzState, AuthzUnchecked, ResolutionState, Resolved,
+                AuthzChecked, AuthzState, AuthzUnchecked, ListingRecord, ResolutionState, Resolved,
                 ResolvedNamespace, UserProvidedNamespace,
             },
         },
@@ -151,6 +151,13 @@ impl<RW: ResolutionState, RN: ResolutionState, Z: AuthzState>
         }
     }
 
+    pub(crate) fn deciding(&self) -> DecidingRequest<'_> {
+        match self {
+            NamespaceOrWarehouseAPIContext::Warehouse(ctx) => ctx.deciding(),
+            NamespaceOrWarehouseAPIContext::Namespace(ctx) => ctx.deciding(),
+        }
+    }
+
     /// Either arm carries the same dispatcher — namespace creation is authorized against
     /// the warehouse or the parent namespace, but emits into one event stream.
     pub fn dispatcher(&self) -> &EventDispatcher {
@@ -164,7 +171,7 @@ impl<RW: ResolutionState, RN: ResolutionState, Z: AuthzState>
 impl<RW: ResolutionState, RN: ResolutionState>
     NamespaceOrWarehouseAPIContext<RW, RN, AuthzUnchecked>
 {
-    pub fn record_authorization_result<T, E>(
+    pub fn record_decided<T, E>(
         self,
         result: Result<T, E>,
     ) -> Result<(NamespaceOrWarehouseAPIContext<RW, RN, AuthzChecked>, T), ErrorModel>
@@ -173,13 +180,55 @@ impl<RW: ResolutionState, RN: ResolutionState>
     {
         match self {
             NamespaceOrWarehouseAPIContext::Warehouse(ctx) => {
-                let (ctx, val) = ctx.record_authorization_result(result)?;
+                let (ctx, val) = ctx.record_decided(result)?;
                 Ok((NamespaceOrWarehouseAPIContext::Warehouse(ctx), val))
             }
             NamespaceOrWarehouseAPIContext::Namespace(ctx) => {
-                let (ctx, val) = ctx.record_authorization_result(result)?;
+                let (ctx, val) = ctx.record_decided(result)?;
                 Ok((NamespaceOrWarehouseAPIContext::Namespace(ctx), val))
             }
+        }
+    }
+
+    pub(crate) fn record_listing<T, E>(
+        self,
+        result: Result<T, E>,
+    ) -> Result<(NamespaceOrWarehouseListingRecord<RW, RN>, T), ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        match self {
+            NamespaceOrWarehouseAPIContext::Warehouse(ctx) => {
+                let (record, value) = ctx.record_listing(result)?;
+                Ok((NamespaceOrWarehouseListingRecord::Warehouse(record), value))
+            }
+            NamespaceOrWarehouseAPIContext::Namespace(ctx) => {
+                let (record, value) = ctx.record_listing(result)?;
+                Ok((NamespaceOrWarehouseListingRecord::Namespace(record), value))
+            }
+        }
+    }
+}
+
+/// The [`ListingRecord`] of a listing on a warehouse or on a namespace.
+#[derive(Debug)]
+pub(crate) enum NamespaceOrWarehouseListingRecord<RW: ResolutionState, RN: ResolutionState> {
+    Warehouse(ListingRecord<WarehouseId, RW, CatalogWarehouseAction>),
+    Namespace(ListingRecord<UserProvidedNamespace, RN, CatalogNamespaceAction>),
+}
+
+impl<RW: ResolutionState, RN: ResolutionState> NamespaceOrWarehouseListingRecord<RW, RN> {
+    pub(crate) fn deciding(&self) -> DecidingRequest<'_> {
+        match self {
+            Self::Warehouse(record) => record.deciding(),
+            Self::Namespace(record) => record.deciding(),
+        }
+    }
+
+    pub(crate) fn record_failure(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
+        match self {
+            Self::Warehouse(record) => record.record_failure(error),
+            Self::Namespace(record) => record.record_failure(error),
         }
     }
 }

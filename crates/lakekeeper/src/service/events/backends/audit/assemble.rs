@@ -7,7 +7,8 @@ use super::{
     enrichment::Enrichment,
     parts::{
         ActionRecord, ActorRecord, DecisionRecord, Emitters, EntityFields, EntityRecord,
-        ErrorRecord, EventId, HandlerContext, RecordTime, SubjectRecord, include_role_source_id,
+        ErrorRecord, EventId, HandlerContext, RecordTime, RefusedGrantRecord, SubjectRecord,
+        include_role_source_id,
     },
     shapes::{AuthorizationRecord, ReplayRecord},
 };
@@ -20,6 +21,7 @@ use crate::{
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
             AuthorizationFailureReason, AuthorizationSucceededEvent, IdempotentReplayEvent,
+            RefusedGrant,
             context::{
                 ActionContextKey, ContextEntry, EntityDescriptor, EntityType, EventEntities,
             },
@@ -33,14 +35,17 @@ pub(crate) fn authorization_succeeded<'a>(
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
     authorization(
-        &event.request_metadata,
-        event.occurred_at,
-        &event.actions,
-        &event.entities,
-        &event.extra_context,
-        &event.authorizations,
-        Decision::Allowed,
-        None,
+        &DecidedRequest {
+            request_metadata: &event.request_metadata,
+            occurred_at: event.occurred_at,
+            actions: &event.actions,
+            entities: &event.entities,
+            extra_context: &event.extra_context,
+            authorizations: &event.authorizations,
+            hidden_objects: event.hidden_objects,
+            repeated_decisions: event.repeated_decisions,
+            failure: None,
+        },
         enrichment,
     )
 }
@@ -50,38 +55,65 @@ pub(crate) fn authorization_failed<'a>(
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
     authorization(
-        &event.request_metadata,
-        event.occurred_at,
-        &event.actions,
-        &event.entities,
-        &event.extra_context,
-        &event.authorizations,
-        Decision::Denied,
-        Some((
-            &event.failure_reason,
-            event.failure_entity_type,
-            &event.error,
-        )),
+        &DecidedRequest {
+            request_metadata: &event.request_metadata,
+            occurred_at: event.occurred_at,
+            actions: &event.actions,
+            entities: &event.entities,
+            extra_context: &event.extra_context,
+            authorizations: &event.authorizations,
+            hidden_objects: event.hidden_objects,
+            repeated_decisions: event.repeated_decisions,
+            failure: Some(Failure {
+                reason: &event.failure_reason,
+                entity_type: event.failure_entity_type,
+                error: &event.error,
+            }),
+        },
         enrichment,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn authorization<'a>(
+/// What the events of an allowed and of a denied request have in common.
+struct DecidedRequest<'a> {
     request_metadata: &'a RequestMetadata,
     occurred_at: chrono::DateTime<chrono::Utc>,
-    actions: &[ActionDescriptor],
+    actions: &'a [ActionDescriptor],
     entities: &'a EventEntities,
     extra_context: &'a BTreeMap<&'static str, ContextEntry>,
     authorizations: &'a [Authorization],
-    decision: Decision,
-    failure: Option<(
-        &AuthorizationFailureReason,
-        Option<EntityType>,
-        &'a AuthorizationError,
-    )>,
+    hidden_objects: Option<u64>,
+    repeated_decisions: Option<u64>,
+    /// Why the request was denied. `None` if it was allowed.
+    failure: Option<Failure<'a>>,
+}
+
+struct Failure<'a> {
+    reason: &'a AuthorizationFailureReason,
+    entity_type: Option<EntityType>,
+    error: &'a AuthorizationError,
+}
+
+fn authorization<'a>(
+    request: &DecidedRequest<'a>,
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
+    let &DecidedRequest {
+        request_metadata,
+        occurred_at,
+        actions,
+        entities,
+        extra_context,
+        authorizations,
+        hidden_objects,
+        repeated_decisions,
+        ref failure,
+    } = request;
+    let decision = if failure.is_some() {
+        Decision::Denied
+    } else {
+        Decision::Allowed
+    };
     let time = RecordTime::from(occurred_at);
     AuthorizationRecord {
         emitters: Emitters::of(
@@ -92,6 +124,7 @@ fn authorization<'a>(
         entities: self::entities(entities),
         request_id: request_metadata.request_id().clone(),
         event_id: EventId::at(time),
+        split: None,
         time,
         actor: actor(request_metadata, enrichment),
         privilege_source: request_metadata.privilege_source().as_wire(),
@@ -99,13 +132,18 @@ fn authorization<'a>(
         break_glass: request_metadata.break_glass_reason(),
         context: handler_context(extra_context),
         authorizations: decisions(authorizations, enrichment),
+        hidden_objects,
+        repeated_decisions,
         idempotency_key: idempotency_key(request_metadata),
         decision: decision.as_wire(),
-        failure_reason: failure.map(|(reason, _, _)| reason.as_wire()),
+        failure_reason: failure.as_ref().map(|failure| failure.reason.as_wire()),
         failure_entity_type: failure
-            .and_then(|(_, entity_type, _)| entity_type)
+            .as_ref()
+            .and_then(|failure| failure.entity_type)
             .map(|entity_type| entity_type.as_wire()),
-        error: failure.map(|(_, _, error)| ErrorRecord::from(error)),
+        error: failure
+            .as_ref()
+            .map(|failure| ErrorRecord::from(failure.error)),
     }
 }
 
@@ -252,6 +290,7 @@ pub(crate) fn decision<'a>(
 ) -> DecisionRecord<'a> {
     DecisionRecord {
         id: authorization.id.as_deref(),
+        purpose: authorization.purpose.as_wire(),
         for_principal: authorization
             .for_principal
             .as_ref()
@@ -261,7 +300,21 @@ pub(crate) fn decision<'a>(
         allowed: authorization.allowed,
         determined_by: &authorization.determined_by,
         evaluation_errors: &authorization.evaluation_errors,
+        refused_grants: refused_grants(&authorization.refused_grants, enrichment),
     }
+}
+
+/// `None` if no part of the request's grants was refused.
+fn refused_grants<'a>(
+    refused: &'a [RefusedGrant],
+    enrichment: &Enrichment<'_>,
+) -> Option<Vec<RefusedGrantRecord<'a>>> {
+    let record = |refused: &'a RefusedGrant| RefusedGrantRecord {
+        operation: refused.operation.as_wire(),
+        privilege: &refused.privilege,
+        principal: subject(&refused.principal, enrichment),
+    };
+    (!refused.is_empty()).then(|| refused.iter().map(record).collect())
 }
 
 fn decisions<'a>(

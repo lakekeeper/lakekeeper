@@ -5,35 +5,36 @@ use std::sync::Arc;
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper_io::s3::S3Location;
 
-#[cfg(feature = "test-utils")]
-use crate::service::authz::tabular::decide_actions_on_scope;
 #[cfg(debug_assertions)]
 use crate::service::{NamespaceId, NamespaceWithParent};
 use crate::{
     WarehouseId,
-    api::RequestMetadata,
     service::{
         AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, CatalogBackendError,
         CatalogGetNamespaceError, GenericTabularInfo, GetTabularInfoByLocationError,
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
-        SerializationError, TableIdentOrId, TableInfo, TabularNotFound, TaskNotFoundError,
-        UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
+        SerializationError, TableIdentOrId, TableInfo, TabularIdentOrId, TabularNotFound,
+        TaskNotFoundError, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AskedAction, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
+            CatalogTableAction, CatalogViewAction, DecidingRequest, EventAction,
+            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             access_check::{ActingPrincipal, DecisionConsistency},
-            answer_for_cancelled_task, answer_for_task,
-            hiding_rules::Refusal,
+            answer_for_cancelled_task, answer_for_task, behind_gate,
             load_chain::{LoadChainTarget, allowed, decide_load_chain},
+            single_answer,
             tabular::{
-                GenericTableKind, NamedAsk, TableKind, ViewKind, answer_in_request_order,
-                are_allowed_actions_in_batch, are_allowed_actions_on_scope,
-                are_allowed_actions_on_scope_arr, decide_named_tabulars, missing_refusal,
-                open_batch, refusal_for_tasks, refusals_on_named_tabulars,
-                refusals_on_tabulars_of_tasks, require_actions_on_tabular,
+                ActionsPerKind, GenericTableKind, NamedAsk, TableKind, TabularKind, ViewKind,
+                are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
+                decide_actions_on_scope, decide_on_named_tables, decide_on_named_tabulars,
+                decide_on_tabulars_of_tasks, missing_batch_answer, missing_refusal, of_kind,
+                open_batch, require_actions_on_tabular, tabular_entity,
+            },
+            warehouse::{
+                AuthzWarehouseOps as _, CAN_SEE_PERMISSION as CAN_USE_WAREHOUSE,
+                RequireWarehouseActionError,
             },
         },
         events::{
@@ -407,26 +408,29 @@ pub trait AuthZTableOps: Authorizer {
     /// Decides a load of a table through `chain`: the table's scope, and the storage
     /// permissions its read and write decisions give. The first refused view of the chain
     /// answers "view not found"; a missing entry, or a table the principal cannot see,
-    /// answers "not found".
+    /// answers "not found". `requested` is the action the request asks for: `GetMetadata`,
+    /// `ReadData` or `WriteData`. The record lists the other two by what they are to it.
     async fn require_table_load(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         chain: AwaitingAuthorization<LoadChain>,
+        requested: CatalogTableAction,
     ) -> Result<(TableDecisionScope, Option<StoragePermissions>), AuthZError> {
-        decide_load_chain::<TableKind, Self, TableInfo>(self, metadata, chain).await
+        let requested = requested.into();
+        decide_load_chain::<TableKind, Self, TableInfo>(self, deciding, chain, requested).await
     }
 
     /// Requires `action` on the table, and in the same call whether the caller can see it.
     /// A refusal names the table as the request named it.
     async fn require_table_action(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         table: AwaitingAuthorization<TableDecisionScope>,
-        action: impl Into<Self::TableAction> + Send,
+        action: impl Into<AskedAction<Self::TableAction>> + Send,
     ) -> Result<TableDecisionScope, RequireTableActionError> {
         require_actions_on_tabular::<TableKind, Self, TableInfo>(
             self,
-            metadata,
+            deciding,
             table,
             &[action.into()],
         )
@@ -435,16 +439,19 @@ pub trait AuthZTableOps: Authorizer {
 
     /// Decides each of `actions` on the table for `for_user`, or for the caller if `None`,
     /// and requires none of them.
-    async fn are_allowed_table_actions_arr<const N: usize, A: Into<Self::TableAction> + Send>(
+    async fn are_allowed_table_actions_arr<
+        const N: usize,
+        A: Into<AskedAction<Self::TableAction>> + Send,
+    >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         for_user: Option<&UserOrRole>,
         table: &TableDecisionScope,
         actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
         let actions = actions.map(Into::into);
-        are_allowed_actions_on_scope_arr::<TableKind, Self, TableInfo, _, N>(
-            self, metadata, table, for_user, actions,
+        are_allowed_actions_on_scope_arr::<TableKind, Self, TableInfo, N>(
+            self, deciding, table, for_user, actions,
         )
         .await
     }
@@ -455,17 +462,18 @@ pub trait AuthZTableOps: Authorizer {
     /// user.
     #[cfg(feature = "test-utils")]
     async fn are_allowed_table_actions_for_tests<
-        A: Into<Self::TableAction> + Clone + Send + Sync,
+        A: Into<AskedAction<Self::TableAction>> + Clone + Send + Sync,
     >(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         principal: &ActingPrincipal,
         table: &TableDecisionScope,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<Self::TableAction> = actions.iter().cloned().map(Into::into).collect();
-        decide_actions_on_scope::<TableKind, Self, TableInfo, _>(
-            self, metadata, table, principal, &actions,
+        let actions: Vec<AskedAction<Self::TableAction>> =
+            actions.iter().cloned().map(Into::into).collect();
+        decide_actions_on_scope::<TableKind, Self, TableInfo>(
+            self, deciding, table, principal, &actions,
         )
         .await
         .map(MustUse::from)
@@ -476,23 +484,35 @@ pub trait AuthZTableOps: Authorizer {
     /// hidden tabular in request order answers "not found", before any forbidden one.
     async fn require_tabular_actions(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
-        table_action: impl Into<Self::TableAction> + Send,
-        view_action: impl Into<Self::ViewAction> + Send,
-        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+        table_action: impl Into<AskedAction<Self::TableAction>> + Send,
+        view_action: impl Into<AskedAction<Self::ViewAction>> + Send,
+        generic_table_action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<ObjectBatchDecisionScope, AuthZError> {
-        let batch = open_batch(batch)?;
-        let refusals = refusals_on_named_tabulars(
-            self,
-            metadata,
-            &batch,
-            &table_action.into(),
-            &view_action.into(),
-            &generic_table_action.into(),
-        )
-        .await?;
-        answer_in_request_order(batch, refusals)
+        let table = table_action.into();
+        let view = view_action.into();
+        let generic_table = generic_table_action.into();
+        let batch = match batch.open_for_decision() {
+            FoundOrMissing::Found(batch) => batch,
+            FoundOrMissing::Missing(missing) => {
+                return missing_batch(deciding, missing, |_, requested| {
+                    Some(
+                        of_kind(
+                            requested,
+                            &table.name_only(),
+                            &view.name_only(),
+                            &generic_table.name_only(),
+                        )
+                        .clone(),
+                    )
+                });
+            }
+        };
+        decide_on_named_tabulars(self, deciding, &batch, &table, &view, &generic_table)
+            .await
+            .into_result()?;
+        Ok(batch)
     }
 
     /// Requires the action of its kind on the tabular of each of `tasks`, whose tabulars
@@ -501,23 +521,19 @@ pub trait AuthZTableOps: Authorizer {
     /// first such task in request order answers, before any refused one.
     async fn require_tabular_actions_for_tasks(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
         tasks: Vec<RequestedTask>,
-        table_action: impl Into<Self::TableAction> + Send,
-        view_action: impl Into<Self::ViewAction> + Send,
-        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+        table_action: impl Into<AskedAction<Self::TableAction>> + Send,
+        view_action: impl Into<AskedAction<Self::ViewAction>> + Send,
+        generic_table_action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<(), AuthZError> {
-        let decided = refusals_on_tabulars_of_tasks(
-            self,
-            metadata,
-            batch,
-            &table_action.into(),
-            &view_action.into(),
-            &generic_table_action.into(),
-        )
-        .await?;
-        refusal_for_tasks(tasks, decided, answer_for_task).map_or(Ok(()), Err)
+        let actions = ActionsPerKind {
+            table: table_action.into(),
+            view: view_action.into(),
+            generic_table: generic_table_action.into(),
+        };
+        decide_on_tabulars_of_tasks(self, deciding, batch, tasks, actions, answer_for_task).await
     }
 
     /// Requires `Undrop` on the tabular of each of `tasks`, the soft-deletion tasks a request
@@ -528,25 +544,29 @@ pub trait AuthZTableOps: Authorizer {
     /// not undrop.
     async fn require_undrop_for_task_cancel(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
         tasks: &[TaskId],
     ) -> Result<(), AuthZError> {
-        let decided = refusals_on_tabulars_of_tasks(
-            self,
-            metadata,
-            batch,
-            &CatalogTableAction::Undrop.into(),
-            &CatalogViewAction::Undrop.into(),
-            &CatalogGenericTableAction::Undrop.into(),
-        )
-        .await?;
+        let actions = ActionsPerKind {
+            table: CatalogTableAction::Undrop.into(),
+            view: CatalogViewAction::Undrop.into(),
+            generic_table: CatalogGenericTableAction::Undrop.into(),
+        };
         let tasks = tasks
             .iter()
             .copied()
             .map(RequestedTask::OfTabular)
             .collect();
-        refusal_for_tasks(tasks, decided, answer_for_cancelled_task).map_or(Ok(()), Err)
+        decide_on_tabulars_of_tasks(
+            self,
+            deciding,
+            batch,
+            tasks,
+            actions,
+            answer_for_cancelled_task,
+        )
+        .await
     }
 
     /// As [`Self::require_tabular_actions`], and asks in the same round whether the caller
@@ -554,13 +574,31 @@ pub trait AuthZTableOps: Authorizer {
     /// of the batch.
     async fn require_tabular_actions_in_usable_warehouse(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
-        table_action: impl Into<Self::TableAction> + Send,
-        view_action: impl Into<Self::ViewAction> + Send,
-        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+        table_action: impl Into<AskedAction<Self::TableAction>> + Send,
+        view_action: impl Into<AskedAction<Self::ViewAction>> + Send,
+        generic_table_action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<ObjectBatchDecisionScope, AuthZError> {
-        let batch = open_batch(batch)?;
+        let table_action = table_action.into();
+        let view_action = view_action.into();
+        let generic_table_action = generic_table_action.into();
+        let batch = match batch.open_for_decision() {
+            FoundOrMissing::Found(batch) => batch,
+            FoundOrMissing::Missing(missing) => {
+                return missing_batch(deciding, missing, |_, requested| {
+                    Some(
+                        of_kind(
+                            requested,
+                            &table_action.name_only(),
+                            &view_action.name_only(),
+                            &generic_table_action.name_only(),
+                        )
+                        .clone(),
+                    )
+                });
+            }
+        };
         let warehouse =
             WarehouseDecisionScope::new(batch.warehouse().clone()).with_tags(batch.tags().clone());
         let requested = batch
@@ -568,32 +606,26 @@ pub trait AuthZTableOps: Authorizer {
             .iter()
             .map(NamedTabular::requested)
             .collect();
-        let hidden_batch = AwaitingAuthorization::hidden(
-            Some(EntityType::Warehouse),
-            warehouse.warehouse().warehouse_id,
-            requested,
-        );
+        let hidden_batch =
+            MissingObject::below_warehouse(warehouse.warehouse().warehouse_id, requested, true);
+        let (use_step, batch_step) = (deciding.required().step(), deciding.step());
         let (can_use, decided) = tokio::join!(
-            self.are_allowed_warehouse_actions_arr(
-                metadata,
-                None,
-                &warehouse,
-                [CatalogWarehouseAction::Use],
-            ),
+            self.require_warehouse_action(&use_step, warehouse.into(), CAN_USE_WAREHOUSE),
             self.require_tabular_actions(
-                metadata,
+                &batch_step,
                 batch.into(),
                 table_action,
                 view_action,
                 generic_table_action,
             ),
         );
-        let [can_use] = can_use?.into_inner();
-        if can_use {
-            decided
-        } else {
-            open_batch(hidden_batch)
-        }
+        let gate = can_use.map(drop).map_err(|refusal| match refusal {
+            RequireWarehouseActionError::AuthZCannotUseWarehouseId(_) => {
+                missing_batch_answer(hidden_batch)
+            }
+            other => other.into(),
+        });
+        behind_gate(&batch_step, gate, decided)
     }
 
     /// Decides, for the caller, `action` on each of `tables`, all of them in the warehouse of
@@ -601,14 +633,14 @@ pub trait AuthZTableOps: Authorizer {
     /// table whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_table_actions_in_batch<T: AuthZTableInfo>(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
         tables: &[T],
-        action: impl Into<Self::TableAction> + Send,
+        action: impl Into<AskedAction<Self::TableAction>> + Send,
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let tables: Vec<_> = tables.iter().map(|table| (table, action.clone())).collect();
-        are_allowed_actions_in_batch::<TableKind, Self, T>(self, metadata, batch, &tables)
+        are_allowed_actions_in_batch::<TableKind, Self, T>(self, deciding, batch, &tables)
             .await
             .map(MustUse::from)
     }
@@ -619,11 +651,11 @@ pub trait AuthZTableOps: Authorizer {
     /// is refused.
     async fn are_allowed_per_table_actions_in_batch<T: AuthZTableInfo>(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
-        tables: &[(&T, Self::TableAction)],
+        tables: &[(&T, AskedAction<Self::TableAction>)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        are_allowed_actions_in_batch::<TableKind, Self, T>(self, metadata, batch, tables)
+        are_allowed_actions_in_batch::<TableKind, Self, T>(self, deciding, batch, tables)
             .await
             .map(MustUse::from)
     }
@@ -633,12 +665,12 @@ pub trait AuthZTableOps: Authorizer {
     /// kind. A tabular whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_tabular_actions_in_batch(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: &ObjectBatchDecisionScope,
         tabulars: &[ViewOrTableInfo],
-        table_action: impl Into<Self::TableAction> + Send,
-        view_action: impl Into<Self::ViewAction> + Send,
-        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+        table_action: impl Into<AskedAction<Self::TableAction>> + Send,
+        view_action: impl Into<AskedAction<Self::ViewAction>> + Send,
+        generic_table_action: impl Into<AskedAction<Self::GenericTableAction>> + Send,
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let (table_action, view_action, generic_table_action) = (
             table_action.into(),
@@ -659,12 +691,12 @@ pub trait AuthZTableOps: Authorizer {
         }
         let (tables, views, generic_tables) = tokio::try_join!(
             are_allowed_actions_in_batch::<TableKind, Self, TableInfo>(
-                self, metadata, batch, &tables
+                self, deciding, batch, &tables
             ),
-            are_allowed_actions_in_batch::<ViewKind, Self, ViewInfo>(self, metadata, batch, &views),
+            are_allowed_actions_in_batch::<ViewKind, Self, ViewInfo>(self, deciding, batch, &views),
             are_allowed_actions_in_batch::<GenericTableKind, Self, GenericTabularInfo>(
                 self,
-                metadata,
+                deciding,
                 batch,
                 &generic_tables,
             ),
@@ -708,79 +740,136 @@ pub trait AuthZTableOps: Authorizer {
     /// forbidden one.
     async fn require_table_commits(
         &self,
-        metadata: &RequestMetadata,
+        deciding: &DecidingRequest<'_>,
         batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
         actions: &[CatalogTableAction],
     ) -> Result<ObjectBatchDecisionScope, AuthZError> {
-        let batch = open_batch(batch)?;
-        let named = batch.named_tabulars();
-        if named.len() != actions.len() {
-            let mismatch = AuthorizationCountMismatch::new(named.len(), actions.len(), "table");
-            return Err(BackendUnavailableOrCountMismatch::from(mismatch).into());
-        }
-        let mut refusals = Vec::new();
-        let mut tables = Vec::with_capacity(actions.len());
-        for ((position, named), action) in named.iter().enumerate().zip(actions) {
-            match named {
-                NamedTabular::Table(FoundOrMissing::Found(table)) => {
-                    let action = action.clone().on_table(table.tabular()).into();
-                    tables.push(NamedAsk::new(position, table, action));
-                }
-                NamedTabular::Table(FoundOrMissing::Missing(missing)) => {
-                    let refusal = AuthZCannotSeeTable::new_missing(missing.clone());
-                    refusals.push((position, Refusal::Hides(refusal.into())));
-                }
-                NamedTabular::View(_) | NamedTabular::GenericTable(_) => {
-                    let unexpected = UnexpectedTabularInResponse::new()
-                        .append_detail("A commit names only tables".to_string());
-                    return Err(RequireTableActionError::from(unexpected).into());
-                }
+        let names: Vec<_> = actions
+            .iter()
+            .map(|action| AskedAction::named((), action.action_descriptor()))
+            .collect();
+        let commits = actions;
+        let batch = match batch.open_for_decision() {
+            FoundOrMissing::Found(batch) => batch,
+            FoundOrMissing::Missing(missing) => {
+                return missing_batch(deciding, missing, |position, _| {
+                    names.get(position).cloned()
+                });
             }
-        }
-        let tables =
-            decide_named_tabulars::<TableKind, Self, TableInfo>(self, metadata, &batch, tables)
-                .await?;
-        refusals.extend(tables);
-        answer_in_request_order(batch, refusals)
+        };
+        decide_on_commits(self, deciding, &batch, commits).await?;
+        Ok(batch)
     }
+}
+
+/// "Not found" for the first tabular of a batch whose warehouse is missing or hidden, with an
+/// entry for each tabular the request named. `action` names the action requested on the
+/// tabular at a position, `None` if the request gives none for it.
+fn missing_batch(
+    deciding: &DecidingRequest<'_>,
+    missing: MissingObject<Vec<TabularIdentOrId>>,
+    action: impl Fn(usize, &TabularIdentOrId) -> Option<AskedAction<()>>,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let warehouse_id = missing.warehouse_id();
+    for (position, requested) in missing.requested().iter().enumerate() {
+        if let Some(action) = action(position, requested) {
+            deciding.refused_by_rule(&[action], &tabular_entity(warehouse_id, requested));
+        }
+    }
+    Err(missing_batch_answer(missing))
+}
+
+/// Requires `actions[i]` on the table at position `i` of `batch`, and
+/// that the caller can see it, in one call of the authorizer. The record names each action as the
+/// request states it, without the stored data that the authorizer gets with it.
+async fn decide_on_commits<A: Authorizer>(
+    authorizer: &A,
+    deciding: &DecidingRequest<'_>,
+    batch: &ObjectBatchDecisionScope,
+    actions: &[CatalogTableAction],
+) -> Result<(), AuthZError> {
+    let tabulars = batch.named_tabulars();
+    if tabulars.len() != actions.len() {
+        let mismatch = AuthorizationCountMismatch::new(tabulars.len(), actions.len(), "table");
+        return Err(BackendUnavailableOrCountMismatch::from(mismatch).into());
+    }
+    let mut tables = Vec::with_capacity(actions.len());
+    for (position, (named, action)) in tabulars.iter().zip(actions).enumerate() {
+        let NamedTabular::Table(tabular) = named else {
+            let unexpected = UnexpectedTabularInResponse::new()
+                .append_detail("A commit names only tables".to_string());
+            return Err(RequireTableActionError::from(unexpected).into());
+        };
+        let recorded_as = action.action_descriptor();
+        let action = match tabular {
+            FoundOrMissing::Found(table) => action.clone().on_table(table.tabular()),
+            FoundOrMissing::Missing(_) => action.clone(),
+        };
+        tables.push(NamedAsk {
+            position,
+            tabular,
+            action: AskedAction::named(action.into(), recorded_as),
+        });
+    }
+    decide_on_named_tables(authorizer, deciding, batch, tables)
+        .await
+        .into_result()
 }
 
 impl<T> AuthZTableOps for T where T: Authorizer {}
 
-/// What the caller may do with a table its request has just created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CreatedTableAccess {
-    /// The caller may not see the table.
-    Hidden,
-    /// The caller may see the table, with these storage permissions. With `None`, the caller
-    /// gets no storage access.
-    Visible(Option<StoragePermissions>),
-}
-
 /// What the caller may do with `table`, which its request has just created: decided as a load
 /// of the table decides it, in one call that must see what creating the table wrote to the
-/// authorizer, such as the caller's ownership of the table.
-///
-/// # Errors
-/// The authorizer's error.
+/// authorizer, such as the caller's ownership of the table. Returns the storage permissions;
+/// with `None`, the caller gets no storage access. A table the caller may not see answers "not
+/// found".
 pub(crate) async fn access_to_created_table<A: Authorizer>(
     authorizer: &A,
-    metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     table: &TableDecisionScope,
-) -> Result<CreatedTableAccess, IsAllowedActionError> {
+) -> Result<Option<StoragePermissions>, RequireTableActionError> {
     let principal = ActingPrincipal::caller().with_consistency(DecisionConsistency::ReadYourWrites);
     let actions = <TableKind as LoadChainTarget<A, TableInfo>>::actions();
-    let decisions = are_allowed_actions_on_scope::<TableKind, A, TableInfo, _>(
-        authorizer, metadata, table, &principal, &actions,
+    let decisions = decide_actions_on_scope::<TableKind, A, TableInfo>(
+        authorizer,
+        &deciding.extra(),
+        table,
+        &principal,
+        &actions,
     )
     .await?;
-    let decided: Vec<_> = actions.into_iter().zip(decisions).collect();
-    if !allowed(&decided, &CatalogTableAction::GetMetadata.into()) {
-        return Ok(CreatedTableAccess::Hidden);
+    let verdicts: Vec<_> = actions
+        .into_iter()
+        .zip(decisions)
+        .map(|(asked, decision)| (asked.action, decision.allowed))
+        .collect();
+    if allowed(
+        &verdicts,
+        &<TableKind as TabularKind<A, TableInfo>>::can_see(),
+    ) {
+        return Ok(<TableKind as LoadChainTarget<A, TableInfo>>::output(
+            &verdicts,
+        ));
     }
-    Ok(CreatedTableAccess::Visible(
-        <TableKind as LoadChainTarget<A, TableInfo>>::output(&decided),
-    ))
+    let warehouse_id = table.warehouse().warehouse_id;
+    Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table.requested().clone()).into())
+}
+
+/// Whether the caller may see the tasks of `table`.
+pub(crate) async fn may_get_tasks_of_table<A: Authorizer>(
+    authorizer: &A,
+    deciding: &DecidingRequest<'_>,
+    table: &TableDecisionScope,
+) -> Result<bool, IsAllowedActionError> {
+    let decisions = decide_actions_on_scope::<TableKind, A, TableInfo>(
+        authorizer,
+        deciding,
+        table,
+        &ActingPrincipal::caller(),
+        &[CatalogTableAction::GetTasks.into()],
+    )
+    .await;
+    single_answer(decisions.map(MustUse::from))
 }
 
 /// A task a request names, by what decides on it.

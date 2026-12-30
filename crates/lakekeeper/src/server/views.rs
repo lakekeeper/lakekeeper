@@ -24,7 +24,7 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         CachePolicy, CatalogStore, SecretStore, State, TableIdent, TabularListFlags, WarehouseId,
-        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction},
+        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction, DecidingRequest},
         requested_objects::{ViewDecisionScope, resolve_view_by_name},
     },
 };
@@ -129,23 +129,20 @@ where
 /// Requires `action` on the active view `view`.
 async fn require_view_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
-    request_metadata: &RequestMetadata,
+    deciding: &DecidingRequest<'_>,
     warehouse_id: WarehouseId,
     view: &TableIdent,
     action: CatalogViewAction,
-) -> std::result::Result<ViewDecisionScope, AuthZError> {
-    let view = resolve_view_by_name(
-        state,
-        CachePolicy::Use,
-        warehouse_id,
-        view,
-        TabularListFlags::active(),
-    )
-    .await?;
-    Ok(state
-        .authz
-        .require_view_action(request_metadata, view, action)
-        .await?)
+) -> Result<ViewDecisionScope, AuthZError> {
+    let flags = TabularListFlags::active();
+    match resolve_view_by_name(state, CachePolicy::Use, warehouse_id, view, flags).await {
+        Ok(view) => state
+            .authz
+            .require_view_action(deciding, view, action)
+            .await
+            .map_err(AuthZError::from),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn validate_view_updates(updates: &Vec<ViewUpdate>) -> Result<()> {

@@ -279,15 +279,11 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
                 .collect(),
         ),
     };
-    let authz_result = authorizer
-        .require_namespace_action(
-            event_ctx.request_metadata(),
-            namespace.into(),
-            action.clone(),
-        )
+    let decided = authorizer
+        .require_namespace_action(&event_ctx.deciding(), namespace.into(), action.clone())
         .await;
-    let (event_ctx, namespace) = event_ctx
-        .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+    let decided = DecidedAuthorization::on(action, decided);
+    let (event_ctx, namespace) = event_ctx.record_decided_authorization(decided)?;
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine
