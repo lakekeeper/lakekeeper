@@ -1,4 +1,4 @@
-//! The rules that turn what a scan read into [`Finding`]s. No I/O.
+//! The rules that turn what an evaluation read into [`Finding`]s. No I/O.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -51,15 +51,15 @@ const TOTALS: [[&str; 3]; 6] = [
 /// The [`TOTALS`] of the alive manifest entries, counted as Java's snapshot summary counts them.
 /// A total is `None` once an entry lacks its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ScannedTotals([Option<i64>; 6]);
+pub(super) struct CountedTotals([Option<i64>; 6]);
 
-impl Default for ScannedTotals {
+impl Default for CountedTotals {
     fn default() -> Self {
         Self([Some(0); 6])
     }
 }
 
-impl ScannedTotals {
+impl CountedTotals {
     /// Count an alive entry whose file has `bytes` bytes.
     pub(super) fn add(&mut self, entry: &ManifestEntryStats<'_>, bytes: i64) {
         let [
@@ -113,10 +113,10 @@ fn summary_value(snapshot: &Snapshot, key: &str) -> Option<i64> {
 }
 
 /// [`FindingKind::InconsistentSnapshotSummary`] if a total in the current snapshot's summary is
-/// missing or differs from the scan's. See [`snapshot_summary_finding`].
+/// missing or differs from the total the evaluation counted. See [`snapshot_summary_finding`].
 pub(super) fn inconsistent_snapshot_summary(
     metadata: &TableMetadata,
-    scanned: ScannedTotals,
+    counted: CountedTotals,
 ) -> Option<Finding> {
     let snapshot = metadata.current_snapshot()?;
     let parent = match snapshot.parent_snapshot_id() {
@@ -125,7 +125,7 @@ pub(super) fn inconsistent_snapshot_summary(
             .snapshot_by_id(id)
             .map_or(Parent::Expired, |parent| Parent::Snapshot(parent)),
     };
-    snapshot_summary_finding(snapshot, parent, scanned)
+    snapshot_summary_finding(snapshot, parent, counted)
 }
 
 /// The parent of a snapshot.
@@ -141,15 +141,15 @@ enum Parent<'a> {
 /// The finding for `snapshot`. The evidence names the number of wrong totals, the first [`MAX_EXAMPLES`] in
 /// [`TOTALS`] order, the writer (cut to [`MAX_VALUE_CHARS`]), and whether each total equals the
 /// parent's plus what the commit added minus what it removed (`null` if the parent expired). A
-/// total the scan couldn't count is not compared.
+/// total the evaluation couldn't count is not compared.
 fn snapshot_summary_finding(
     snapshot: &Snapshot,
     parent: Parent<'_>,
-    scanned: ScannedTotals,
+    counted: CountedTotals,
 ) -> Option<Finding> {
     let wrong: Vec<_> = TOTALS
         .iter()
-        .zip(scanned.0)
+        .zip(counted.0)
         .filter_map(|([total, ..], actual)| {
             let actual = actual?;
             let recorded = summary_value(snapshot, total);
@@ -390,7 +390,7 @@ pub(super) fn snapshots_past_retention(
     })
 }
 
-/// The alive equality-delete files of a scan.
+/// The alive equality-delete files of the current snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EqualityDeleteFiles {
     count: u64,
@@ -505,8 +505,8 @@ impl FileSizes {
     }
 }
 
-/// The candidate data files of a scan ([`FileSizes::is_candidate`]) in the one rewrite group of
-/// the files that compaction re-partitions
+/// The candidate data files of the current snapshot ([`FileSizes::is_candidate`]) in the one
+/// rewrite group of the files that compaction re-partitions
 /// ([`lakekeeper_maintenance_rules::compaction::Grouping::Repartition`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct FilesToRepartition {
@@ -558,9 +558,9 @@ pub(super) fn files_to_repartition(
     })
 }
 
-/// The candidate data files of a scan ([`FileSizes::is_candidate`]) in the rewrite groups of
-/// [`lakekeeper_maintenance_rules::compaction::Grouping::ByPartition`] and `Single`: their number
-/// and bytes by partition value.
+/// The candidate data files of the current snapshot ([`FileSizes::is_candidate`]) in the rewrite
+/// groups of [`lakekeeper_maintenance_rules::compaction::Grouping::ByPartition`] and `Single`:
+/// their number and bytes by partition value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct FilesToCompact(HashMap<Struct, (u64, i64)>);
 
@@ -852,11 +852,11 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_counts_files_records_and_bytes_as_the_summary_does() {
-        let mut totals = ScannedTotals::default();
+    fn the_evaluation_counts_files_records_and_bytes_as_the_summary_does() {
+        let mut totals = CountedTotals::default();
         totals.add(&entry(DataContentType::Data, Some(10)), 100);
         totals.add(&entry(DataContentType::EqualityDeletes, Some(3)), 100);
-        let mut other = ScannedTotals::default();
+        let mut other = CountedTotals::default();
         other.add(&entry(DataContentType::PositionDeletes, Some(2)), 100);
         other.add(
             &ManifestEntryStats {
@@ -871,13 +871,13 @@ mod tests {
 
         assert_eq!(
             totals,
-            ScannedTotals([Some(1), Some(3), Some(10), Some(340), Some(3), Some(3)])
+            CountedTotals([Some(1), Some(3), Some(10), Some(340), Some(3), Some(3)])
         );
     }
 
     #[test]
     fn a_missing_value_leaves_its_total_uncounted() {
-        let mut totals = ScannedTotals::default();
+        let mut totals = CountedTotals::default();
         totals.add(&entry(DataContentType::Data, None), 100);
         totals.add(
             &ManifestEntryStats {
@@ -889,28 +889,28 @@ mod tests {
 
         assert_eq!(
             totals,
-            ScannedTotals([Some(1), Some(1), None, None, Some(1), Some(0)])
+            CountedTotals([Some(1), Some(1), None, None, Some(1), Some(0)])
         );
     }
 
     #[test]
-    fn totals_equal_to_the_scan_are_no_finding() {
+    fn totals_equal_to_the_counted_ones_are_no_finding() {
         let current = snapshot(1, None, &complete("7"));
 
         assert_eq!(
-            snapshot_summary_finding(&current, Parent::None, ScannedTotals([Some(7); 6])),
+            snapshot_summary_finding(&current, Parent::None, CountedTotals([Some(7); 6])),
             None
         );
     }
 
     #[test]
-    fn a_total_the_scan_could_not_count_is_not_compared() {
+    fn a_total_the_evaluation_could_not_count_is_not_compared() {
         let current = snapshot(1, None, &complete("7"));
-        let mut scanned = ScannedTotals([Some(7); 6]);
-        scanned.0[2] = None;
+        let mut counted = CountedTotals([Some(7); 6]);
+        counted.0[2] = None;
 
         assert_eq!(
-            snapshot_summary_finding(&current, Parent::None, scanned),
+            snapshot_summary_finding(&current, Parent::None, counted),
             None
         );
     }
@@ -923,7 +923,7 @@ mod tests {
             &[("engine-name", "duckdb"), ("engine-version", "1.4.5")],
         );
 
-        let finding = snapshot_summary_finding(&current, Parent::None, ScannedTotals([Some(7); 6]));
+        let finding = snapshot_summary_finding(&current, Parent::None, CountedTotals([Some(7); 6]));
 
         assert_eq!(
             finding,
@@ -956,7 +956,7 @@ mod tests {
         );
 
         let finding =
-            snapshot_summary_finding(&current, Parent::None, ScannedTotals([Some(7); 6])).unwrap();
+            snapshot_summary_finding(&current, Parent::None, CountedTotals([Some(7); 6])).unwrap();
 
         assert_eq!(
             finding.evidence["engine-name"],
@@ -977,11 +977,11 @@ mod tests {
             }
         }
         let current = snapshot(2, Some(1), &summary);
-        let mut scanned = ScannedTotals([Some(7); 6]);
-        scanned.0[2] = Some(8);
+        let mut counted = CountedTotals([Some(7); 6]);
+        counted.0[2] = Some(8);
 
         let finding =
-            snapshot_summary_finding(&current, Parent::Snapshot(&parent), scanned).unwrap();
+            snapshot_summary_finding(&current, Parent::Snapshot(&parent), counted).unwrap();
 
         assert_eq!(
             finding.evidence,
@@ -1004,7 +1004,7 @@ mod tests {
         let finding = snapshot_summary_finding(
             &current,
             Parent::Snapshot(&parent),
-            ScannedTotals([Some(7); 6]),
+            CountedTotals([Some(7); 6]),
         )
         .unwrap();
 
@@ -1016,7 +1016,7 @@ mod tests {
         let current = snapshot(2, Some(1), &complete("1"));
 
         let finding =
-            snapshot_summary_finding(&current, Parent::Expired, ScannedTotals([Some(7); 6]))
+            snapshot_summary_finding(&current, Parent::Expired, CountedTotals([Some(7); 6]))
                 .unwrap();
 
         assert_eq!(finding.evidence["commit-adds-up"], json!(null));

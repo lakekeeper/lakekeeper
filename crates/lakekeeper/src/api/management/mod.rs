@@ -3403,11 +3403,11 @@ pub mod v1 {
 
     /// List Table Health
     ///
-    /// Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
-    /// finding severity and number of findings. Tables that were never measured are not in the
-    /// list. A table that cannot be measured has no severity and ranks last among the tables with
-    /// `warning`. Requires `list_table_health` on the warehouse. Without `list_everything` on the
-    /// warehouse, the list has only the tables with `get_health`.
+    /// Returns the health of the Iceberg tables in the warehouse that have a stored result: sizes,
+    /// highest finding severity and number of findings. Tables that were never evaluated are not in
+    /// the list. A table whose evaluation failed is in the list without sizes and severity, and
+    /// ranks last among the tables with `warning`. Requires `list_table_health` on the warehouse.
+    /// Without `list_everything` on the warehouse, the list has only the tables with `get_health`.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",
@@ -3431,9 +3431,9 @@ pub mod v1 {
 
     /// Get Warehouse Health Totals
     ///
-    /// Returns the measurements of all Iceberg tables in the warehouse, summed, including
-    /// soft-deleted tables, the number of tables without a value, and the measurement versions in
-    /// use. Requires `get_table_health_totals` and `list_everything` on the warehouse.
+    /// Returns the sizes of all Iceberg tables in the warehouse, summed, including soft-deleted
+    /// tables, the number of tables without a value, and the evaluation versions in use. Requires
+    /// `get_table_health_totals` and `list_everything` on the warehouse.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",
@@ -3460,9 +3460,9 @@ pub mod v1 {
 
     /// Get Table Health
     ///
-    /// Returns the measurements and findings of a table. A table without a result yet has the
-    /// status `not-measured`. The table's `table_health` task is included if the current user may
-    /// see the table's tasks. Requires `get_health` on the table.
+    /// Returns the sizes and findings of a table. A table without a result yet has the status
+    /// `not-evaluated`. The table's `table_health` task is included if the current user may see the
+    /// table's tasks. Requires `get_health` on the table.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",

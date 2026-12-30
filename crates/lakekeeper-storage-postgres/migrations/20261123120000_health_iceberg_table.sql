@@ -4,27 +4,27 @@ SET LOCAL lock_timeout = '5s';
 LOCK TABLE "table" IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL lock_timeout TO DEFAULT;
 
-create type health_status as enum ('measured', 'not-measurable');
+create type health_status as enum ('evaluated', 'evaluation-failed');
 
--- The latest health measurement of an Iceberg table: one row per table, written at the end of
+-- The latest health evaluation of an Iceberg table: one row per table, written at the end of
 -- each run. Soft-deleted tables keep their rows; dropping a table removes its row.
 create table health_iceberg_table (
     warehouse_id        uuid not null,
     table_id            uuid not null,
-    -- Version of the measurement code that computed the row. A row is only overwritten by the
+    -- Version of the evaluation code that computed the row. A row is only overwritten by the
     -- same or a newer version.
-    measurement_version int not null,
+    evaluation_version  int not null,
     status              health_status not null,
     -- End of the run.
-    measured_at         timestamptz not null,
+    evaluated_at        timestamptz not null,
     -- Earliest start of the next run.
     next_not_before     timestamptz not null,
     -- Highest severity of the findings: 0 none, 1 info, 2 warning, 3 critical.
     max_severity        smallint not null default 0 check (max_severity between 0 and 3),
     finding_count       int not null default 0 check (finding_count >= 0),
-    -- Findings, the reason a table could not be measured, and scan details.
+    -- Findings, the reason the evaluation failed, and details of the run.
     result              jsonb not null check (octet_length(result::text) <= 1048576),
-    -- Sizes in bytes. Null if the table could not be measured.
+    -- Sizes in bytes. Null if the evaluation failed.
     live_data_bytes     bigint,
     live_delete_bytes   bigint,
     live_metadata_bytes bigint,
@@ -35,10 +35,10 @@ create table health_iceberg_table (
         references "table" (warehouse_id, table_id) on delete cascade,
     -- A comparison with null gives null, which a check accepts, so null counts as false.
     constraint health_iceberg_table_sizes_check check (
-        (status = 'measured'
+        (status = 'evaluated'
             and coalesce(live_data_bytes >= 0 and live_delete_bytes >= 0
                          and live_metadata_bytes >= 0, false))
-        or (status = 'not-measurable'
+        or (status = 'evaluation-failed'
             and live_data_bytes is null and live_delete_bytes is null and live_metadata_bytes is null))
 );
 

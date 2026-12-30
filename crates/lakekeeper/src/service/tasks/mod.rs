@@ -43,11 +43,11 @@ pub use running_labels::{
 pub use task_queues_runner::{TaskQueueWorkerFn, TaskQueuesRunner};
 pub use task_registry::{
     ConfigCheckFn, QueueApiConfig, QueueRegistration, QueueScope, RegisteredTaskQueues,
-    ScheduleEligibilityFn, TaskQueueRegistry, UserConfiguration, UserScheduling, ValidatorFn,
+    ScheduleEligibilityFn, SchedulePayloadFn, TaskQueueRegistry, UserConfiguration, UserScheduling,
+    ValidatorFn,
 };
 #[cfg(feature = "router")]
 pub(crate) use task_registry::{DemandLookupError, DemandTarget, RunningLabelTarget};
-pub mod table_health_enumeration_queue;
 pub mod table_health_queue;
 pub mod tabular_expiration_queue;
 pub mod tabular_purge_queue;
@@ -653,11 +653,24 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
 ///
 /// Queues whose worker depends on exact payload shape should annotate the
 /// payload type with `#[serde(deny_unknown_fields)]`. The schedule
-/// endpoint's payload validator is `serde_json::from_value::<D>`, which by
-/// default silently ignores unknown fields — fine for queues that take an
-/// empty or open-ended payload, but a silent footgun for queues with a
-/// strict contract.
-pub trait TaskData: Clone + Serialize + DeserializeOwned + Send + Sync {}
+/// endpoint reads the payload with `serde_json::from_value::<D>` and then
+/// calls [`Self::into_stored_payload`]. Serde by default silently ignores
+/// unknown fields — fine for queues that take an empty or open-ended
+/// payload, but a silent footgun for queues with a strict contract.
+pub trait TaskData: Clone + Serialize + DeserializeOwned + Send + Sync {
+    /// The payload a manual schedule stores. `input` is the request payload, which was read into
+    /// `self`. The schedule endpoint calls it on the payload type the queue registers. By default
+    /// it returns `input` unchanged.
+    ///
+    /// # Errors
+    /// If the payload to store cannot be serialized.
+    fn into_stored_payload(
+        self,
+        input: serde_json::Value,
+    ) -> serde_json::Result<serde_json::Value> {
+        Ok(input)
+    }
+}
 
 pub trait TaskExecutionDetails: Clone + Serialize + DeserializeOwned + Send + Sync {}
 
