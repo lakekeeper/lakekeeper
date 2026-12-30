@@ -29,7 +29,7 @@ use lakekeeper::{
             CancelTasksFilter, OnWarehouseDelete, QueueRegistration, QueueScope, SpecializedTask,
             TaskCheckState, TaskConfig, TaskData, TaskEntity, TaskExecutionDetails, TaskQueueName,
             TaskQueueRegistry, TaskScheduleUpsert, UserConfiguration, UserScheduling,
-            WarehouseTaskEntityId, table_health_enumeration_queue, table_health_queue,
+            WarehouseTaskEntityId, table_health_queue,
         },
     },
 };
@@ -705,7 +705,7 @@ async fn test_non_empty_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
 }
 
 /// Every queue the built-in registration adds keeps the default, so its tasks block the delete,
-/// except `table_health` and `table_health_enumeration`: the delete cancels their tasks.
+/// except `table_health`: the delete cancels its tasks.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
     let (ctx, warehouse, _registry) = setup_with_registry(
@@ -728,7 +728,6 @@ async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
         [
             "soft_deletion",
             "table_health",
-            "table_health_enumeration",
             "tabular_purge",
             "task_log_cleanup"
         ]
@@ -737,10 +736,10 @@ async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
     let warehouse_entity = TaskEntity::Warehouse {
         warehouse_id: warehouse.warehouse_id,
     };
-    for queue_name in built_in_queues.into_iter().filter(|queue_name| {
-        *queue_name != &*table_health_queue::QUEUE_NAME
-            && *queue_name != &*table_health_enumeration_queue::QUEUE_NAME
-    }) {
+    for queue_name in built_in_queues
+        .into_iter()
+        .filter(|queue_name| *queue_name != &*table_health_queue::QUEUE_NAME)
+    {
         let task_id = enqueue_task(
             ctx.clone(),
             queue_name,
@@ -781,19 +780,14 @@ async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
         );
     }
 
-    for queue_name in [
-        &*table_health_queue::QUEUE_NAME,
-        &*table_health_enumeration_queue::QUEUE_NAME,
-    ] {
-        enqueue_task(
-            ctx.clone(),
-            queue_name,
-            &warehouse.project_id,
-            warehouse_entity.clone(),
-            None,
-        )
-        .await;
-    }
+    enqueue_task(
+        ctx.clone(),
+        &table_health_queue::QUEUE_NAME,
+        &warehouse.project_id,
+        warehouse_entity,
+        None,
+    )
+    .await;
     let query = DeleteWarehouseQuery::builder().build();
     delete_warehouse(&ctx, warehouse.warehouse_id, query)
         .await

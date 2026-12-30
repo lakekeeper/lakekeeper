@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO health_iceberg_table (warehouse_id, table_id, evaluation_version, status,\n                                          evaluated_at, next_not_before, max_severity,\n                                          finding_count, result, live_data_bytes,\n                                          live_delete_bytes, live_metadata_bytes)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)\n        ON CONFLICT (warehouse_id, table_id) DO UPDATE SET\n            evaluation_version  = excluded.evaluation_version,\n            status              = excluded.status,\n            evaluated_at        = excluded.evaluated_at,\n            next_not_before     = excluded.next_not_before,\n            max_severity        = excluded.max_severity,\n            finding_count       = excluded.finding_count,\n            result              = excluded.result,\n            live_data_bytes     = excluded.live_data_bytes,\n            live_delete_bytes   = excluded.live_delete_bytes,\n            live_metadata_bytes = excluded.live_metadata_bytes\n        WHERE health_iceberg_table.evaluation_version <= excluded.evaluation_version\n        RETURNING true AS \"written!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "written!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        {
+          "Custom": {
+            "name": "health_status",
+            "kind": {
+              "Enum": [
+                "evaluated",
+                "evaluation-failed"
+              ]
+            }
+          }
+        },
+        "Timestamptz",
+        "Timestamptz",
+        "Int2",
+        "Int4",
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2ede0a1105ce2a68de18a85bf396b0071e97b692725110902efb97850f459e6d"
+}

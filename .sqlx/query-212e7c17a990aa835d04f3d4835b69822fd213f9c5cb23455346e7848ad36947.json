@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT t.last_updated_ms\n        FROM \"table\" t\n        WHERE t.warehouse_id = $1\n          AND t.table_id = $2\n          AND (EXISTS (SELECT 1\n                       FROM unnest($3::bigint[]) AS evaluated(snapshot_id)\n                       WHERE NOT EXISTS (SELECT 1\n                                         FROM table_snapshot s\n                                         WHERE s.warehouse_id = $1\n                                           AND s.table_id = $2\n                                           AND s.snapshot_id = evaluated.snapshot_id))\n               OR EXISTS (SELECT 1\n                          FROM table_snapshot s\n                          WHERE s.warehouse_id = $1\n                            AND s.table_id = $2\n                            AND s.summary ->> 'operation' = 'replace'\n                            AND s.snapshot_id <> ALL ($3::bigint[])))\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_updated_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "\"table\"",
+            "name": "last_updated_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "212e7c17a990aa835d04f3d4835b69822fd213f9c5cb23455346e7848ad36947"
+}

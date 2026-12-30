@@ -6659,11 +6659,11 @@ paths:
         - warehouse
       summary: List Table Health
       description: |-
-        Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
-        finding severity and number of findings. Tables that were never measured are not in the
-        list. A table that cannot be measured has no severity and ranks last among the tables with
-        `warning`. Requires `list_table_health` on the warehouse. Without `list_everything` on the
-        warehouse, the list has only the tables with `get_health`.
+        Returns the health of the Iceberg tables in the warehouse that have a stored result: sizes,
+        highest finding severity and number of findings. Tables that were never evaluated are not in
+        the list. A table whose evaluation failed is in the list without sizes and severity, and
+        ranks last among the tables with `warning`. Requires `list_table_health` on the warehouse.
+        Without `list_everything` on the warehouse, the list has only the tables with `get_health`.
       operationId: list_table_health
       parameters:
         - name: warehouse_id
@@ -6716,15 +6716,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/table-health/schedule-evaluations:
+    post:
+      tags:
+        - warehouse
+      summary: Schedule Table Health Evaluations
+      description: |-
+        Schedules an evaluation of every table of the warehouse where table health is on, whatever its
+        stored result. Tables where table health is off are left out. The evaluations start at
+        random times during the next hour; in a large warehouse, this takes longer. Returns the task
+        that schedules the evaluations: it is done when they are scheduled, not when they have run.
+        If such a task is already waiting or running, returns that task. Requires `use` and
+        `control_all_tasks` on the warehouse.
+      operationId: schedule_table_health_evaluations
+      parameters:
+        - name: warehouse_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The task that schedules the evaluations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleTaskResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/table-health/totals:
     get:
       tags:
         - warehouse
       summary: Get Warehouse Health Totals
       description: |-
-        Returns the measurements of all Iceberg tables in the warehouse, summed, including
-        soft-deleted tables, the number of tables without a value, and the measurement versions in
-        use. Requires `get_table_health_totals` and `list_everything` on the warehouse.
+        Returns the sizes of all Iceberg tables in the warehouse, summed, including soft-deleted
+        tables, the number of tables without a value, and the evaluation versions in use. Requires
+        `get_table_health_totals` and `list_everything` on the warehouse.
       operationId: get_warehouse_health_totals
       parameters:
         - name: warehouse_id
@@ -7233,9 +7266,9 @@ paths:
         - warehouse
       summary: Get Table Health
       description: |-
-        Returns the measurements and findings of a table. A table without a result yet has the
-        status `not-measured`. The table's `table_health` task is included if the current user may
-        see the table's tasks. Requires `get_health` on the table.
+        Returns the sizes and findings of a table. A table without a result yet has the status
+        `not-evaluated`. The table's `table_health` task is included if the current user may see the
+        table's tasks. Requires `get_health` on the table.
       operationId: get_table_health
       parameters:
         - name: warehouse_id
@@ -10491,6 +10524,25 @@ components:
         - finding-count
         - findings
       properties:
+        evaluated-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: End of the last run. Not set if `status` is `not-evaluated`.
+        evaluation-version:
+          type:
+            - integer
+            - 'null'
+          format: int32
+          description: |-
+            Version of the evaluation code that produced these values. Not set if `status` is
+            `not-evaluated`.
+        failure-reason:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TableHealthFailureReason'
+              description: Set if `status` is `evaluation-failed`
         finding-count:
           type: integer
           format: int32
@@ -10503,51 +10555,37 @@ components:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the data files of the current snapshot. Set if `status` is `measured`.
+          description: Bytes of the data files of the current snapshot. Set if `status` is `evaluated`.
         live-delete-bytes:
           type:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the delete files of the current snapshot. Set if `status` is `measured`.
+          description: Bytes of the delete files of the current snapshot. Set if `status` is `evaluated`.
         live-metadata-bytes:
           type:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the metadata files of the current snapshot. Set if `status` is `measured`.
+          description: Bytes of the metadata files of the current snapshot. Set if `status` is `evaluated`.
         manifests-read:
           type:
             - integer
             - 'null'
           format: int64
-          description: Number of manifests read. Set if `status` is `measured`.
+          description: Number of manifests read. Set if `status` is `evaluated`.
         max-severity:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
                 Highest severity of the table's findings. Not set if the table has no findings, or if
-                `status` is not `measured`.
-        measured-at:
-          type:
-            - string
-            - 'null'
-          format: date-time
-          description: End of the last run. Not set if `status` is `not-measured`.
-        measurement-version:
-          type:
-            - integer
-            - 'null'
-          format: int32
-          description: |-
-            Version of the measurement code that produced these values. Not set if `status` is
-            `not-measured`.
+                `status` is not `evaluated`.
         metadata-location:
           type:
             - string
             - 'null'
-          description: Metadata file that was measured
+          description: Metadata file that was evaluated
         name:
           type: string
           description: Name of the table
@@ -10564,13 +10602,8 @@ components:
           description: |-
             Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
             removes snapshots, or a manual run, can start one earlier. Not set if `status` is
-            `not-measured`.
-        not-measurable-reason:
-          oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/TableHealthNotMeasurableReason'
-              description: Set if `status` is `not-measurable`
-        scan-duration-ms:
+            `not-evaluated`.
+        run-duration-ms:
           type:
             - integer
             - 'null'
@@ -10582,8 +10615,8 @@ components:
             - 'null'
           format: int64
           description: |-
-            Current snapshot that was measured. Not set for a table without a snapshot or a table
-            that cannot be measured.
+            Current snapshot that was evaluated. Not set for a table without a snapshot or if the
+            evaluation failed.
         status:
           $ref: '#/components/schemas/TableHealthStatus'
         table-id:
@@ -10599,38 +10632,38 @@ components:
       description: Health totals of the Iceberg tables of a warehouse. Sums include soft-deleted tables.
       required:
         - tables
-        - tables-measured
-        - tables-not-measurable
+        - tables-evaluated
+        - tables-with-failed-evaluation
         - tables-without-value
         - live-data-bytes
         - live-delete-bytes
         - live-metadata-bytes
         - soft-deleted
-        - measurement-versions
+        - evaluation-versions
         - enabled
       properties:
         enabled:
           type: boolean
           description: |-
             The warehouse switch `enable-table-health` of the `table_health` queue config. A table
-            with the property `lakekeeper.health.enabled=true` is measured even if it is off.
+            with the property `lakekeeper.health.enabled=true` is evaluated even if it is off.
+        evaluation-versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthEvaluationVersionCount'
+          description: Evaluation versions in use, with the number of tables evaluated by each
         live-data-bytes:
           type: integer
           format: int64
-          description: Sum over the measured tables
+          description: Sum over the evaluated tables
         live-delete-bytes:
           type: integer
           format: int64
-          description: Sum over the measured tables
+          description: Sum over the evaluated tables
         live-metadata-bytes:
           type: integer
           format: int64
-          description: Sum over the measured tables
-        measurement-versions:
-          type: array
-          items:
-            $ref: '#/components/schemas/TableHealthMeasurementVersionCount'
-          description: Measurement versions in use, with the number of tables measured by each
+          description: Sum over the evaluated tables
         soft-deleted:
           $ref: '#/components/schemas/TableHealthSoftDeletedTotals'
           description: The part of the counts and sums that comes from soft-deleted tables
@@ -10638,16 +10671,16 @@ components:
           type: integer
           format: int64
           description: Number of Iceberg tables, soft-deleted tables included
-        tables-measured:
+        tables-evaluated:
           type: integer
           format: int64
-        tables-not-measurable:
+        tables-with-failed-evaluation:
           type: integer
           format: int64
         tables-without-value:
           type: integer
           format: int64
-          description: Tables never measured or not measurable
+          description: Tables never evaluated or whose evaluation failed
     GetTagAssignmentsResponse:
       type: object
       required:
@@ -16172,7 +16205,7 @@ components:
         task-id:
           type: string
           format: uuid
-          description: The id of the newly scheduled task.
+          description: The id of the scheduled task.
     SearchRoleRequest:
       type: object
       required:
@@ -17615,6 +17648,35 @@ components:
               type: string
               enum:
                 - write
+    TableHealthEvaluationVersionCount:
+      type: object
+      required:
+        - version
+        - tables
+      properties:
+        tables:
+          type: integer
+          format: int64
+        version:
+          type: integer
+          format: int32
+    TableHealthFailureReason:
+      type: object
+      description: |-
+        Why the evaluation of a table failed. An open object: new reasons and their keys are added
+        without a schema change, so clients must accept a `reason` and keys they don't know.
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          description: |-
+            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
+            `metadata-too-large` or `metadata-missing`
+      additionalProperties:
+        description: |-
+          The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
+          `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
     TableHealthFinding:
       type: object
       description: A problem health found in a table.
@@ -17639,35 +17701,6 @@ components:
         - warning
         - critical
         - unknown
-    TableHealthMeasurementVersionCount:
-      type: object
-      required:
-        - version
-        - tables
-      properties:
-        tables:
-          type: integer
-          format: int64
-        version:
-          type: integer
-          format: int32
-    TableHealthNotMeasurableReason:
-      type: object
-      description: |-
-        Why a table cannot be measured. An open object: new reasons and their keys are added without a
-        schema change, so clients must accept a `reason` and keys they don't know.
-      required:
-        - reason
-      properties:
-        reason:
-          type: string
-          description: |-
-            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
-            `metadata-too-large` or `metadata-missing`
-      additionalProperties:
-        description: |-
-          The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
-          `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
     TableHealthOrderBy:
       type: string
       description: Sort order of the table health ranking.
@@ -17679,7 +17712,7 @@ components:
         enable-table-health:
           type: boolean
           description: |-
-            Measure the tables of this warehouse. A table overrides it with the table property
+            Evaluate the tables of this warehouse. A table overrides it with the table property
             `lakekeeper.health.enabled`. New warehouses start with `true`.
           default: false
         max-run-seconds:
@@ -17688,8 +17721,8 @@ components:
             - 'null'
           format: int64
           description: |-
-            How long one measurement may run, in seconds. A table whose scan takes longer is reported
-            as not measurable. Default: 900
+            How long one evaluation may run, in seconds. An evaluation that takes longer fails with the
+            reason `time-limit`. Default: 900
           minimum: 0
     TableHealthSoftDeletedTotals:
       type: object
@@ -17715,11 +17748,13 @@ components:
           description: Number of soft-deleted Iceberg tables
     TableHealthStatus:
       type: string
-      description: Whether the last run measured the table.
+      description: |-
+        Outcome of the table's last evaluation, or `not-evaluated` if it has none. A task error that the
+        queue retries leaves the status unchanged.
       enum:
-        - measured
-        - not-measurable
-        - not-measured
+        - evaluated
+        - evaluation-failed
+        - not-evaluated
     TableHealthSummary:
       type: object
       description: One table in the health ranking of a warehouse.
@@ -17729,9 +17764,22 @@ components:
         - name
         - status
         - finding-count
-        - measured-at
-        - measurement-version
+        - evaluated-at
+        - evaluation-version
       properties:
+        evaluated-at:
+          type: string
+          format: date-time
+          description: End of the last run
+        evaluation-version:
+          type: integer
+          format: int32
+          description: Version of the evaluation code that produced these values
+        failure-reason:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TableHealthFailureReason'
+              description: Set if `status` is `evaluation-failed`
         finding-count:
           type: integer
           format: int32
@@ -17740,7 +17788,7 @@ components:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the data files of the current snapshot. Not set if `status` is `not-measurable`.
+          description: Bytes of the data files of the current snapshot. Not set if `status` is `evaluation-failed`.
         live-delete-bytes:
           type:
             - integer
@@ -17748,7 +17796,7 @@ components:
           format: int64
           description: |-
             Bytes of the delete files of the current snapshot. Not set if `status` is
-            `not-measurable`.
+            `evaluation-failed`.
         live-metadata-bytes:
           type:
             - integer
@@ -17756,22 +17804,14 @@ components:
           format: int64
           description: |-
             Bytes of the metadata files of the current snapshot. Not set if `status` is
-            `not-measurable`.
+            `evaluation-failed`.
         max-severity:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
                 Highest severity of the table's findings. Not set if the table has no findings, or if
-                `status` is not `measured`.
-        measured-at:
-          type: string
-          format: date-time
-          description: End of the last run
-        measurement-version:
-          type: integer
-          format: int32
-          description: Version of the measurement code that produced these values
+                `status` is not `evaluated`.
         name:
           type: string
           description: Name of the table
@@ -17780,14 +17820,9 @@ components:
           items:
             type: string
           description: Namespace parts of the table
-        not-measurable-reason:
-          oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/TableHealthNotMeasurableReason'
-              description: Set if `status` is `not-measurable`
         status:
           $ref: '#/components/schemas/TableHealthStatus'
-          description: '`measured` or `not-measurable`'
+          description: '`evaluated` or `evaluation-failed`'
         table-id:
           type: string
           format: uuid
