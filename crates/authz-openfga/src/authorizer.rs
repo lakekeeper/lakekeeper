@@ -526,7 +526,10 @@ impl Authorizer for OpenFGAAuthorizer {
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        warehouses_with_actions: &[(
+            &ResolvedWarehouse,
+            AuthorizerQuestion<Self::WarehouseAction>,
+        )],
         _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
@@ -536,33 +539,18 @@ impl Authorizer for OpenFGAAuthorizer {
 
         let items: Vec<_> = warehouses_with_actions
             .iter()
-            .map(|(wh, a)| CheckRequestTupleKey {
-                user: user.clone(),
-                relation: a.to_string(),
-                object: wh.warehouse_id.to_openfga(),
+            .map(|(warehouse, question)| {
+                check_item(
+                    metadata,
+                    &user,
+                    question,
+                    &WarehouseRelation::CanReadAssignments,
+                    warehouse.warehouse_id.to_openfga(),
+                )
             })
             .collect();
 
-        let guard_tuples = if for_user.is_some() {
-            // Collect unique warehouse objects for permission checks
-            let unique_warehouses: HashSet<_> = warehouses_with_actions
-                .iter()
-                .map(|(wh, _)| wh.warehouse_id.to_openfga())
-                .collect();
-
-            unique_warehouses
-                .into_iter()
-                .map(|warehouse_obj| CheckRequestTupleKey {
-                    user: metadata.actor().to_openfga(),
-                    relation: WarehouseRelation::CanReadAssignments.to_string(),
-                    object: warehouse_obj,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, vec![])
             .await
     }
 
@@ -572,7 +560,10 @@ impl Authorizer for OpenFGAAuthorizer {
         for_user: Option<&UserOrRole>,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        actions: &[(
+            &impl AuthZNamespaceInfo,
+            AuthorizerQuestion<Self::NamespaceAction>,
+        )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
@@ -582,33 +573,18 @@ impl Authorizer for OpenFGAAuthorizer {
 
         let items: Vec<_> = actions
             .iter()
-            .map(|(namespace, a)| CheckRequestTupleKey {
-                user: user.clone(),
-                relation: a.to_string(),
-                object: namespace.namespace_id().to_openfga(),
+            .map(|(namespace, question)| {
+                check_item(
+                    metadata,
+                    &user,
+                    question,
+                    &NamespaceRelation::CanReadAssignments,
+                    namespace.namespace_id().to_openfga(),
+                )
             })
             .collect();
 
-        let guard_tuples = if for_user.is_some() {
-            // Collect unique namespace objects for permission checks
-            let unique_namespaces: HashSet<_> = actions
-                .iter()
-                .map(|(namespace, _)| namespace.namespace_id().to_openfga())
-                .collect();
-
-            unique_namespaces
-                .into_iter()
-                .map(|namespace_obj| CheckRequestTupleKey {
-                    user: metadata.actor().to_openfga(),
-                    relation: NamespaceRelation::CanReadAssignments.to_string(),
-                    object: namespace_obj,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, vec![])
             .await
     }
 

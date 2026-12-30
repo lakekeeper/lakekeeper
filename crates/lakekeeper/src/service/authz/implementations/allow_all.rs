@@ -212,7 +212,10 @@ impl Authorizer for AllowAllAuthorizer {
         &self,
         _metadata: &RequestMetadata,
         _for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        warehouses_with_actions: &[(
+            &ResolvedWarehouse,
+            AuthorizerQuestion<Self::WarehouseAction>,
+        )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![
@@ -227,7 +230,10 @@ impl Authorizer for AllowAllAuthorizer {
         _for_user: Option<&UserOrRole>,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        actions: &[(
+            &impl AuthZNamespaceInfo,
+            AuthorizerQuestion<Self::NamespaceAction>,
+        )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])

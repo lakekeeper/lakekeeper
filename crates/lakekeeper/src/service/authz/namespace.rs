@@ -16,7 +16,9 @@ use crate::{
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError, MustUse,
             UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
             decided_together,
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
         },
@@ -479,15 +481,19 @@ pub(super) async fn are_allowed_actions_on_namespaces<
             ((*namespace, action.clone().into()), facts)
         })
         .collect();
-    are_allowed_actions(
+    let kind = ObjectKind {
+        name: "namespace",
+        id: |namespace: &&_| AuthZNamespaceInfo::namespace_id(*namespace).to_string(),
+    };
+    are_allowed_actions_on_objects(
         metadata,
         Some(warehouse.warehouse_id),
         ActingPrincipal::for_user(for_user),
-        "namespace",
+        kind,
         actions,
-        |undecided, principal| {
+        |questions, principal| {
             Box::pin(async move {
-                let targets = undecided.iter().flat_map(|(namespace, _)| {
+                let targets = questions.iter().flat_map(|(namespace, _)| {
                     namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
                 });
                 require_decision_tags(authorizer, tags, targets)?;
@@ -497,7 +503,7 @@ pub(super) async fn are_allowed_actions_on_namespaces<
                         principal.user.as_ref(),
                         warehouse,
                         parent_namespaces,
-                        &undecided,
+                        &questions,
                         tags,
                     )
                     .await

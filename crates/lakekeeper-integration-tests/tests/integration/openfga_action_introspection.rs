@@ -235,6 +235,28 @@ mod action_introspection {
             }
         }
 
+        async fn create_namespace(
+            ctx: &Ctx,
+            creator: &RequestMetadata,
+            warehouse_id: WarehouseId,
+            name: &str,
+        ) -> Uuid {
+            let namespace = CatalogServer::create_namespace(
+                Some(Prefix(warehouse_id.to_string())),
+                CreateNamespaceRequest {
+                    namespace: NamespaceIdent::new(name.to_string()),
+                    properties: None,
+                },
+                ctx.clone(),
+                creator.clone(),
+            )
+            .await
+            .unwrap();
+            namespace.properties.unwrap()[NAMESPACE_ID_PROPERTY]
+                .parse()
+                .unwrap()
+        }
+
         async fn create_table(
             ctx: &Ctx,
             creator: &RequestMetadata,
@@ -421,20 +443,7 @@ mod action_introspection {
                 .await;
             let warehouse_id = warehouse.warehouse_id;
             let admin = principal_metadata(&user("admin"), &warehouse.project_id);
-            let namespace = CatalogServer::create_namespace(
-                Some(Prefix(warehouse_id.to_string())),
-                CreateNamespaceRequest {
-                    namespace: NamespaceIdent::new("ns".to_string()),
-                    properties: None,
-                },
-                ctx.clone(),
-                admin.clone(),
-            )
-            .await
-            .unwrap();
-            let namespace_id: Uuid = namespace.properties.unwrap()[NAMESPACE_ID_PROPERTY]
-                .parse()
-                .unwrap();
+            let namespace_id = create_namespace(&ctx, &admin, warehouse_id, "ns").await;
             let table_id = create_table(&ctx, &admin, warehouse_id, "t").await;
             let mut admin_through_engine = RequestMetadata::test_user(user("admin"));
             admin_through_engine.set_engines(trino_engine_request().engines().clone());
@@ -858,6 +867,44 @@ mod action_introspection {
             for checks in &refused {
                 assert_eq!(
                     f.batch_check(&f.carol, checks).await,
+                    cannot_inspect(),
+                    "{checks:?}"
+                );
+            }
+        }
+
+        /// The right on one namespace does not answer for another namespace of the same batch.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn a_batch_about_another_principal_needs_the_right_on_every_namespace(pool: PgPool) {
+            let f = fixture(pool).await;
+            let mut namespaces = Vec::new();
+            for name in ["with_right", "without_right"] {
+                let id = create_namespace(&f.ctx, &f.admin, f.warehouse_id, name).await;
+                let check = CatalogActionCheckOperation::Namespace {
+                    action: CatalogNamespaceAction::GetMetadata,
+                    namespace: NamespaceIdentOrUuid::Id {
+                        namespace_id: id.into(),
+                        warehouse_id: f.warehouse_id,
+                    },
+                };
+                namespaces.push((id, check));
+            }
+            let [(with_right_id, with_right), (_, without_right)] = namespaces.try_into().unwrap();
+            let carol = UserOrRole::User(user("carol"));
+            f.grant_in_warehouse("namespace", with_right_id, "manage_grants", &carol)
+                .await;
+
+            let analysts = Some(&f.analysts);
+            assert_eq!(
+                f.batch_check(&f.carol, &[(analysts, &with_right)]).await,
+                Ok(vec![true])
+            );
+            for checks in [
+                [(analysts, &with_right), (analysts, &without_right)],
+                [(analysts, &without_right), (analysts, &with_right)],
+            ] {
+                assert_eq!(
+                    f.batch_check(&f.carol, &checks).await,
                     cannot_inspect(),
                     "{checks:?}"
                 );

@@ -13,7 +13,9 @@ use crate::{
             Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
             CannotInspectPermissions, CatalogWarehouseAction, IsAllowedActionError, MustUse,
             RefusalAnsweredAsNotFound, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
             tabular::missing_tabular_answer,
         },
@@ -482,15 +484,19 @@ pub(super) async fn are_allowed_actions_on_warehouses<
             )
         })
         .collect();
-    are_allowed_actions(
+    let kind = ObjectKind {
+        name: "warehouse",
+        id: |warehouse: &&ResolvedWarehouse| warehouse.warehouse_id.to_string(),
+    };
+    are_allowed_actions_on_objects(
         metadata,
         None,
         ActingPrincipal::for_user(for_user),
-        "warehouse",
+        kind,
         actions,
-        |undecided, principal| {
+        |questions, principal| {
             Box::pin(async move {
-                let targets = undecided
+                let targets = questions
                     .iter()
                     .map(|(warehouse, _)| TagTarget::Warehouse(warehouse.warehouse_id));
                 require_decision_tags(authorizer, tags, targets)?;
@@ -498,7 +504,7 @@ pub(super) async fn are_allowed_actions_on_warehouses<
                     .are_allowed_warehouse_actions_impl(
                         metadata,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                         tags,
                     )
                     .await

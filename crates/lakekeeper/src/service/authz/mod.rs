@@ -2727,7 +2727,7 @@ pub enum ApiRoleProviders {
 /// If the `for_user` argument to `is_allowed_x_action` methods is `Some`, then the request user
 /// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
 /// Authorizers must return the error `CannotInspectPermissions` if the request user is not authorized to know about the permissions
-/// of `for_user`. For tables, views and generic tables Lakekeeper refuses such a request itself: it asks the authorizer
+/// of `for_user`. For warehouses, namespaces, tables, views and generic tables Lakekeeper refuses such a request itself: it asks the authorizer
 /// [`AuthorizerQuestion::InspectPermissions`] for each object, in the same call as the actions.
 ///
 /// # Single vs batch checks
@@ -2911,21 +2911,40 @@ where
         projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `warehouses_with_actions` about its warehouse, one decision per
+    /// question, in order. An authorizer may decide them in batches.
+    ///
+    /// An [`AuthorizerQuestion::Action`] is decided for `for_user`, or for the caller if `None`.
+    /// An [`AuthorizerQuestion::InspectPermissions`] is always decided for the caller. With
+    /// `for_user`, the list starts with one for each warehouse. If the answer to one of them is
+    /// no, Lakekeeper reads no answer to an action, so an authorizer that decides them first may
+    /// answer the actions with [`AuthorizationDecision::deny`].
+    ///
+    /// # Errors
+    /// An error of the authorizer. A refused question is a decision, not an error.
     async fn are_allowed_warehouse_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        warehouses_with_actions: &[(
+            &ResolvedWarehouse,
+            AuthorizerQuestion<Self::WarehouseAction>,
+        )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `actions` about its namespace, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_namespace_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        actions: &[(
+            &impl AuthZNamespaceInfo,
+            AuthorizerQuestion<Self::NamespaceAction>,
+        )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
@@ -5466,18 +5485,23 @@ pub mod tests {
             &self,
             metadata: &RequestMetadata,
             for_user: Option<&UserOrRole>,
-            warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+            warehouses_with_actions: &[(
+                &ResolvedWarehouse,
+                AuthorizerQuestion<Self::WarehouseAction>,
+            )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
-            self.require_inspect_permissions("warehouse", for_user.is_some())?;
             // `None` means the caller, whose per-user hiding still applies.
             let subject = for_user
                 .cloned()
                 .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = warehouses_with_actions
                 .iter()
-                .map(|(warehouse, action)| {
+                .map(|(warehouse, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("warehouse");
+                    };
                     if self.action_is_blocked(format!("warehouse:{action:?}").as_str()) {
                         return false;
                     }
@@ -5490,7 +5514,12 @@ pub mod tests {
                 tags,
                 warehouses_with_actions
                     .iter()
-                    .map(|(warehouse, _)| vec![TagTarget::Warehouse(warehouse.warehouse_id)]),
+                    .map(|(warehouse, question)| match question {
+                        AuthorizerQuestion::InspectPermissions => Vec::new(),
+                        AuthorizerQuestion::Action(_) => {
+                            vec![TagTarget::Warehouse(warehouse.warehouse_id)]
+                        }
+                    }),
             )?;
             Ok(Self::unless_denied(results, denied))
         }
@@ -5501,18 +5530,23 @@ pub mod tests {
             for_user: Option<&UserOrRole>,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-            actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+            actions: &[(
+                &impl AuthZNamespaceInfo,
+                AuthorizerQuestion<Self::NamespaceAction>,
+            )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
-            self.require_inspect_permissions("namespace", for_user.is_some())?;
             // `None` means the caller, whose per-user hiding still applies.
             let subject = for_user
                 .cloned()
                 .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = actions
                 .iter()
-                .map(|(namespace, action)| {
+                .map(|(namespace, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("namespace");
+                    };
                     if self.action_is_blocked(format!("namespace:{action:?}").as_str()) {
                         return false;
                     }
@@ -5523,7 +5557,10 @@ pub mod tests {
                 .collect();
             let denied = self.denied_by_tags(
                 tags,
-                actions.iter().map(|(namespace, _)| {
+                actions.iter().map(|(namespace, question)| {
+                    if matches!(question, AuthorizerQuestion::InspectPermissions) {
+                        return Vec::new();
+                    }
                     namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
                 }),
             )?;
