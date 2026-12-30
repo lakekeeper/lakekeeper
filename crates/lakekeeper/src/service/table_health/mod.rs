@@ -28,8 +28,8 @@ use crate::{
 /// - a run fills a new value, such as a new size.
 ///
 /// Don't raise it for performance, refactoring, logging or values computed at read time. After a
-/// raise, a table is evaluated again after its next commit. It is a plain number so that servers
-/// of the same release agree on it.
+/// raise, a table is evaluated again after its next commit or in an evaluation of its warehouse.
+/// It is a plain number so that servers of the same release agree on it.
 pub const EVALUATION_VERSION: i32 = 1;
 
 /// Table property that turns health on or off for one table, whatever the warehouse switch says.
@@ -282,7 +282,7 @@ pub struct EarlierEvaluation {
 
 /// A table that a `schedule-evaluations` task schedules for evaluation where health is on for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableNeedingEvaluation {
+pub struct TableToEvaluate {
     pub table_id: TableId,
     /// Namespace and table name.
     pub name: Vec<String>,

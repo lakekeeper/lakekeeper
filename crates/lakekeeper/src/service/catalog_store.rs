@@ -1050,14 +1050,13 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
-    /// See [`CatalogTableHealthOps::list_tables_needing_evaluation`].
-    async fn list_tables_needing_evaluation_impl<'a>(
+    /// See [`CatalogTableHealthOps::list_tables_to_evaluate`].
+    async fn list_tables_to_evaluate_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::TableNeedingEvaluation>>;
+    ) -> Result<Vec<crate::service::table_health::TableToEvaluate>>;
 
     /// See [`CatalogTableHealthOps::move_health_evaluations_earlier`].
     async fn move_health_evaluations_earlier_impl<'a>(

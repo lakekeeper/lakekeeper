@@ -3458,6 +3458,41 @@ pub mod v1 {
         .map(Json)
     }
 
+    /// Schedule Table Health Evaluations
+    ///
+    /// Schedules an evaluation of every table of the warehouse where table health is on, whatever its
+    /// stored result. Tables where table health is off are left out. The evaluations start at
+    /// random times during the next hour; in a large warehouse, this takes longer. Returns the task
+    /// that schedules the evaluations: it is done when they are scheduled, not when they have run.
+    /// If such a task is already waiting or running, returns that task. Requires `use` and
+    /// `control_all_tasks` on the warehouse.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::ScheduleTableHealthEvaluations.path(),
+        params(("warehouse_id" = Uuid,)),
+        responses(
+            (status = 200, description = "The task that schedules the evaluations", body = ScheduleTaskResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn schedule_table_health_evaluations<
+        C: CatalogStore,
+        A: Authorizer + Clone,
+        S: SecretStore,
+    >(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<ScheduleTaskResponse> {
+        ApiServer::<C, A, S>::schedule_table_health_evaluations(
+            warehouse_id.into(),
+            api_context,
+            metadata,
+        )
+        .await
+    }
+
     /// Get Table Health
     ///
     /// Returns the sizes and findings of a table. A table without a result yet has the status
@@ -4796,6 +4831,10 @@ pub mod v1 {
                 .route(
                     ManagementV1Endpoint::GetWarehouseHealthTotals.path_in_management_v1(),
                     get(get_warehouse_health_totals),
+                )
+                .route(
+                    ManagementV1Endpoint::ScheduleTableHealthEvaluations.path_in_management_v1(),
+                    post(schedule_table_health_evaluations),
                 )
                 .route(
                     ManagementV1Endpoint::GetTableHealth.path_in_management_v1(),

@@ -75,7 +75,7 @@ use lakekeeper::{
         storage::StorageProfile,
         table_health::{
             EarlierEvaluation, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            TableNeedingEvaluation,
+            TableToEvaluate,
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
@@ -503,21 +503,13 @@ impl CatalogStore for super::PostgresBackend {
         crate::table_health::delete_table_health(warehouse_id, table_ids, transaction).await
     }
 
-    async fn list_tables_needing_evaluation_impl<'a>(
+    async fn list_tables_to_evaluate_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
-    ) -> Result<Vec<TableNeedingEvaluation>> {
-        crate::table_health::list_tables_needing_evaluation(
-            warehouse_id,
-            version,
-            after,
-            limit,
-            transaction,
-        )
-        .await
+    ) -> Result<Vec<TableToEvaluate>> {
+        crate::table_health::list_tables_to_evaluate(warehouse_id, after, limit, transaction).await
     }
 
     async fn move_health_evaluations_earlier_impl<'a>(

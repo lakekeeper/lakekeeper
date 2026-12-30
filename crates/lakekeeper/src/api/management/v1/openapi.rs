@@ -74,6 +74,7 @@ use crate::{
         super::delete_view_tag,
         super::delete_warehouse,
         super::delete_warehouse_tag,
+        super::schedule_table_health_evaluations,
         super::get_endpoint_statistics,
         super::get_namespace_actions,
         super::get_namespace_protection,
