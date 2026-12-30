@@ -628,7 +628,10 @@ mod grant {
                 .unwrap_err();
             let err =
                 lakekeeper::service::events::AuthorizationFailureSource::into_error_model(err);
-            assert_eq!(err.code, 403);
+            assert_eq!(
+                (err.code, err.r#type.as_str()),
+                (403, "CannotInspectPermissions")
+            );
         }
 
         /// This authorizer indexes permissions by resource, so it cannot answer
