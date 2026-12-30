@@ -1,7 +1,10 @@
 //! A request answers "not found" for the deepest object it names when that object or one above
 //! it is missing, or when the caller may not see it: the answer does not tell which level failed.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::{
@@ -37,7 +40,7 @@ use lakekeeper::{
     service::{
         CatalogTabularOps as _, GenericTableFormat, ListNamespacesQuery, NamespaceId, State,
         TableId, TabularId, TabularListFlags, UserId,
-        authz::tests::HidingAuthorizer,
+        authz::{CatalogNamespaceAction, tests::HidingAuthorizer},
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
         tasks::{WarehouseTaskEntityId, tabular_expiration_queue::QUEUE_NAME},
     },
@@ -969,8 +972,9 @@ async fn a_rename_refused_on_its_destination_names_the_namespace(pool: PgPool) {
 }
 
 /// Creates table `noted_t`, view `noted_v` and generic table `noted_g` in `ns`, each with the
-/// property `secret-note`.
-async fn create_noted_tabulars(f: &Fixture) {
+/// property `secret-note`. Returns the creates that their renames to `renamed` ask the
+/// authorizer for, with everything stored that it decides on.
+async fn create_noted_tabulars(f: &Fixture) -> [CatalogNamespaceAction; 3] {
     let in_ns = || NamespaceParameters {
         prefix: Some(Prefix(f.prefix())),
         namespace: NamespaceIdent::new("ns".to_string()),
@@ -978,7 +982,7 @@ async fn create_noted_tabulars(f: &Fixture) {
     let properties = HashMap::from([("secret-note".to_string(), "kept in ns".to_string())]);
     let mut table = create_table_request(Some("noted_t".to_string()), Some(false));
     table.properties = Some(properties.clone());
-    CatalogServer::create_table(
+    let table = CatalogServer::create_table(
         in_ns(),
         table,
         DataAccess::not_specified(),
@@ -1005,7 +1009,7 @@ async fn create_noted_tabulars(f: &Fixture) {
             format: GenericTableFormat::Unknown("lance".to_string()),
             base_location: None,
             doc: None,
-            properties,
+            properties: properties.clone(),
             schema: None,
             statistics: None,
         },
@@ -1014,43 +1018,76 @@ async fn create_noted_tabulars(f: &Fixture) {
     )
     .await
     .unwrap();
+    let generic_table = PostgresBackend::get_generic_table_info(
+        f.warehouse_id,
+        tabular("ns", "noted_g"),
+        TabularListFlags::active(),
+        f.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let name = Some("renamed".to_string());
+    let properties = Arc::new(BTreeMap::from_iter(properties));
+    [
+        CatalogNamespaceAction::CreateTable {
+            name: name.clone(),
+            table_id: Some(TableId::from(table.metadata.uuid())),
+            properties: properties.clone(),
+        },
+        CatalogNamespaceAction::CreateView {
+            name: name.clone(),
+            view_id: None,
+            properties: properties.clone(),
+        },
+        CatalogNamespaceAction::CreateGenericTable {
+            name,
+            generic_table_id: Some(generic_table.tabular_id),
+            format: Some("lance".to_string()),
+            base_location: Some(generic_table.location.to_string()),
+            properties,
+        },
+    ]
 }
 
-/// A caller who may not create a table, view or generic table at the destination of a move
-/// gets an answer that names the refused action and nothing stored on the moved object.
+/// A caller who may not create a table, view or generic table at the destination of a rename
+/// gets an answer that names the refused action and nothing stored on the renamed object, in
+/// another namespace and in its own. The authorizer refuses only the create that carries the
+/// stored properties, so it still decides on them.
 #[lakekeeper_storage_postgres::db_test]
-async fn a_refused_move_names_no_stored_property(pool: PgPool) {
+async fn a_refused_rename_names_no_stored_property(pool: PgPool) {
     let f = fixture(pool).await;
     create_ns(f.ctx.clone(), f.prefix(), "other_ns".to_string()).await;
-    create_noted_tabulars(&f).await;
-
-    for (kind, name, refused, action) in [
-        (EntityType::Table, "noted_t", "CreateTable", "create_table"),
-        (EntityType::View, "noted_v", "CreateView", "create_view"),
-        (
-            EntityType::GenericTable,
-            "noted_g",
-            "CreateGenericTable",
-            "create_generic_table",
-        ),
-    ] {
+    let creates = create_noted_tabulars(&f).await;
+    for create in &creates {
         f.ctx
             .v1_state
             .authz
-            .block_action(&format!("namespace:{refused}"));
-        assert_eq!(
-            answer(&refused_rename(&f, kind, name, "other_ns").await),
-            (
-                403,
-                "NamespaceActionForbidden".to_string(),
-                format!(
-                    "Namespace action `{action}` forbidden on namespace with name 'other_ns' in warehouse `{}`",
-                    f.warehouse_id
+            .block_action_exact(&format!("namespace:{create:?}"));
+    }
+
+    for (kind, name, action) in [
+        (EntityType::Table, "noted_t", "create_table"),
+        (EntityType::View, "noted_v", "create_view"),
+        (EntityType::GenericTable, "noted_g", "create_generic_table"),
+    ] {
+        for destination in ["other_ns", "ns"] {
+            let error = refused_rename(&f, kind, name, destination).await;
+            assert_eq!(
+                answer(&error),
+                (
+                    403,
+                    "NamespaceActionForbidden".to_string(),
+                    format!(
+                        "Namespace action `{action}` forbidden on namespace with name '{destination}' in warehouse `{}`",
+                        f.warehouse_id
+                    ),
+                    vec![],
                 ),
-                vec![],
-            ),
-            "{name}"
-        );
+                "{name} to {destination}"
+            );
+        }
     }
 }
 
