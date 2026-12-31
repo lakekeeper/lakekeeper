@@ -5,12 +5,14 @@
 //! [`FailureReason`] and no sizes.
 
 mod evaluate;
+pub mod finding_details;
 mod findings;
 
 use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 pub use evaluate::{EvaluationAborted, evaluate};
+pub use finding_details::FindingDetails;
 use lakekeeper_io::Location;
 use serde::{Deserialize, Serialize};
 
@@ -74,35 +76,6 @@ pub struct Sizes {
     pub live_metadata_bytes: i64,
 }
 
-/// Kind of a [`Finding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::Display)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub enum FindingKind {
-    /// The `manifest_length` in the manifest list differs from the bytes of the manifest, or is
-    /// missing.
-    ManifestLengthMismatch,
-    /// A total in the current snapshot's summary is missing or differs from the manifests.
-    InconsistentSnapshotSummary,
-    /// Enough small data manifests of the current partition spec that a manifest rewrite would
-    /// pack them into fewer.
-    ManifestFragmentation,
-    /// A table property that health reads has a value that health doesn't use as written.
-    TablePropertiesNotUnderstood,
-    /// Snapshots or refs that snapshot expiry would remove under the table's retention.
-    SnapshotsPastRetention,
-    /// Live equality-delete files, which every read of an older data file in their partition
-    /// applies.
-    EqualityDeletes,
-    /// Data files written under an earlier partition spec than the current partitioned one,
-    /// below the min or above the max file size, that a compaction run would re-partition: their
-    /// one rewrite group has enough files or bytes.
-    FilesToRepartition,
-    /// Data files below the min or above the max file size that a compaction run would rewrite:
-    /// at least one partition has enough of them, or enough bytes of them, for a rewrite group.
-    FilesToCompact,
-}
-
 /// Severity of a [`Finding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -153,17 +126,14 @@ impl SeverityBasis {
 }
 
 /// A problem found in the metadata of a table. It does not stop the evaluation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Finding {
-    pub kind: FindingKind,
+    #[serde(flatten)]
+    pub details: FindingDetails,
     pub severity: Severity,
     /// `None` if the kind always has the same severity.
     pub severity_basis: Option<SeverityBasis>,
-    /// Kind-specific data that shows the problem.
-    pub evidence: serde_json::Value,
-    /// The values that decide whether there is a finding.
-    pub thresholds: serde_json::Value,
 }
 
 /// Why the evaluation of a table failed. The API returns every field to callers with only

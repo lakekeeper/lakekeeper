@@ -18,9 +18,19 @@ use lakekeeper_maintenance_rules::{
     targets::TableHealthTargets,
 };
 use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
-use serde_json::json;
 
-use super::{Finding, FindingKind, Severity, SeverityBasis, SeverityMetric};
+use super::{
+    Finding, FindingDetails, Severity, SeverityBasis, SeverityMetric,
+    finding_details::{
+        EqualityDeletesEvidence, FilesToCompactEvidence, FilesToCompactThresholds,
+        FilesToRepartitionEvidence, FilesToRepartitionThresholds,
+        InconsistentSnapshotSummaryEvidence, ManifestFragmentationEvidence,
+        ManifestFragmentationThresholds, ManifestLengthMismatchEvidence, ManifestWithWrongLength,
+        PartitionToCompact, SmallManifest, SnapshotPastRetention, SnapshotsPastRetentionEvidence,
+        SnapshotsPastRetentionThresholds, TablePropertiesNotUnderstoodEvidence,
+        TablePropertyNotUnderstood, WrongSummaryTotal,
+    },
+};
 
 /// Examples a finding lists.
 const MAX_EXAMPLES: usize = 5;
@@ -152,7 +162,7 @@ fn summary_value(snapshot: &Snapshot, key: &str) -> Option<i64> {
         .and_then(|value| value.parse().ok())
 }
 
-/// [`FindingKind::InconsistentSnapshotSummary`] if a total in the current snapshot's summary is
+/// [`FindingDetails::InconsistentSnapshotSummary`] if a total in the current snapshot's summary is
 /// missing or differs from the total the evaluation counted. See [`snapshot_summary_finding`].
 pub(super) fn inconsistent_snapshot_summary(
     metadata: &TableMetadata,
@@ -178,10 +188,8 @@ enum Parent<'a> {
     Snapshot(&'a Snapshot),
 }
 
-/// The finding for `snapshot`. The evidence names the number of wrong totals, the first [`MAX_EXAMPLES`] in
-/// [`TOTALS`] order, the writer (cut to [`MAX_VALUE_CHARS`]), and whether each total equals the
-/// parent's plus what the commit added minus what it removed (`null` if the parent expired). A
-/// total the evaluation couldn't count is not compared.
+/// The finding for `snapshot`. Its examples are the first [`MAX_EXAMPLES`] in [`TOTALS`] order, and
+/// the writer is cut to [`MAX_VALUE_CHARS`]. A total the evaluation couldn't count is not compared.
 fn snapshot_summary_finding(
     snapshot: &Snapshot,
     parent: Parent<'_>,
@@ -193,8 +201,11 @@ fn snapshot_summary_finding(
         .filter_map(|([total, ..], actual)| {
             let actual = actual?;
             let recorded = summary_value(snapshot, total);
-            (recorded != Some(actual))
-                .then(|| json!({"key": total, "recorded": recorded, "actual": actual}))
+            (recorded != Some(actual)).then_some(WrongSummaryTotal {
+                key: total,
+                recorded,
+                actual,
+            })
         })
         .collect();
     if wrong.is_empty() {
@@ -219,32 +230,24 @@ fn snapshot_summary_finding(
         Some(value.chars().take(MAX_VALUE_CHARS).collect::<String>())
     };
     Some(Finding {
-        kind: FindingKind::InconsistentSnapshotSummary,
+        details: FindingDetails::InconsistentSnapshotSummary {
+            evidence: InconsistentSnapshotSummaryEvidence {
+                snapshot_id: snapshot.snapshot_id(),
+                engine_name: writer("engine-name"),
+                engine_version: writer("engine-version"),
+                commit_adds_up,
+                count: wrong.len(),
+                examples: wrong.into_iter().take(MAX_EXAMPLES).collect(),
+            },
+        },
         severity: Severity::Info,
         severity_basis: None,
-        evidence: json!({
-            "snapshot-id": snapshot.snapshot_id(),
-            "engine-name": writer("engine-name"),
-            "engine-version": writer("engine-version"),
-            "commit-adds-up": commit_adds_up,
-            "count": wrong.len(),
-            "examples": wrong.into_iter().take(MAX_EXAMPLES).collect::<Vec<_>>(),
-        }),
-        thresholds: json!({}),
     })
 }
 
-/// A manifest whose length in the manifest list is missing, not positive, or differs from its
-/// bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LengthMismatch {
-    path: String,
-    recorded: Option<i64>,
-    actual: u64,
-}
-
-impl LengthMismatch {
-    /// The mismatch of a manifest, if its `recorded` length is wrong.
+impl ManifestWithWrongLength {
+    /// The manifest at `path`, if its `recorded` length is missing, not positive, or differs from
+    /// its `actual` bytes.
     pub(super) fn of(path: &str, recorded: Option<i64>, actual: u64) -> Option<Self> {
         let correct = recorded
             .filter(|recorded| *recorded > 0)
@@ -257,40 +260,33 @@ impl LengthMismatch {
     }
 }
 
-/// [`FindingKind::ManifestLengthMismatch`] if any manifest has a wrong length. The evidence names
-/// the number of such manifests and the first [`MAX_EXAMPLES`] by path.
-pub(super) fn manifest_length_mismatch(mut mismatches: Vec<LengthMismatch>) -> Option<Finding> {
+/// [`FindingDetails::ManifestLengthMismatch`] if any manifest has a wrong length. The examples are
+/// the first [`MAX_EXAMPLES`] by path.
+pub(super) fn manifest_length_mismatch(
+    mut mismatches: Vec<ManifestWithWrongLength>,
+) -> Option<Finding> {
     if mismatches.is_empty() {
         return None;
     }
     mismatches.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let examples: Vec<_> = mismatches
-        .iter()
-        .take(MAX_EXAMPLES)
-        .map(|mismatch| {
-            json!({
-                "path": mismatch.path,
-                "recorded": mismatch.recorded,
-                "actual": mismatch.actual,
-            })
-        })
-        .collect();
+    let count = mismatches.len();
+    mismatches.truncate(MAX_EXAMPLES);
     Some(Finding {
-        kind: FindingKind::ManifestLengthMismatch,
+        details: FindingDetails::ManifestLengthMismatch {
+            evidence: ManifestLengthMismatchEvidence {
+                count,
+                examples: mismatches,
+            },
+        },
         severity: Severity::Warning,
         severity_basis: None,
-        evidence: json!({
-            "count": mismatches.len(),
-            "examples": examples,
-        }),
-        thresholds: json!({}),
     })
 }
 
-/// [`FindingKind::ManifestFragmentation`] if a manifest rewrite at `target` bytes would pack the
-/// `small` manifests (path and bytes) into fewer. The evidence names their number and bytes, the
-/// fewest manifests they pack into, and the first [`MAX_EXAMPLES`] by path. The severity follows
-/// how many fewer these are ([`MANIFEST_FRAGMENTATION_SEVERITY_LIMITS`]).
+/// [`FindingDetails::ManifestFragmentation`] if a manifest rewrite at `target` bytes would pack the
+/// `small` manifests (path and bytes) into fewer. The examples are the first [`MAX_EXAMPLES`]
+/// by path. The severity follows how many fewer the manifests would be
+/// ([`MANIFEST_FRAGMENTATION_SEVERITY_LIMITS`]).
 pub(super) fn manifest_fragmentation(
     mut small: Vec<(String, u64)>,
     target: u64,
@@ -307,25 +303,26 @@ pub(super) fn manifest_fragmentation(
     let severity_basis = MANIFEST_FRAGMENTATION_SEVERITY_LIMITS
         .basis(SeverityMetric::ExcessManifests, excess_manifests);
     small.sort_unstable();
-    let examples: Vec<_> = small
-        .iter()
-        .take(MAX_EXAMPLES)
-        .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
-        .collect();
+    let count = small.len();
+    small.truncate(MAX_EXAMPLES);
     Some(Finding {
-        kind: FindingKind::ManifestFragmentation,
+        details: FindingDetails::ManifestFragmentation {
+            evidence: ManifestFragmentationEvidence {
+                count,
+                bytes,
+                manifests_after_rewrite,
+                examples: small
+                    .into_iter()
+                    .map(|(path, bytes)| SmallManifest { path, bytes })
+                    .collect(),
+            },
+            thresholds: ManifestFragmentationThresholds {
+                target_manifest_size_bytes: target,
+                min_manifests: MIN_INPUT_MANIFESTS,
+            },
+        },
         severity: severity_basis.severity(),
         severity_basis: Some(severity_basis),
-        evidence: json!({
-            "count": small.len(),
-            "bytes": bytes,
-            "manifests-after-rewrite": manifests_after_rewrite,
-            "examples": examples,
-        }),
-        thresholds: json!({
-            "target-manifest-size-bytes": target,
-            "min-manifests": MIN_INPUT_MANIFESTS,
-        }),
     })
 }
 
@@ -337,10 +334,9 @@ fn to_u64(count: usize) -> u64 {
 /// past its size limit.
 const MAX_VALUE_CHARS: usize = 256;
 
-/// [`FindingKind::TablePropertiesNotUnderstood`] if a table property has a value that isn't
-/// used as written, see [`property_warnings`]. The evidence names the number of such properties
-/// and the first [`MAX_EXAMPLES`]: each key, its value (cut to [`MAX_VALUE_CHARS`]) and what
-/// happens instead.
+/// [`FindingDetails::TablePropertiesNotUnderstood`] if a table property has a value that isn't
+/// used as written, see [`property_warnings`]. The examples are the first [`MAX_EXAMPLES`],
+/// each value cut to [`MAX_VALUE_CHARS`].
 pub(super) fn table_properties_not_understood(
     properties: &HashMap<String, String>,
 ) -> Option<Finding> {
@@ -348,37 +344,34 @@ pub(super) fn table_properties_not_understood(
     if warnings.is_empty() {
         return None;
     }
-    let examples: Vec<_> = warnings
+    let examples = warnings
         .iter()
         .take(MAX_EXAMPLES)
-        .map(|warning| {
-            json!({
-                "key": warning.key,
-                "value": warning.value.chars().take(MAX_VALUE_CHARS).collect::<String>(),
-                "effect": warning.effect,
-            })
+        .map(|warning| TablePropertyNotUnderstood {
+            key: warning.key,
+            value: warning.value.chars().take(MAX_VALUE_CHARS).collect(),
+            effect: warning.effect,
         })
         .collect();
     Some(Finding {
-        kind: FindingKind::TablePropertiesNotUnderstood,
+        details: FindingDetails::TablePropertiesNotUnderstood {
+            evidence: TablePropertiesNotUnderstoodEvidence {
+                count: warnings.len(),
+                examples,
+            },
+        },
         severity: Severity::Warning,
         severity_basis: None,
-        evidence: json!({
-            "count": warnings.len(),
-            "examples": examples,
-        }),
-        thresholds: json!({}),
     })
 }
 
-/// [`FindingKind::SnapshotsPastRetention`] if snapshot expiry would remove snapshots or refs at
+/// [`FindingDetails::SnapshotsPastRetention`] if snapshot expiry would remove snapshots or refs at
 /// `now_ms`, under the table's retention properties and then `targets`. None for a table that
 /// expiry refuses: `gc.enabled` or the Lakekeeper expire switch off, a snapshot written by Paimon,
 /// or a retention value that isn't used as written (see [`table_properties_not_understood`]).
 ///
-/// The evidence names the number of such snapshots and the oldest [`MAX_EXAMPLES`], and the
-/// number of such refs and the first [`MAX_EXAMPLES`] by name. A `warning` from the number of
-/// snapshots on at which an expiry is due, `critical` from
+/// The examples are the oldest [`MAX_EXAMPLES`] snapshots and the first [`MAX_EXAMPLES`] refs by
+/// name. A `warning` from the number of snapshots on at which an expiry is due, `critical` from
 /// [`SNAPSHOTS_PAST_RETENTION_CRITICAL_LIMIT`] on, or from the `warning` number if that is higher.
 pub(super) fn snapshots_past_retention(
     metadata: &TableMetadata,
@@ -423,29 +416,33 @@ pub(super) fn snapshots_past_retention(
         to_u64(snapshots.len()),
     );
     Some(Finding {
-        kind: FindingKind::SnapshotsPastRetention,
+        details: FindingDetails::SnapshotsPastRetention {
+            evidence: SnapshotsPastRetentionEvidence {
+                count: snapshots.len(),
+                examples: snapshots
+                    .iter()
+                    .take(MAX_EXAMPLES)
+                    .map(|snapshot| SnapshotPastRetention {
+                        snapshot_id: snapshot.snapshot_id(),
+                        timestamp_ms: snapshot.timestamp_ms(),
+                    })
+                    .collect(),
+                ref_count: refs.len(),
+                // A ref name can be long; cut it like a property value.
+                ref_examples: refs
+                    .iter()
+                    .take(MAX_EXAMPLES)
+                    .map(|name| name.chars().take(MAX_VALUE_CHARS).collect())
+                    .collect(),
+            },
+            thresholds: SnapshotsPastRetentionThresholds {
+                max_snapshot_age_ms: policy.max_snapshot_age_ms,
+                max_ref_age_ms: policy.max_ref_age_ms,
+                min_snapshots_to_keep: policy.min_snapshots_to_keep,
+            },
+        },
         severity: severity_basis.severity(),
         severity_basis: Some(severity_basis),
-        evidence: json!({
-            "count": snapshots.len(),
-            "examples": snapshots
-                .iter()
-                .take(MAX_EXAMPLES)
-                .map(|s| json!({"snapshot-id": s.snapshot_id(), "timestamp-ms": s.timestamp_ms()}))
-                .collect::<Vec<_>>(),
-            "ref-count": refs.len(),
-            // A ref name can be long; cut it like a property value.
-            "ref-examples": refs
-                .iter()
-                .take(MAX_EXAMPLES)
-                .map(|name| name.chars().take(MAX_VALUE_CHARS).collect::<String>())
-                .collect::<Vec<_>>(),
-        }),
-        thresholds: json!({
-            "max-snapshot-age-ms": policy.max_snapshot_age_ms,
-            "max-ref-age-ms": policy.max_ref_age_ms,
-            "min-snapshots-to-keep": policy.min_snapshots_to_keep,
-        }),
     })
 }
 
@@ -516,9 +513,9 @@ impl EqualityDeleteFiles {
     }
 }
 
-/// [`FindingKind::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
-/// The evidence names their number, records and bytes. The severity follows the most files that
-/// apply to one partition ([`EQUALITY_DELETES_SEVERITY_LIMITS`]).
+/// [`FindingDetails::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
+/// The severity follows the most files that apply to one partition
+/// ([`EQUALITY_DELETES_SEVERITY_LIMITS`]).
 pub(super) fn equality_deletes(files: &EqualityDeleteFiles) -> Option<Finding> {
     if files.count == 0 {
         return None;
@@ -528,15 +525,15 @@ pub(super) fn equality_deletes(files: &EqualityDeleteFiles) -> Option<Finding> {
         files.max_per_partition(),
     );
     Some(Finding {
-        kind: FindingKind::EqualityDeletes,
+        details: FindingDetails::EqualityDeletes {
+            evidence: EqualityDeletesEvidence {
+                count: files.count,
+                records: files.records,
+                bytes: files.bytes,
+            },
+        },
         severity: severity_basis.severity(),
         severity_basis: Some(severity_basis),
-        evidence: json!({
-            "count": files.count,
-            "records": files.records,
-            "bytes": files.bytes,
-        }),
-        thresholds: json!({}),
     })
 }
 
@@ -579,15 +576,6 @@ impl FileSizes {
             self.max,
         )
     }
-
-    fn thresholds(self) -> serde_json::Value {
-        json!({
-            "target-file-size-bytes": self.target,
-            "min-file-size-bytes": self.min,
-            "max-file-size-bytes": self.max,
-            "min-files": DEFAULT_MIN_INPUT_FILES,
-        })
-    }
 }
 
 /// The candidate data files of the current snapshot ([`FileSizes::is_candidate`]) in the one
@@ -624,10 +612,10 @@ impl FilesToRepartition {
     }
 }
 
-/// [`FindingKind::FilesToRepartition`] if compaction rewrites the rewrite group of `files` at
-/// `sizes`. The evidence names their number, bytes and spec ids. The severity follows the number of
-/// small files ([`SMALL_FILES_SEVERITY_LIMITS`]): the metadata does not tell into how many
-/// partitions a rewrite spreads the rows, so how many files it would remove is unknown.
+/// [`FindingDetails::FilesToRepartition`] if compaction rewrites the rewrite group of `files` at
+/// `sizes`. The severity follows the number of small files ([`SMALL_FILES_SEVERITY_LIMITS`]): the
+/// metadata does not tell into how many partitions a rewrite spreads the rows, so how many files it
+/// would remove is unknown.
 pub(super) fn files_to_repartition(
     files: &FilesToRepartition,
     sizes: FileSizes,
@@ -635,20 +623,25 @@ pub(super) fn files_to_repartition(
     if !sizes.is_viable(files.count, files.bytes) {
         return None;
     }
-    let mut thresholds = sizes.thresholds();
-    thresholds["max-sorted-file-size-bytes"] = json!(MAX_SORTED_SINGLE_FILE_BYTES);
     let severity_basis =
         SMALL_FILES_SEVERITY_LIMITS.basis(SeverityMetric::SmallDataFiles, files.small);
     Some(Finding {
-        kind: FindingKind::FilesToRepartition,
+        details: FindingDetails::FilesToRepartition {
+            evidence: FilesToRepartitionEvidence {
+                count: files.count,
+                bytes: files.bytes,
+                spec_ids: files.spec_ids.clone(),
+            },
+            thresholds: FilesToRepartitionThresholds {
+                target_file_size_bytes: sizes.target,
+                min_file_size_bytes: sizes.min,
+                max_file_size_bytes: sizes.max,
+                min_files: DEFAULT_MIN_INPUT_FILES,
+                max_sorted_file_size_bytes: MAX_SORTED_SINGLE_FILE_BYTES,
+            },
+        },
         severity: severity_basis.severity(),
         severity_basis: Some(severity_basis),
-        evidence: json!({
-            "count": files.count,
-            "bytes": files.bytes,
-            "spec-ids": files.spec_ids,
-        }),
-        thresholds,
     })
 }
 
@@ -708,11 +701,10 @@ impl FilesToCompact {
     }
 }
 
-/// [`FindingKind::FilesToCompact`] if compaction rewrites at least one rewrite group of `files`
-/// at `sizes`. The evidence names the number of such groups, their files and bytes, and the files
-/// and bytes of the [`MAX_EXAMPLES`] with the most bytes. It leaves out partition values: they
-/// are table data, and health needs only `describe`. The severity follows how many small files the
-/// rewrite would remove ([`SMALL_FILES_SEVERITY_LIMITS`]).
+/// [`FindingDetails::FilesToCompact`] if compaction rewrites at least one rewrite group of `files`
+/// at `sizes`. The examples are the [`MAX_EXAMPLES`] groups with the most bytes. The evidence
+/// leaves out partition values: they are table data, and health needs only `describe`. The severity
+/// follows how many small files the rewrite would remove ([`SMALL_FILES_SEVERITY_LIMITS`]).
 pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Option<Finding> {
     let mut groups: Vec<_> = files
         .0
@@ -734,20 +726,29 @@ pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Opti
     let severity_basis =
         SMALL_FILES_SEVERITY_LIMITS.basis(SeverityMetric::ExcessDataFiles, excess_files);
     Some(Finding {
-        kind: FindingKind::FilesToCompact,
+        details: FindingDetails::FilesToCompact {
+            evidence: FilesToCompactEvidence {
+                groups: groups.len(),
+                files: files_count,
+                bytes,
+                examples: groups
+                    .into_iter()
+                    .take(MAX_EXAMPLES)
+                    .map(|files| PartitionToCompact {
+                        files: files.count,
+                        bytes: files.bytes,
+                    })
+                    .collect(),
+            },
+            thresholds: FilesToCompactThresholds {
+                target_file_size_bytes: sizes.target,
+                min_file_size_bytes: sizes.min,
+                max_file_size_bytes: sizes.max,
+                min_files: DEFAULT_MIN_INPUT_FILES,
+            },
+        },
         severity: severity_basis.severity(),
         severity_basis: Some(severity_basis),
-        evidence: json!({
-            "groups": groups.len(),
-            "files": files_count,
-            "bytes": bytes,
-            "examples": groups
-                .into_iter()
-                .take(MAX_EXAMPLES)
-                .map(|files| json!({"files": files.count, "bytes": files.bytes}))
-                .collect::<Vec<_>>(),
-        }),
-        thresholds: sizes.thresholds(),
     })
 }
 
@@ -755,6 +756,7 @@ pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Opti
 mod tests {
     use iceberg::spec::{Literal, TableProperties};
     use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
+    use serde_json::json;
 
     use super::*;
 
@@ -767,20 +769,19 @@ mod tests {
         let key = TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES;
 
         assert_eq!(
-            table_properties_not_understood(&properties(key, "8MB")),
-            Some(Finding {
-                kind: FindingKind::TablePropertiesNotUnderstood,
-                severity: Severity::Warning,
-                severity_basis: None,
-                evidence: json!({
+            json!(table_properties_not_understood(&properties(key, "8MB"))),
+            json!({
+                "kind": "table-properties-not-understood",
+                "severity": "warning",
+                "severity-basis": null,
+                "evidence": {
                     "count": 1,
                     "examples": [{
                         "key": key,
                         "value": "8MB",
                         "effect": "not a positive whole number; the warehouse default is used",
                     }],
-                }),
-                thresholds: json!({}),
+                },
             })
         );
         for value in ["0", "-1", ""] {
@@ -808,7 +809,7 @@ mod tests {
             table_properties_not_understood(&properties(key, &"x".repeat(10_000))).unwrap();
 
         assert_eq!(
-            finding.evidence["examples"][0]["value"],
+            json!(finding)["evidence"]["examples"][0]["value"],
             "x".repeat(MAX_VALUE_CHARS)
         );
     }
@@ -829,8 +830,9 @@ mod tests {
 
         let finding = table_properties_not_understood(&properties).unwrap();
 
-        assert_eq!(finding.evidence["count"], 5);
-        let named: Vec<_> = finding.evidence["examples"]
+        assert_eq!(json!(finding)["evidence"]["count"], 5);
+        let finding = json!(finding);
+        let named: Vec<_> = finding["evidence"]["examples"]
             .as_array()
             .unwrap()
             .iter()
@@ -841,15 +843,15 @@ mod tests {
 
     #[test]
     fn a_length_equal_to_the_bytes_is_correct() {
-        assert_eq!(LengthMismatch::of("m", Some(100), 100), None);
+        assert_eq!(ManifestWithWrongLength::of("m", Some(100), 100), None);
     }
 
     #[test]
     fn a_different_missing_or_non_positive_length_is_a_mismatch() {
         for recorded in [Some(99), Some(101), None, Some(0), Some(-100)] {
             assert_eq!(
-                LengthMismatch::of("m", recorded, 100),
-                Some(LengthMismatch {
+                ManifestWithWrongLength::of("m", recorded, 100),
+                Some(ManifestWithWrongLength {
                     path: "m".to_string(),
                     recorded,
                     actual: 100,
@@ -862,8 +864,8 @@ mod tests {
     #[test]
     fn a_zero_length_of_an_empty_file_is_a_mismatch() {
         assert_eq!(
-            LengthMismatch::of("m", Some(0), 0),
-            Some(LengthMismatch {
+            ManifestWithWrongLength::of("m", Some(0), 0),
+            Some(ManifestWithWrongLength {
                 path: "m".to_string(),
                 recorded: Some(0),
                 actual: 0,
@@ -875,25 +877,24 @@ mod tests {
     fn the_finding_counts_every_mismatch_and_names_the_first_five_by_path() {
         let mismatches = (0..7)
             .rev()
-            .map(|i| LengthMismatch::of(&format!("m{i}"), Some(10), 20).unwrap())
+            .map(|i| ManifestWithWrongLength::of(&format!("m{i}"), Some(10), 20).unwrap())
             .collect();
 
         let finding = manifest_length_mismatch(mismatches).unwrap();
 
         assert_eq!(
-            finding,
-            Finding {
-                kind: FindingKind::ManifestLengthMismatch,
-                severity: Severity::Warning,
-                severity_basis: None,
-                evidence: json!({
+            json!(finding),
+            json!({
+                "kind": "manifest-length-mismatch",
+                "severity": "warning",
+                "severity-basis": null,
+                "evidence": {
                     "count": 7,
                     "examples": (0..5)
-                        .map(|i| json!({"path": format!("m{i}"), "recorded": 10, "actual": 20}))
-                        .collect::<Vec<_>>(),
-                }),
-                thresholds: json!({}),
-            }
+                    .map(|i| json!({"path": format!("m{i}"), "recorded": 10, "actual": 20}))
+                    .collect::<Vec<_>>(),
+                },
+            })
         );
     }
 
@@ -904,29 +905,29 @@ mod tests {
         let finding = manifest_fragmentation(small, 8000).unwrap();
 
         assert_eq!(
-            finding,
-            Finding {
-                kind: FindingKind::ManifestFragmentation,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::ExcessManifests,
-                    value: 6,
-                    warning: 100,
-                    critical: 5_000
-                }),
-                evidence: json!({
+            json!(finding),
+            json!({
+                "kind": "manifest-fragmentation",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-manifests",
+                    "value": 6,
+                    "warning": 100,
+                    "critical": 5_000,
+                },
+                "evidence": {
                     "count": 7,
                     "bytes": 7000,
                     "manifests-after-rewrite": 1,
                     "examples": (0..5)
-                        .map(|i| json!({"path": format!("m{i}"), "bytes": 1000}))
-                        .collect::<Vec<_>>(),
-                }),
-                thresholds: json!({
+                    .map(|i| json!({"path": format!("m{i}"), "bytes": 1000}))
+                    .collect::<Vec<_>>(),
+                },
+                "thresholds": {
                     "target-manifest-size-bytes": 8000,
                     "min-manifests": 5,
-                }),
-            }
+                },
+            })
         );
     }
 
@@ -955,10 +956,11 @@ mod tests {
     #[test]
     fn a_missing_length_is_null_in_the_evidence() {
         let finding =
-            manifest_length_mismatch(vec![LengthMismatch::of("m", None, 20).unwrap()]).unwrap();
+            manifest_length_mismatch(vec![ManifestWithWrongLength::of("m", None, 20).unwrap()])
+                .unwrap();
 
         assert_eq!(
-            finding.evidence,
+            json!(finding)["evidence"],
             json!({"count": 1, "examples": [{"path": "m", "recorded": null, "actual": 20}]})
         );
     }
@@ -1078,23 +1080,22 @@ mod tests {
         let finding = snapshot_summary_finding(&current, Parent::None, CountedTotals([Some(7); 6]));
 
         assert_eq!(
-            finding,
-            Some(Finding {
-                kind: FindingKind::InconsistentSnapshotSummary,
-                severity: Severity::Info,
-                severity_basis: None,
-                evidence: json!({
+            json!(finding),
+            json!({
+                "kind": "inconsistent-snapshot-summary",
+                "severity": "info",
+                "severity-basis": null,
+                "evidence": {
                     "snapshot-id": 1,
                     "engine-name": "duckdb",
                     "engine-version": "1.4.5",
                     "commit-adds-up": false,
                     "count": 6,
                     "examples": TOTALS[..5]
-                        .iter()
-                        .map(|[key, ..]| json!({"key": key, "recorded": null, "actual": 7}))
-                        .collect::<Vec<_>>(),
-                }),
-                thresholds: json!({}),
+                    .iter()
+                    .map(|[key, ..]| json!({"key": key, "recorded": null, "actual": 7}))
+                    .collect::<Vec<_>>(),
+                },
             })
         );
     }
@@ -1112,10 +1113,10 @@ mod tests {
             snapshot_summary_finding(&current, Parent::None, CountedTotals([Some(7); 6])).unwrap();
 
         assert_eq!(
-            finding.evidence["engine-name"],
+            json!(finding)["evidence"]["engine-name"],
             json!("x".repeat(MAX_VALUE_CHARS))
         );
-        assert_eq!(finding.evidence["engine-version"], json!("1.4.5"));
+        assert_eq!(json!(finding)["evidence"]["engine-version"], json!("1.4.5"));
     }
 
     /// A parent with a wrong total leaves the child off by the same amount, though its commit
@@ -1137,7 +1138,7 @@ mod tests {
             snapshot_summary_finding(&current, Parent::Snapshot(&parent), counted).unwrap();
 
         assert_eq!(
-            finding.evidence,
+            json!(finding)["evidence"],
             json!({
                 "snapshot-id": 2,
                 "engine-name": null,
@@ -1161,7 +1162,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(finding.evidence["commit-adds-up"], json!(false));
+        assert_eq!(json!(finding)["evidence"]["commit-adds-up"], json!(false));
     }
 
     #[test]
@@ -1172,7 +1173,7 @@ mod tests {
             snapshot_summary_finding(&current, Parent::Expired, CountedTotals([Some(7); 6]))
                 .unwrap();
 
-        assert_eq!(finding.evidence["commit-adds-up"], json!(null));
+        assert_eq!(json!(finding)["evidence"]["commit-adds-up"], json!(null));
     }
 
     const NOW_MS: i64 = 1_700_000_000_000;
@@ -1229,17 +1230,21 @@ mod tests {
         let metadata = retention_metadata(&[], &CHAIN, json!({}));
 
         assert_eq!(
-            snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS),
-            Some(Finding {
-                kind: FindingKind::SnapshotsPastRetention,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::SnapshotsPastRetention,
-                    value: 2,
-                    warning: 20,
-                    critical: 5_000
-                }),
-                evidence: json!({
+            json!(snapshots_past_retention(
+                &metadata,
+                &TableHealthTargets::default(),
+                NOW_MS
+            )),
+            json!({
+                "kind": "snapshots-past-retention",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "snapshots-past-retention",
+                    "value": 2,
+                    "warning": 20,
+                    "critical": 5_000,
+                },
+                "evidence": {
                     "count": 2,
                     "examples": [
                         {"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS},
@@ -1247,12 +1252,12 @@ mod tests {
                     ],
                     "ref-count": 0,
                     "ref-examples": [],
-                }),
-                thresholds: json!({
+                },
+                "thresholds": {
                     "max-snapshot-age-ms": 5 * DAY_MS,
                     "max-ref-age-ms": i64::MAX,
                     "min-snapshots-to-keep": 1,
-                }),
+                },
             })
         );
     }
@@ -1272,7 +1277,7 @@ mod tests {
             snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS).unwrap();
 
         assert_eq!(
-            finding.evidence,
+            json!(finding)["evidence"],
             json!({
                 "count": 1,
                 "examples": [{"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS}],
@@ -1315,8 +1320,8 @@ mod tests {
         let allowed = retention_metadata(&[short, switch], &chain, json!({}));
         let finding =
             snapshots_past_retention(&allowed, &TableHealthTargets::default(), NOW_MS).unwrap();
-        assert_eq!(finding.evidence["count"], 1);
-        assert_eq!(finding.thresholds["max-snapshot-age-ms"], 1);
+        assert_eq!(json!(finding)["evidence"]["count"], 1);
+        assert_eq!(json!(finding)["thresholds"]["max-snapshot-age-ms"], 1);
     }
 
     #[test]
@@ -1417,8 +1422,8 @@ mod tests {
 
         // Snapshot 1 is kept by its tag, snapshot 2 is six days old.
         let default = finding(none).unwrap();
-        assert_eq!(default.evidence["count"], 1);
-        assert_eq!(default.evidence["ref-count"], 0);
+        assert_eq!(json!(default)["evidence"]["count"], 1);
+        assert_eq!(json!(default)["evidence"]["ref-count"], 0);
 
         assert_eq!(
             finding(TableHealthTargetOverrides {
@@ -1435,20 +1440,20 @@ mod tests {
             None
         );
         assert_eq!(
-            finding(TableHealthTargetOverrides {
+            json!(finding(TableHealthTargetOverrides {
                 max_ref_age_ms: Some(2 * DAY_MS),
                 ..none
-            }),
-            Some(Finding {
-                kind: FindingKind::SnapshotsPastRetention,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::SnapshotsPastRetention,
-                    value: 2,
-                    warning: 20,
-                    critical: 5_000
-                }),
-                evidence: json!({
+            })),
+            json!({
+                "kind": "snapshots-past-retention",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "snapshots-past-retention",
+                    "value": 2,
+                    "warning": 20,
+                    "critical": 5_000,
+                },
+                "evidence": {
                     "count": 2,
                     "examples": [
                         {"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS},
@@ -1456,12 +1461,12 @@ mod tests {
                     ],
                     "ref-count": 1,
                     "ref-examples": ["tag"],
-                }),
-                thresholds: json!({
+                },
+                "thresholds": {
                     "max-snapshot-age-ms": 5 * DAY_MS,
                     "max-ref-age-ms": 2 * DAY_MS,
                     "min-snapshots-to-keep": 1,
-                }),
+                },
             })
         );
     }
@@ -1491,7 +1496,7 @@ mod tests {
 
         assert_eq!(finding.severity, Severity::Warning);
         assert_eq!(
-            finding.thresholds,
+            json!(finding)["thresholds"],
             json!({
                 "max-snapshot-age-ms": 2 * DAY_MS,
                 "max-ref-age-ms": 3 * DAY_MS,
@@ -1573,22 +1578,21 @@ mod tests {
         }
 
         assert_eq!(
-            equality_deletes(&files),
-            Some(Finding {
-                kind: FindingKind::EqualityDeletes,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
-                    value: 5,
-                    warning: 100,
-                    critical: 1_000
-                }),
-                evidence: json!({
+            json!(equality_deletes(&files)),
+            json!({
+                "kind": "equality-deletes",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "max-equality-delete-files-per-partition",
+                    "value": 5,
+                    "warning": 100,
+                    "critical": 1_000,
+                },
+                "evidence": {
                     "count": 7,
                     "records": 70,
                     "bytes": 700,
-                }),
-                thresholds: json!({}),
+                },
             })
         );
     }
@@ -1621,8 +1625,11 @@ mod tests {
 
         let finding = equality_deletes(&files).unwrap();
 
-        assert_eq!(finding.evidence["count"], 3);
-        assert_eq!(finding.evidence["records"], serde_json::Value::Null);
+        assert_eq!(json!(finding)["evidence"]["count"], 3);
+        assert_eq!(
+            json!(finding)["evidence"]["records"],
+            serde_json::Value::Null
+        );
     }
 
     /// At a target of 100: min file size 75, max file size 180.
@@ -1649,28 +1656,28 @@ mod tests {
         files.merge(other);
 
         assert_eq!(
-            files_to_repartition(&files, sizes),
-            Some(Finding {
-                kind: FindingKind::FilesToRepartition,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::SmallDataFiles,
-                    value: 7,
-                    warning: 1_000,
-                    critical: 10_000
-                }),
-                evidence: json!({
+            json!(files_to_repartition(&files, sizes)),
+            json!({
+                "kind": "files-to-repartition",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "small-data-files",
+                    "value": 7,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
                     "count": 8,
                     "bytes": 291,
                     "spec-ids": [0, 2],
-                }),
-                thresholds: json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 100,
                     "min-file-size-bytes": 75,
                     "max-file-size-bytes": 180,
                     "min-files": 5,
                     "max-sorted-file-size-bytes": MAX_SORTED_SINGLE_FILE_BYTES,
-                }),
+                },
             })
         );
     }
@@ -1703,17 +1710,17 @@ mod tests {
         files.merge(other);
 
         assert_eq!(
-            files_to_compact(&files, sizes),
-            Some(Finding {
-                kind: FindingKind::FilesToCompact,
-                severity: Severity::Info,
-                severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::ExcessDataFiles,
-                    value: 4,
-                    warning: 1_000,
-                    critical: 10_000
-                }),
-                evidence: json!({
+            json!(files_to_compact(&files, sizes)),
+            json!({
+                "kind": "files-to-compact",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-data-files",
+                    "value": 4,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
                     "groups": 8,
                     "files": 17,
                     // 4 of the 5 of day 1; the 2 of days 4 to 8 fill 2 files.
@@ -1725,13 +1732,13 @@ mod tests {
                         {"files": 2, "bytes": 120},
                         {"files": 2, "bytes": 120},
                     ],
-                }),
-                thresholds: json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 100,
                     "min-file-size-bytes": 75,
                     "max-file-size-bytes": 180,
                     "min-files": 5,
-                }),
+                },
             })
         );
     }

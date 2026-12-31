@@ -705,9 +705,9 @@ mod tests {
         service::{
             TableId, TabularId,
             table_health::{
-                Evaluation, EvaluationOutcome, FailureReason, Finding, FindingKind, NextRun,
+                Evaluation, EvaluationOutcome, FailureReason, Finding, FindingDetails, NextRun,
                 Severity, SeverityBasis, SeverityMetric, Sizes, TableHealthWrite,
-                TableHealthWriteOutcome,
+                TableHealthWriteOutcome, finding_details::EqualityDeletesEvidence,
             },
         },
     };
@@ -727,6 +727,10 @@ mod tests {
         },
         warehouse::test::initialize_warehouse,
     };
+
+    fn json_object(value: Value) -> serde_json::Map<String, Value> {
+        serde_json::from_value(value).unwrap()
+    }
 
     struct Row {
         status: &'static str,
@@ -1115,7 +1119,13 @@ mod tests {
                 live_metadata_bytes: 3,
             },
             findings: vec![Finding {
-                kind: FindingKind::EqualityDeletes,
+                details: FindingDetails::EqualityDeletes {
+                    evidence: EqualityDeletesEvidence {
+                        count: 150,
+                        records: Some(1500),
+                        bytes: 20,
+                    },
+                },
                 severity: Severity::Warning,
                 severity_basis: Some(SeverityBasis {
                     metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
@@ -1123,8 +1133,6 @@ mod tests {
                     warning: 100,
                     critical: 1_000,
                 }),
-                evidence: json!({"count": 150, "records": 1500, "bytes": 20}),
-                thresholds: json!({}),
             }],
             snapshot_id: Some(7),
             manifests_read: 2,
@@ -1209,8 +1217,7 @@ mod tests {
                             "warning": 100,
                             "critical": 1000
                         },
-                        "evidence": {"count": 150, "records": 1500, "bytes": 20},
-                        "thresholds": {}
+                        "evidence": {"count": 150, "records": 1500, "bytes": 20}
                     }],
                     "metadata-location": "s3://bucket/t/metadata/00001.metadata.json",
                     "snapshot-id": 7,
@@ -1660,8 +1667,8 @@ mod tests {
                         warning: 100,
                         critical: 1_000,
                     }),
-                    evidence: json!({"count": 150, "records": 1500, "bytes": 20}),
-                    thresholds: json!({}),
+                    evidence: json_object(json!({"count": 150, "records": 1500, "bytes": 20})),
+                    thresholds: json_object(json!({})),
                 }],
                 run_duration_ms: Some(4100),
                 metadata_location: Some("s3://bucket/t/metadata/00001.metadata.json".to_string()),
@@ -1724,15 +1731,15 @@ mod tests {
                         kind: "future-finding".to_string(),
                         severity: TableHealthFindingSeverity::Critical,
                         severity_basis: None,
-                        evidence: json!({"x": 1}),
-                        thresholds: json!({"y": 2}),
+                        evidence: json_object(json!({"x": 1})),
+                        thresholds: json_object(json!({"y": 2})),
                     },
                     TableHealthFinding {
                         kind: "future-finding".to_string(),
                         severity: TableHealthFindingSeverity::Unknown,
                         severity_basis: None,
-                        evidence: json!({}),
-                        thresholds: json!({}),
+                        evidence: json_object(json!({})),
+                        thresholds: json_object(json!({})),
                     }
                 ],
                 Some(TableHealthFindingSeverity::Critical),
@@ -1831,11 +1838,11 @@ mod tests {
                     kind: "manifest-length-mismatch".to_string(),
                     severity: TableHealthFindingSeverity::Warning,
                     severity_basis: None,
-                    evidence: json!({
+                    evidence: json_object(json!({
                         "count": 1,
                         "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
-                    }),
-                    thresholds: json!({}),
+                    })),
+                    thresholds: json_object(json!({})),
                 }],
                 metadata_location: Some("s3://b/00001.metadata.json".to_string()),
                 snapshot_id: Some(123),
@@ -1872,7 +1879,6 @@ mod tests {
                     "critical": 1000,
                 },
                 "evidence": { "count": 1200, "records": 5000, "bytes": 90000 },
-                "thresholds": {},
             }],
             "metadata-location": "s3://b/00003.metadata.json",
             "snapshot-id": 124,
@@ -1892,8 +1898,8 @@ mod tests {
                     warning: 100,
                     critical: 1000,
                 }),
-                evidence: json!({ "count": 1200, "records": 5000, "bytes": 90000 }),
-                thresholds: json!({}),
+                evidence: json_object(json!({ "count": 1200, "records": 5000, "bytes": 90000 })),
+                thresholds: json_object(json!({})),
             }]
         );
     }

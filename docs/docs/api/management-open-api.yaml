@@ -10546,6 +10546,7 @@ components:
         finding-count:
           type: integer
           format: int32
+          description: Number of findings
         findings:
           type: array
           items:
@@ -10555,19 +10556,25 @@ components:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the data files of the current snapshot. Set if `status` is `evaluated`.
+          description: |-
+            Total size of the data files of the current snapshot, in bytes. Set if `status` is
+            `evaluated`.
         live-delete-bytes:
           type:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the delete files of the current snapshot. Set if `status` is `evaluated`.
+          description: |-
+            Total size of the delete files of the current snapshot, in bytes. Set if `status` is
+            `evaluated`.
         live-metadata-bytes:
           type:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the metadata files of the current snapshot. Set if `status` is `evaluated`.
+          description: |-
+            Total size of the table's metadata.json and of the manifest list, manifests and statistics
+            files of the current snapshot, in bytes. Set if `status` is `evaluated`.
         manifests-read:
           type:
             - integer
@@ -17648,6 +17655,30 @@ components:
               type: string
               enum:
                 - write
+    TableHealthEqualityDeletesEvidence:
+      type: object
+      description: |-
+        Evidence of an `equality-deletes` finding. It covers the equality-delete files of the current
+        snapshot.
+      required:
+        - count
+        - bytes
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Total size of these files, in bytes
+        count:
+          type: integer
+          format: int64
+          description: Number of equality-delete files
+          minimum: 0
+        records:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: Total number of records in these files. `null` if a file has no valid record count.
     TableHealthEvaluationVersionCount:
       type: object
       required:
@@ -17677,18 +17708,150 @@ components:
         description: |-
           The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
           `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
+    TableHealthFilesToCompactEvidence:
+      type: object
+      description: |-
+        Evidence of a `files-to-compact` finding. It covers the data files that a compaction would
+        rewrite because of their size.
+      required:
+        - groups
+        - files
+        - bytes
+        - examples
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Total size of these data files, in bytes
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthPartitionToCompact'
+          description: Up to 5 of these partitions, sorted by `bytes`, largest first
+        files:
+          type: integer
+          format: int64
+          description: Number of these data files
+          minimum: 0
+        groups:
+          type: integer
+          description: Number of partitions with such data files. An unpartitioned table counts as one partition.
+          minimum: 0
+    TableHealthFilesToCompactThresholds:
+      type: object
+      description: Thresholds of a `files-to-compact` finding
+      required:
+        - target-file-size-bytes
+        - min-file-size-bytes
+        - max-file-size-bytes
+        - min-files
+      properties:
+        max-file-size-bytes:
+          type: integer
+          format: int64
+          description: Maximum size of a data file, in bytes. Larger files are too large.
+          minimum: 0
+        min-file-size-bytes:
+          type: integer
+          format: int64
+          description: Minimum size of a data file, in bytes. Smaller files are too small.
+          minimum: 0
+        min-files:
+          type: integer
+          format: int32
+          description: |-
+            A partition is counted if it has at least this many data files that are too small or too
+            large, or if these files are together larger than the target size
+          minimum: 0
+        target-file-size-bytes:
+          type: integer
+          format: int64
+          description: Data file size that a compaction aims for, in bytes
+          minimum: 0
+    TableHealthFilesToRepartitionEvidence:
+      type: object
+      description: |-
+        Evidence of a `files-to-repartition` finding. It covers the data files that a compaction would
+        rewrite with the current partition spec because of their size.
+      required:
+        - count
+        - bytes
+        - spec-ids
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Total size of these data files, in bytes
+        count:
+          type: integer
+          format: int64
+          description: Number of these data files
+          minimum: 0
+        spec-ids:
+          type: array
+          items:
+            type: integer
+            format: int32
+          description: IDs of the partition specs that these data files were written with
+          uniqueItems: true
+    TableHealthFilesToRepartitionThresholds:
+      type: object
+      description: Thresholds of a `files-to-repartition` finding
+      required:
+        - target-file-size-bytes
+        - min-file-size-bytes
+        - max-file-size-bytes
+        - min-files
+        - max-sorted-file-size-bytes
+      properties:
+        max-file-size-bytes:
+          type: integer
+          format: int64
+          description: Maximum size of a data file, in bytes. Larger files are too large.
+          minimum: 0
+        max-sorted-file-size-bytes:
+          type: integer
+          format: int64
+          description: |-
+            Size up to which a compaction can rewrite a data file with another partition spec, in bytes.
+            Larger files are skipped and not counted.
+          minimum: 0
+        min-file-size-bytes:
+          type: integer
+          format: int64
+          description: Minimum size of a data file, in bytes. Smaller files are too small.
+          minimum: 0
+        min-files:
+          type: integer
+          format: int32
+          description: |-
+            There is a finding if there are at least this many data files to rewrite, or if they are
+            together larger than the target size
+          minimum: 0
+        target-file-size-bytes:
+          type: integer
+          format: int64
+          description: Data file size that a compaction aims for, in bytes
+          minimum: 0
     TableHealthFinding:
       type: object
-      description: A problem health found in a table.
+      description: A problem that table health found in a table.
       required:
         - kind
         - severity
+        - evidence
+        - thresholds
       properties:
         evidence:
-          description: Kind-specific data that shows the problem
+          type: object
+          description: What was found. The fields depend on `kind` and on the `evaluation-version` of the response.
         kind:
           type: string
-          description: Kind of the finding, e.g. `manifest-length-mismatch`
+          description: |-
+            Kind of the finding, e.g. `files-to-compact`. The schema
+            `TableHealthFindingDetailsFilesToCompact` describes `evidence` and `thresholds` of this
+            kind, and each other kind has a schema with the same name pattern. Later versions can add
+            kinds and fields, so clients must accept a kind or field they do not know.
         severity:
           $ref: '#/components/schemas/TableHealthFindingSeverity'
         severity-basis:
@@ -17697,7 +17860,150 @@ components:
             - $ref: '#/components/schemas/TableHealthSeverityBasis'
               description: Why the finding has this severity. `null` if the kind always has the same severity.
         thresholds:
-          description: The values that decide whether there is a finding
+          type: object
+          description: |-
+            Limits that decide whether there is a finding. The fields depend on `kind` and on the
+            `evaluation-version` of the response. Empty if the kind has no limits.
+    TableHealthFindingDetailsEqualityDeletes:
+      type: object
+      description: |-
+        The `kind` and `evidence` of a `TableHealthFinding` of kind `equality-deletes`. The current
+        snapshot has equality-delete files. Readers must apply them to older data files, which makes
+        reads slower.
+      required:
+        - evidence
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthEqualityDeletesEvidence'
+        kind:
+          type: string
+          enum:
+            - equality-deletes
+    TableHealthFindingDetailsFilesToCompact:
+      type: object
+      description: |-
+        The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+        `files-to-compact`. The table has partitions with data files that are too small or too
+        large. A compaction would rewrite them.
+      required:
+        - evidence
+        - thresholds
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthFilesToCompactEvidence'
+        kind:
+          type: string
+          enum:
+            - files-to-compact
+        thresholds:
+          $ref: '#/components/schemas/TableHealthFilesToCompactThresholds'
+    TableHealthFindingDetailsFilesToRepartition:
+      type: object
+      description: |-
+        The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+        `files-to-repartition`. The table is partitioned and has data files that are too small or
+        too large and were written with another partition spec than the current one. A compaction
+        would rewrite them with the current spec.
+      required:
+        - evidence
+        - thresholds
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthFilesToRepartitionEvidence'
+        kind:
+          type: string
+          enum:
+            - files-to-repartition
+        thresholds:
+          $ref: '#/components/schemas/TableHealthFilesToRepartitionThresholds'
+    TableHealthFindingDetailsInconsistentSnapshotSummary:
+      type: object
+      description: |-
+        The `kind` and `evidence` of a `TableHealthFinding` of kind `inconsistent-snapshot-summary`.
+        Totals in the summary of the current snapshot, such as `total-records`, are missing or
+        differ from what the manifests contain.
+      required:
+        - evidence
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthInconsistentSnapshotSummaryEvidence'
+        kind:
+          type: string
+          enum:
+            - inconsistent-snapshot-summary
+    TableHealthFindingDetailsManifestFragmentation:
+      type: object
+      description: |-
+        The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+        `manifest-fragmentation`. The table has many small data manifests, and a manifest rewrite
+        would pack them into fewer.
+      required:
+        - evidence
+        - thresholds
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthManifestFragmentationEvidence'
+        kind:
+          type: string
+          enum:
+            - manifest-fragmentation
+        thresholds:
+          $ref: '#/components/schemas/TableHealthManifestFragmentationThresholds'
+    TableHealthFindingDetailsManifestLengthMismatch:
+      type: object
+      description: |-
+        The `kind` and `evidence` of a `TableHealthFinding` of kind `manifest-length-mismatch`. The
+        manifest list of the current snapshot records a wrong size for some manifests, or no size.
+      required:
+        - evidence
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthManifestLengthMismatchEvidence'
+        kind:
+          type: string
+          enum:
+            - manifest-length-mismatch
+    TableHealthFindingDetailsSnapshotsPastRetention:
+      type: object
+      description: |-
+        The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+        `snapshots-past-retention`. The table has snapshots, branches or tags that are past their
+        retention, and snapshot expiry would remove them.
+      required:
+        - evidence
+        - thresholds
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthSnapshotsPastRetentionEvidence'
+        kind:
+          type: string
+          enum:
+            - snapshots-past-retention
+        thresholds:
+          $ref: '#/components/schemas/TableHealthSnapshotsPastRetentionThresholds'
+    TableHealthFindingDetailsTablePropertiesNotUnderstood:
+      type: object
+      description: |-
+        The `kind` and `evidence` of a `TableHealthFinding` of kind
+        `table-properties-not-understood`. Table properties that control maintenance have values
+        that cannot be used as written.
+      required:
+        - evidence
+        - kind
+      properties:
+        evidence:
+          $ref: '#/components/schemas/TableHealthTablePropertiesNotUnderstoodEvidence'
+        kind:
+          type: string
+          enum:
+            - table-properties-not-understood
     TableHealthFindingSeverity:
       type: string
       description: Severity of a finding.
@@ -17706,11 +18012,157 @@ components:
         - warning
         - critical
         - unknown
+    TableHealthInconsistentSnapshotSummaryEvidence:
+      type: object
+      description: Evidence of an `inconsistent-snapshot-summary` finding
+      required:
+        - snapshot-id
+        - count
+        - examples
+      properties:
+        commit-adds-up:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            `true` if every total equals the total of the parent snapshot, plus what the summary says
+            was added, minus what it says was removed. The error then comes from an earlier snapshot, or
+            from wrong added or removed numbers in this summary. For the first snapshot of a table, the
+            parent totals are 0. `null` if the parent snapshot is expired.
+        count:
+          type: integer
+          description: Number of totals that are wrong or missing
+          minimum: 0
+        engine-name:
+          type:
+            - string
+            - 'null'
+          description: |-
+            Engine that wrote the snapshot, according to the summary. Cut after 256 characters. `null`
+            if the summary does not name it.
+        engine-version:
+          type:
+            - string
+            - 'null'
+          description: |-
+            Version of that engine, according to the summary. Cut after 256 characters. `null` if the
+            summary does not name it.
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthWrongSummaryTotal'
+          description: Up to 5 of these totals
+        snapshot-id:
+          type: integer
+          format: int64
+          description: ID of the current snapshot, whose summary is wrong
+    TableHealthManifestFragmentationEvidence:
+      type: object
+      description: |-
+        Evidence of a `manifest-fragmentation` finding. It covers the small data manifests: those that
+        were written with the current partition spec, contain live files and are smaller than half the
+        target size.
+      required:
+        - count
+        - bytes
+        - manifests-after-rewrite
+        - examples
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Total size of the small manifests, in bytes
+          minimum: 0
+        count:
+          type: integer
+          description: Number of small manifests
+          minimum: 0
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthSmallManifest'
+          description: Up to 5 of the small manifests, sorted by path
+        manifests-after-rewrite:
+          type: integer
+          description: Smallest number of manifests that a rewrite would pack the small ones into
+          minimum: 0
+    TableHealthManifestFragmentationThresholds:
+      type: object
+      description: Thresholds of a `manifest-fragmentation` finding
+      required:
+        - target-manifest-size-bytes
+        - min-manifests
+      properties:
+        min-manifests:
+          type: integer
+          format: int32
+          description: There is a finding only if the table has at least this many small manifests
+          minimum: 0
+        target-manifest-size-bytes:
+          type: integer
+          format: int64
+          description: Size that a rewrite aims for, in bytes. A manifest below half of it is small.
+          minimum: 0
+    TableHealthManifestLengthMismatchEvidence:
+      type: object
+      description: Evidence of a `manifest-length-mismatch` finding
+      required:
+        - count
+        - examples
+      properties:
+        count:
+          type: integer
+          description: Number of manifests with a wrong or missing size in the manifest list
+          minimum: 0
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthManifestWithWrongLength'
+          description: Up to 5 of these manifests, sorted by path
+    TableHealthManifestWithWrongLength:
+      type: object
+      description: A manifest whose size in the manifest list is wrong or missing
+      required:
+        - path
+        - actual
+      properties:
+        actual:
+          type: integer
+          format: int64
+          description: Size of the manifest file, in bytes
+          minimum: 0
+        path:
+          type: string
+          description: Location of the manifest
+        recorded:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: Size according to the manifest list, in bytes. `null` if the list has no size.
     TableHealthOrderBy:
       type: string
       description: Sort order of the table health ranking.
       enum:
         - severity
+    TableHealthPartitionToCompact:
+      type: object
+      description: |-
+        The data files of one partition that a compaction would rewrite because of their size. The
+        partition value is not included.
+      required:
+        - files
+        - bytes
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Total size of these data files, in bytes
+        files:
+          type: integer
+          format: int64
+          description: Number of these data files
+          minimum: 0
     TableHealthQueueConfig:
       type: object
       properties:
@@ -17731,7 +18183,7 @@ components:
           minimum: 0
     TableHealthSeverityBasis:
       type: object
-      description: The number that decides the severity of a finding, and its limits.
+      description: The number that decides the severity of a finding, and the limits it is compared with.
       required:
         - metric
         - value
@@ -17741,24 +18193,112 @@ components:
         critical:
           type: integer
           format: int64
-          description: The finding is `critical` from this value on
+          description: The finding is `critical` if `value` is this number or more
         metric:
           type: string
           description: |-
             What `value` counts. Later versions can add others.
-            - `excess-data-files`: how many fewer files the small data files would be after a compaction
-            - `small-data-files`: data files below the min file size
-            - `excess-manifests`: how many fewer manifests the small ones would be after a rewrite
+            - `excess-data-files`: data files that a compaction of the small data files would save
+            - `small-data-files`: data files to repartition that are below `min-file-size-bytes`
+            - `excess-manifests`: manifests that a rewrite of the small manifests would save
             - `max-equality-delete-files-per-partition`: equality-delete files that apply to the
               partition with the most of them
             - `snapshots-past-retention`: snapshots that snapshot expiry would remove
         value:
           type: integer
           format: int64
+          description: The number that is compared with `warning` and `critical`
         warning:
           type: integer
           format: int64
-          description: The finding is a `warning` from this value on
+          description: |-
+            The finding is at least a `warning` if `value` is this number or more. Below it, the finding
+            is `info`.
+    TableHealthSmallManifest:
+      type: object
+      description: A small manifest
+      required:
+        - path
+        - bytes
+      properties:
+        bytes:
+          type: integer
+          format: int64
+          description: Size of the manifest, in bytes
+          minimum: 0
+        path:
+          type: string
+          description: Location of the manifest
+    TableHealthSnapshotPastRetention:
+      type: object
+      description: A snapshot past retention
+      required:
+        - snapshot-id
+        - timestamp-ms
+      properties:
+        snapshot-id:
+          type: integer
+          format: int64
+          description: ID of the snapshot
+        timestamp-ms:
+          type: integer
+          format: int64
+          description: When the snapshot was created, in milliseconds since the Unix epoch
+    TableHealthSnapshotsPastRetentionEvidence:
+      type: object
+      description: Evidence of a `snapshots-past-retention` finding
+      required:
+        - count
+        - examples
+        - ref-count
+        - ref-examples
+      properties:
+        count:
+          type: integer
+          description: Number of snapshots past retention
+          minimum: 0
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthSnapshotPastRetention'
+          description: Up to 5 of these snapshots, oldest first
+        ref-count:
+          type: integer
+          description: Number of branches and tags past retention
+          minimum: 0
+        ref-examples:
+          type: array
+          items:
+            type: string
+          description: |-
+            Names of up to 5 of these branches and tags, sorted by name. Each name is cut after 256
+            characters.
+    TableHealthSnapshotsPastRetentionThresholds:
+      type: object
+      description: |-
+        Thresholds of a `snapshots-past-retention` finding: the retention of the table. A branch or tag
+        can have its own retention, which wins over these values.
+      required:
+        - max-snapshot-age-ms
+        - max-ref-age-ms
+        - min-snapshots-to-keep
+      properties:
+        max-ref-age-ms:
+          type: integer
+          format: int64
+          description: |-
+            Maximum age of a branch or tag, in milliseconds. Its age is the age of the snapshot it
+            points to. Older branches and tags can expire, except the branch `main`.
+        max-snapshot-age-ms:
+          type: integer
+          format: int64
+          description: Maximum age of a snapshot, in milliseconds. Older snapshots can expire.
+        min-snapshots-to-keep:
+          type: integer
+          format: int32
+          description: |-
+            Minimum number of snapshots that each branch keeps, even if they are older than the maximum
+            age
     TableHealthSoftDeletedTotals:
       type: object
       description: The part of the health totals of a warehouse that comes from soft-deleted tables.
@@ -17818,19 +18358,22 @@ components:
         finding-count:
           type: integer
           format: int32
+          description: Number of findings
         live-data-bytes:
           type:
             - integer
             - 'null'
           format: int64
-          description: Bytes of the data files of the current snapshot. Not set if `status` is `evaluation-failed`.
+          description: |-
+            Total size of the data files of the current snapshot, in bytes. Not set if `status` is
+            `evaluation-failed`.
         live-delete-bytes:
           type:
             - integer
             - 'null'
           format: int64
           description: |-
-            Bytes of the delete files of the current snapshot. Not set if `status` is
+            Total size of the delete files of the current snapshot, in bytes. Not set if `status` is
             `evaluation-failed`.
         live-metadata-bytes:
           type:
@@ -17838,8 +18381,8 @@ components:
             - 'null'
           format: int64
           description: |-
-            Bytes of the metadata files of the current snapshot. Not set if `status` is
-            `evaluation-failed`.
+            Total size of the table's metadata.json and of the manifest list, manifests and statistics
+            files of the current snapshot, in bytes. Not set if `status` is `evaluation-failed`.
         max-severity:
           oneOf:
             - type: 'null'
@@ -17861,6 +18404,41 @@ components:
         table-id:
           type: string
           format: uuid
+    TableHealthTablePropertiesNotUnderstoodEvidence:
+      type: object
+      description: Evidence of a `table-properties-not-understood` finding
+      required:
+        - count
+        - examples
+      properties:
+        count:
+          type: integer
+          description: Number of table properties whose value cannot be used as written
+          minimum: 0
+        examples:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthTablePropertyNotUnderstood'
+          description: Up to 5 of these properties
+    TableHealthTablePropertyNotUnderstood:
+      type: object
+      description: A table property whose value cannot be used as written
+      required:
+        - key
+        - value
+        - effect
+      properties:
+        effect:
+          type: string
+          description: |-
+            What is wrong with the value and what happens because of it, e.g. `below 32 MiB; 32 MiB is
+            used`
+        key:
+          type: string
+          description: Key of the table property
+        value:
+          type: string
+          description: Value of the table property. Cut after 256 characters.
     TableHealthTask:
       type: object
       description: The `table_health` task of a table.
@@ -17887,6 +18465,26 @@ components:
             - 'null'
           format: uuid
           description: The active task. Not set if no task is scheduled or running.
+    TableHealthWrongSummaryTotal:
+      type: object
+      description: A total in a snapshot summary that is wrong or missing
+      required:
+        - key
+        - actual
+      properties:
+        actual:
+          type: integer
+          format: int64
+          description: Correct value, counted from the manifests
+        key:
+          type: string
+          description: Key of the total in the summary, e.g. `total-records`
+        recorded:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: Value in the summary. `null` if it is missing or not a number.
     TableRelation:
       type: string
       enum:
