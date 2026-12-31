@@ -733,6 +733,10 @@ pub enum TaskFilter {
         project_id: ArcProjectId,
         include_sub_tasks: bool,
     },
+    /// Every task of the server, in all projects and warehouses. No API route uses it.
+    /// Without a warehouse, only a parent-task filter can use an index on the task log. A listing
+    /// without one should ask only for intermediate statuses; otherwise it reads the whole task log.
+    Server,
 }
 
 /// A task that [`CatalogTaskOps::run_tasks_at`](crate::service::CatalogTaskOps::run_tasks_at)
