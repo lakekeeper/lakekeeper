@@ -7,9 +7,9 @@
 //! caller cannot see it.
 
 use super::{
-    AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
-    Resolved, TableDecisionScope, TabularDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
-    read_decision_tags, resolve_parents_of_tabular, tag_ancestors,
+    AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, MissingObject,
+    NamespaceDecisionScope, Resolved, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
+    WarehouseDecisionScope, read_decision_tags, resolve_parents_of_tabular, tag_ancestors,
 };
 use crate::{
     WarehouseId,
@@ -31,11 +31,14 @@ enum WarehouseInProject {
 
 impl WarehouseInProject {
     /// The warehouse, or how `requested`, an object below it, answers.
-    fn or_answer<S: DecisionScope>(
+    fn or_answer<S>(
         self,
         warehouse_id: WarehouseId,
         requested: &S::Requested,
-    ) -> Result<ArcResolvedWarehouse, AwaitingAuthorization<S>> {
+    ) -> Result<ArcResolvedWarehouse, AwaitingAuthorization<S>>
+    where
+        S: DecisionScope<Missing = MissingObject<<S as DecisionScope>::Requested>>,
+    {
         match self {
             Self::Found(warehouse) => Ok(warehouse),
             Self::Missing => Err(AwaitingAuthorization::missing_parent(

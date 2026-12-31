@@ -38,7 +38,7 @@ pub(crate) trait IntrospectedScope: DecisionScope + Send + Sync {
     /// The action that tells whether the principal can see the object.
     fn can_see() -> Self::Action;
     /// "Not found" for a missing object, or one whose parent is missing.
-    fn missing(missing: MissingObject<Self::Requested>) -> AuthZError;
+    fn missing(missing: Self::Missing) -> AuthZError;
     /// "Not found" for an object the principal cannot see.
     fn hidden(&self) -> AuthZError;
     /// The authorizer's answer to each of `actions` on the object, for `principal`, or for

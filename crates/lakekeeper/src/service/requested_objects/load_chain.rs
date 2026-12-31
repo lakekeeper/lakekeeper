@@ -254,6 +254,7 @@ impl LoadChain {
 
 impl DecisionScope for LoadChain {
     type Requested = TableIdent;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 /// Whether a load reads the tags of its target, for what its response carries.

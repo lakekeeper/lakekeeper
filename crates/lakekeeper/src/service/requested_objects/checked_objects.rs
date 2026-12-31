@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing, NamedTabular,
-    ObjectBatchDecisionScope, Resolved,
+    ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing, MissingObject,
+    NamedTabular, ObjectBatchDecisionScope, Resolved,
     batch::{batch_with_tags, load_tabular_batch, missing_warehouse},
     read_decision_tags,
 };
@@ -86,6 +86,7 @@ impl CheckedObjectsDecisionScope {
 
 impl DecisionScope for CheckedObjectsDecisionScope {
     type Requested = WarehouseId;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 #[cfg(test)]

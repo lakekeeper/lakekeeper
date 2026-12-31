@@ -244,6 +244,7 @@ impl ObjectBatchDecisionScope {
 
 impl DecisionScope for ObjectBatchDecisionScope {
     type Requested = Vec<TabularIdentOrId>;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 /// The tabulars `tabulars`, named by id, in the warehouse of `warehouse`, which an earlier

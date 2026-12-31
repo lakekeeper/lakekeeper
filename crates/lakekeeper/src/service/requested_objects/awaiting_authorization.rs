@@ -108,49 +108,14 @@ pub struct AwaitingAuthorization<S: DecisionScope> {
 #[derive(Debug, Clone)]
 pub enum FoundOrMissing<S: DecisionScope> {
     Found(S),
-    Missing(MissingObject<S::Requested>),
+    Missing(S::Missing),
 }
 
 impl<S: DecisionScope> AwaitingAuthorization<S> {
-    /// The requested object is missing.
-    pub(in crate::service) fn missing(warehouse_id: WarehouseId, requested: S::Requested) -> Self {
-        Self::new_missing(warehouse_id, requested, None)
-    }
-
-    /// The parent of type `parent` of the requested object is missing.
-    pub(in crate::service) fn missing_parent(
-        parent: EntityType,
-        warehouse_id: WarehouseId,
-        requested: S::Requested,
-    ) -> Self {
-        Self::new_missing(warehouse_id, requested, Some(parent))
-    }
-
-    /// The requested object, or its parent of type `parent`, exists but the request may not
-    /// reach it, such as a warehouse of another project.
-    pub(in crate::service) fn hidden(
-        parent: Option<EntityType>,
-        warehouse_id: WarehouseId,
-        requested: S::Requested,
-    ) -> Self {
-        let mut missing = MissingObject::new(warehouse_id, requested, parent);
-        missing.hidden = true;
+    /// The requested object is missing, as `missing` describes it.
+    fn from_missing(missing: S::Missing) -> Self {
         Self {
             found_or_missing: FoundOrMissing::Missing(missing),
-        }
-    }
-
-    fn new_missing(
-        warehouse_id: WarehouseId,
-        requested: S::Requested,
-        missing_parent: Option<EntityType>,
-    ) -> Self {
-        Self {
-            found_or_missing: FoundOrMissing::Missing(MissingObject::new(
-                warehouse_id,
-                requested,
-                missing_parent,
-            )),
         }
     }
 
@@ -162,12 +127,44 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
     /// Opens it for a decision, or gives `answer` of the missing object.
     pub(in crate::service) fn open_or<E>(
         self,
-        answer: impl FnOnce(MissingObject<S::Requested>) -> E,
+        answer: impl FnOnce(S::Missing) -> E,
     ) -> Result<S, E> {
         match self.found_or_missing {
             FoundOrMissing::Found(scope) => Ok(scope),
             FoundOrMissing::Missing(missing) => Err(answer(missing)),
         }
+    }
+}
+
+/// The scopes whose missing object is a [`MissingObject`]: the objects of one warehouse.
+impl<S> AwaitingAuthorization<S>
+where
+    S: DecisionScope<Missing = MissingObject<<S as DecisionScope>::Requested>>,
+{
+    /// The requested object is missing.
+    pub(in crate::service) fn missing(warehouse_id: WarehouseId, requested: S::Requested) -> Self {
+        Self::from_missing(MissingObject::new(warehouse_id, requested, None))
+    }
+
+    /// The parent of type `parent` of the requested object is missing.
+    pub(in crate::service) fn missing_parent(
+        parent: EntityType,
+        warehouse_id: WarehouseId,
+        requested: S::Requested,
+    ) -> Self {
+        Self::from_missing(MissingObject::new(warehouse_id, requested, Some(parent)))
+    }
+
+    /// The requested object, or its parent of type `parent`, exists but the request may not
+    /// reach it, such as a warehouse of another project.
+    pub(in crate::service) fn hidden(
+        parent: Option<EntityType>,
+        warehouse_id: WarehouseId,
+        requested: S::Requested,
+    ) -> Self {
+        let mut missing = MissingObject::new(warehouse_id, requested, parent);
+        missing.hidden = true;
+        Self::from_missing(missing)
     }
 }
 
