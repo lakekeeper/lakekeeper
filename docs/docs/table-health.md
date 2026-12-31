@@ -99,7 +99,7 @@ The wait after an evaluation grows with the time the evaluation took: from 1 hou
 
 Lakekeeper does not evaluate tables on a fixed schedule. A table that does not change keeps its last result, even if its snapshots are past their retention by now. To check such a table, [evaluate it now](#evaluate-a-table-now).
 
-If an evaluation stops with an error that is not one of the [reasons above](#failed-evaluations), for example because Lakekeeper cannot reach the storage, the table keeps its last result. Lakekeeper tries again, with no limit on the number of tries. The wait between two tries grows to at most 24 hours. A commit does not shorten this wait, unless it is maintenance (see above).
+If an evaluation stops with an error that is not one of the [reasons above](#failed-evaluations), for example because Lakekeeper cannot reach the storage, the table keeps its last result. Lakekeeper tries up to 10 times, over about 3 hours. A commit does not shorten the wait between two tries, unless it is maintenance (see above). After the last try, Lakekeeper evaluates the table again after the next commit or when you [start an evaluation](#evaluate-a-table-now).
 
 Lakekeeper skips evaluations that come due while a warehouse is deactivated. After you activate the warehouse again, [evaluate all its tables](#evaluate-all-tables-of-a-warehouse).
 
