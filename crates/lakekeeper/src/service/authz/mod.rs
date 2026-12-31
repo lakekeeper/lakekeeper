@@ -2726,9 +2726,9 @@ pub enum ApiRoleProviders {
 ///
 /// If the `for_user` argument to `is_allowed_x_action` methods is `Some`, then the request user
 /// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
-/// Authorizers must return the error `CannotInspectPermissions` if the request user is not authorized to know about the permissions
-/// of `for_user`. For warehouses, namespaces, tables, views and generic tables Lakekeeper refuses such a request itself: it asks the authorizer
-/// [`AuthorizerQuestion::InspectPermissions`] for each object, in the same call as the actions.
+/// Lakekeeper asks the authorizer whether the request user may know about the permissions of `for_user`: one
+/// [`AuthorizerQuestion::InspectPermissions`] for each object, in the same call as the actions. If the answer is no, Lakekeeper
+/// refuses the request. For grants the authorizer refuses it, see [`Self::are_allowed_grants_impl`].
 ///
 /// # Single vs batch checks
 ///
@@ -2862,9 +2862,12 @@ where
         metadata: &RequestMetadata,
         projects: &[&ArcProjectId],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        let batch: Vec<(&ArcProjectId, Self::ProjectAction)> = projects
+        let batch: Vec<(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)> = projects
             .iter()
-            .map(|project_id| (*project_id, CatalogProjectAction::IncludeInList.into()))
+            .map(|project_id| {
+                let action = CatalogProjectAction::IncludeInList.into();
+                (*project_id, AuthorizerQuestion::Action(action))
+            })
             .collect();
         self.are_allowed_project_actions_impl(metadata, None, &batch)
             .await
@@ -2876,39 +2879,49 @@ where
         metadata: &RequestMetadata,
     ) -> Result<bool, AuthzBackendErrorOrBadRequest>;
 
+    /// Answers each question of `users_with_actions` about its user, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_user_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        users_with_actions: &[(&UserId, Self::UserAction)],
+        users_with_actions: &[(&UserId, AuthorizerQuestion<Self::UserAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `roles_with_actions` about its role, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_role_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        roles_with_actions: &[(&Role, Self::RoleAction)],
+        roles_with_actions: &[(&Role, AuthorizerQuestion<Self::RoleAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `tags_with_actions` about its tag definition, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_tag_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        tags_with_actions: &[(&TagDefinition, Self::TagAction)],
+        tags_with_actions: &[(&TagDefinition, AuthorizerQuestion<Self::TagAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `actions` about the server, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_server_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        actions: &[Self::ServerAction],
+        actions: &[AuthorizerQuestion<Self::ServerAction>],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    /// Answers each question of `projects_with_actions` about its project, as
+    /// [`Self::are_allowed_warehouse_actions_impl`] does for warehouses.
     async fn are_allowed_project_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
+        projects_with_actions: &[(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     /// Answers each question of `warehouses_with_actions` about its warehouse, one decision per
@@ -3143,8 +3156,7 @@ where
 
     /// **The implementation gates `for_user`.** Answering for another principal discloses
     /// that principal's access, so return `CannotInspectPermissions` when the actor may
-    /// not inspect `for_user`'s permissions on `target`, as the `are_allowed_*_actions`
-    /// methods do. No caller checks it beforehand. An answer that does not depend on
+    /// not inspect `for_user`'s permissions on `target`. No caller checks it beforehand. An answer that does not depend on
     /// `for_user`, such as denying everything, discloses nothing and needs no gate.
     ///
     /// Deliberately *not* required to mask an invisible resource. Authority to grant is
@@ -5391,23 +5403,30 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            users_with_actions: &[(&UserId, Self::UserAction)],
+            users_with_actions: &[(&UserId, AuthorizerQuestion<Self::UserAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-            Ok(vec![
-                AuthorizationDecision::allow();
-                users_with_actions.len()
-            ])
+            Ok(users_with_actions
+                .iter()
+                .map(|(_, question)| match question {
+                    AuthorizerQuestion::InspectPermissions => self.may_inspect_permissions("user"),
+                    AuthorizerQuestion::Action(_) => true,
+                })
+                .map(AuthorizationDecision::from)
+                .collect())
         }
 
         async fn are_allowed_role_actions_impl(
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            roles_with_actions: &[(&Role, Self::RoleAction)],
+            roles_with_actions: &[(&Role, AuthorizerQuestion<Self::RoleAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let results: Vec<bool> = roles_with_actions
                 .iter()
-                .map(|(role, action)| {
+                .map(|(role, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("role");
+                    };
                     if self.action_is_blocked(format!("role:{action:?}").as_str()) {
                         return false;
                     }
@@ -5424,11 +5443,14 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            tags_with_actions: &[(&TagDefinition, Self::TagAction)],
+            tags_with_actions: &[(&TagDefinition, AuthorizerQuestion<Self::TagAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let results: Vec<bool> = tags_with_actions
                 .iter()
-                .map(|(tag, action)| {
+                .map(|(tag, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("tag");
+                    };
                     if self.action_is_blocked(format!("tag:{action:?}").as_str()) {
                         return false;
                     }
@@ -5445,17 +5467,21 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            actions: &[Self::ServerAction],
+            actions: &[AuthorizerQuestion<Self::ServerAction>],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             // The server itself is never hidden, so only `block_action` applies here.
             Ok(actions
                 .iter()
-                .map(|action| {
-                    AuthorizationDecision::from(
-                        !self.action_is_blocked(format!("server:{action:?}").as_str()),
-                    )
+                .map(|question| match question {
+                    AuthorizerQuestion::InspectPermissions => {
+                        self.may_inspect_permissions("server")
+                    }
+                    AuthorizerQuestion::Action(action) => {
+                        !self.action_is_blocked(format!("server:{action:?}").as_str())
+                    }
                 })
+                .map(AuthorizationDecision::from)
                 .collect())
         }
 
@@ -5463,12 +5489,15 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _for_user: Option<&UserOrRole>,
-            projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
+            projects_with_actions: &[(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             let results: Vec<bool> = projects_with_actions
                 .iter()
-                .map(|(project_id, action)| {
+                .map(|(project_id, question)| {
+                    let AuthorizerQuestion::Action(action) = question else {
+                        return self.may_inspect_permissions("project");
+                    };
                     if self.action_is_blocked(format!("project:{action:?}").as_str()) {
                         return false;
                     }

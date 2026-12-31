@@ -9,7 +9,9 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTagAction,
             IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -203,15 +205,19 @@ pub trait AuthZTagOps: Authorizer {
                 )
             })
             .collect();
-        are_allowed_actions(
+        let kind = ObjectKind {
+            name: "tag",
+            id: |tag: &&TagDefinition| tag.tag_definition_id.to_string(),
+        };
+        are_allowed_actions_on_objects(
             metadata,
             None,
             ActingPrincipal::for_user(for_user),
-            "tag",
+            kind,
             actions,
-            |undecided, principal| {
+            |questions, principal| {
                 Box::pin(async move {
-                    self.are_allowed_tag_actions_impl(metadata, principal.user.as_ref(), &undecided)
+                    self.are_allowed_tag_actions_impl(metadata, principal.user.as_ref(), &questions)
                         .await
                 })
             },

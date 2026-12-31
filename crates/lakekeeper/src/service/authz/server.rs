@@ -9,7 +9,9 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogServerAction,
             IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedRole,
@@ -187,22 +189,30 @@ pub trait AuthZServerOps: Authorizer {
         for_user: Option<&UserOrRole>,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<(Self::ServerAction, _)> = actions
+        let actions: Vec<(((), Self::ServerAction), _)> = actions
             .iter()
-            .map(|action| (action.clone().into(), AccessCheckFacts::CONTROL_PLANE))
+            .map(|action| (((), action.clone().into()), AccessCheckFacts::CONTROL_PLANE))
             .collect();
-        are_allowed_actions(
+        let kind = ObjectKind {
+            name: "server",
+            id: |(): &()| self.server_id().to_string(),
+        };
+        are_allowed_actions_on_objects(
             metadata,
             None,
             ActingPrincipal::for_user(for_user),
-            "server",
+            kind,
             actions,
-            |undecided, principal| {
+            |questions, principal| {
+                let questions: Vec<_> = questions
+                    .into_iter()
+                    .map(|((), question)| question)
+                    .collect();
                 Box::pin(async move {
                     self.are_allowed_server_actions_impl(
                         metadata,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                     )
                     .await
                 })

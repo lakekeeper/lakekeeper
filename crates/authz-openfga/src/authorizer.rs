@@ -226,78 +226,51 @@ impl Authorizer for OpenFGAAuthorizer {
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        roles_with_actions: &[(&Role, Self::RoleAction)],
+        roles_with_actions: &[(&Role, AuthorizerQuestion<Self::RoleAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        // Every authenticated user can read role metadata.
-        // This does not include assignments to the role.
-        // Used for cross-project role get so that we can show role names and not just IDs.
-
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
             |u| u.api_user_or_role().to_openfga(),
         );
 
-        // Separate CanRead actions from others to avoid unnecessary batch checks
-        let mut results = Vec::with_capacity(roles_with_actions.len());
-        let mut batch_items = Vec::new();
-        let mut batch_indices = Vec::new();
-        for (idx, (role, action)) in roles_with_actions.iter().enumerate() {
-            if action.is_answered_without_openfga() {
-                results.push((idx, true));
-            } else {
-                batch_indices.push(idx);
-                batch_items.push(CheckRequestTupleKey {
-                    user: user.clone(),
-                    relation: action.to_string(),
-                    object: role.id.to_openfga(),
-                });
-            }
-        }
+        // Every authenticated user can read role metadata.
+        // This does not include assignments to the role.
+        // Used for cross-project role get so that we can show role names and not just IDs.
+        let roles_asked_about: HashSet<RoleId> = roles_with_actions
+            .iter()
+            .filter(|(_, question)| {
+                matches!(question, AuthorizerQuestion::Action(action)
+                    if !action.is_answered_without_openfga())
+            })
+            .map(|(role, _)| role.id)
+            .collect();
 
-        // Only perform batch check if there are non-CanRead actions
-        if !batch_items.is_empty() {
-            let guard_tuples = if for_user.is_some() {
-                // Collect unique role objects for permission checks
-                let unique_roles: HashSet<_> = roles_with_actions
-                    .iter()
-                    .filter(|(_, action)| !action.is_answered_without_openfga())
-                    .map(|(role, _)| role.id.to_openfga())
-                    .collect();
-
-                unique_roles
-                    .into_iter()
-                    .map(|role_obj| CheckRequestTupleKey {
-                        user: metadata.actor().to_openfga(),
-                        relation: RoleRelation::CanReadAssignments.to_string(),
-                        object: role_obj,
-                    })
-                    .collect()
-            } else {
-                vec![]
-            };
-
-            let batch_results = self
-                .check_actions_with_permission_guard(&self.client, batch_items, guard_tuples)
-                .await?;
-
-            for (batch_idx, result) in batch_results.iter().enumerate() {
-                results.push((batch_indices[batch_idx], result.allowed));
-            }
-        }
-
-        // Sort by original index and extract boolean values
-        results.sort_by_key(|(idx, _)| *idx);
-        Ok(results
-            .into_iter()
-            .map(|(_, allowed)| AuthorizationDecision::from(allowed))
-            .collect())
+        let items = roles_with_actions
+            .iter()
+            .map(|(role, question)| {
+                let is_checked = match question {
+                    AuthorizerQuestion::InspectPermissions => roles_asked_about.contains(&role.id),
+                    AuthorizerQuestion::Action(action) => !action.is_answered_without_openfga(),
+                };
+                is_checked.then(|| {
+                    check_item(
+                        metadata,
+                        &user,
+                        question,
+                        &RoleRelation::CanReadAssignments,
+                        role.id.to_openfga(),
+                    )
+                })
+            })
+            .collect();
+        self.check_or_allow(items).await
     }
 
     async fn are_allowed_tag_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        tags_with_actions: &[(&TagDefinition, Self::TagAction)],
+        tags_with_actions: &[(&TagDefinition, AuthorizerQuestion<Self::TagAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
@@ -306,33 +279,18 @@ impl Authorizer for OpenFGAAuthorizer {
 
         let items: Vec<_> = tags_with_actions
             .iter()
-            .map(|(tag, action)| CheckRequestTupleKey {
-                user: user.clone(),
-                relation: action.to_string(),
-                object: tag.tag_definition_id.to_openfga(),
+            .map(|(tag, question)| {
+                check_item(
+                    metadata,
+                    &user,
+                    question,
+                    &TagRelation::CanReadAssignments,
+                    tag.tag_definition_id.to_openfga(),
+                )
             })
             .collect();
 
-        let guard_tuples = if for_user.is_some() {
-            // Collect unique tag objects for permission checks
-            let unique_tags: HashSet<_> = tags_with_actions
-                .iter()
-                .map(|(tag, _)| tag.tag_definition_id.to_openfga())
-                .collect();
-
-            unique_tags
-                .into_iter()
-                .map(|tag_obj| CheckRequestTupleKey {
-                    user: metadata.actor().to_openfga(),
-                    relation: TagRelation::CanReadAssignments.to_string(),
-                    object: tag_obj,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, vec![])
             .await
     }
 
@@ -340,142 +298,97 @@ impl Authorizer for OpenFGAAuthorizer {
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        users_with_actions: &[(&UserId, Self::UserAction)],
+        users_with_actions: &[(&UserId, AuthorizerQuestion<Self::UserAction>)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        let actor_principal = match metadata.actor() {
-            Actor::Role {
-                principal,
-                assumed_role: _,
-            }
-            | Actor::Principal(principal) => Some(principal),
-            Actor::Anonymous => None,
+        // The principal the actions are decided for: `for_user`, or the actor.
+        let subject = for_user.map_or_else(
+            || metadata.actor().to_openfga(),
+            |u| u.api_user_or_role().to_openfga(),
+        );
+        let subject_user = match for_user {
+            Some(UserOrRole::User(user)) => Some(user),
+            Some(UserOrRole::Role(_)) => None,
+            None => match metadata.actor() {
+                Actor::Role {
+                    principal,
+                    assumed_role: _,
+                }
+                | Actor::Principal(principal) => Some(principal),
+                Actor::Anonymous => None,
+            },
         };
 
-        let mut results = Vec::with_capacity(users_with_actions.len());
-        let mut batch_indices = Vec::new();
+        // The relation on the server that decides `action` on `user_id`. `None` if the action
+        // is always allowed:
+        // 1. The subject can perform all actions on themselves.
+        // 2. Every authenticated user can read user metadata given the user id.
+        let relation_on_server = |user_id: &UserId, action: CatalogUserAction| match action {
+            _ if subject_user == Some(user_id) => None,
+            CatalogUserAction::Read => None,
+            CatalogUserAction::Update => Some(ServerRelation::CanUpdateUsers),
+            CatalogUserAction::Delete => Some(ServerRelation::CanDeleteUsers),
+            // List the roles assigned to this user: the subject must be allowed to know
+            // about users.
+            CatalogUserAction::ReadRoleAssignments => Some(ServerRelation::CanListUsers),
+        };
+        let users_asked_about: HashSet<&UserId> = users_with_actions
+            .iter()
+            .filter(|(user_id, question)| {
+                matches!(question, AuthorizerQuestion::Action(action)
+                    if relation_on_server(user_id, *action).is_some())
+            })
+            .map(|(user_id, _)| *user_id)
+            .collect();
 
-        for (idx, (user_id, action)) in users_with_actions.iter().enumerate() {
-            // 1. The inspected subject can perform all actions on themselves. The
-            //    subject is `for_user` when inspecting another principal's access,
-            //    or the actor otherwise.
-            // 2. Every authenticated user can read user metadata given the user id
-            let is_same_user = match for_user {
-                None => actor_principal == Some(*user_id),
-                Some(UserOrRole::User(subject)) => subject == *user_id,
-                Some(UserOrRole::Role(_)) => false,
-            };
-            if is_same_user || *action == CatalogUserAction::Read {
-                results.push((idx, true));
-            } else {
-                batch_indices.push((idx, *action));
-            }
-        }
-
-        if !batch_indices.is_empty() {
-            let server_id = self.openfga_server().clone();
-            let actor_openfga = metadata.actor().to_openfga();
-            let user = for_user.map_or_else(
-                || actor_openfga.clone(),
-                |u| u.api_user_or_role().to_openfga(),
-            );
-
-            let batch_results = Self::batch_check(
-                &self.client,
-                vec![
-                    CheckRequestTupleKey {
-                        user: actor_openfga.clone(),
-                        relation: ServerRelation::CanListUsers.to_string(),
-                        object: server_id.clone(),
-                    },
-                    CheckRequestTupleKey {
-                        user: user.clone(),
-                        relation: ServerRelation::CanUpdateUsers.to_string(),
-                        object: server_id.clone(),
-                    },
-                    CheckRequestTupleKey {
-                        user: user.clone(),
-                        relation: ServerRelation::CanDeleteUsers.to_string(),
-                        object: server_id.clone(),
-                    },
-                    // The inspected subject's own `CanListUsers` — distinct from
-                    // the actor's (`batch_results[0]`). `ReadRoleAssignments`
-                    // reflects whether *the subject* may know about users, not the
-                    // caller. When `for_user` is None, `user` is the actor, so this
-                    // coincides with `batch_results[0]`.
-                    CheckRequestTupleKey {
-                        user,
-                        relation: ServerRelation::CanListUsers.to_string(),
-                        object: server_id.clone(),
-                    },
-                ],
-            )
-            .await?;
-
-            // `batch_results[0]` is the *actor's* permission to know about users —
-            // it gates whether the caller may inspect another principal's access.
-            let actor_can_inspect = batch_results[0];
-            let can_update = batch_results[1];
-            let can_delete = batch_results[2];
-            let subject_can_list_users = batch_results[3];
-
-            if for_user.is_some() && !actor_can_inspect {
-                return Err(CannotInspectPermissions::new(&server_id).into());
-            }
-
-            for (idx, action) in batch_indices {
-                let allowed = match action {
-                    CatalogUserAction::Read => true,
-                    CatalogUserAction::Update => can_update,
-                    CatalogUserAction::Delete => can_delete,
-                    // List the roles assigned to this user: gated on whether the
-                    // inspected subject may know about users (`CanListUsers`). A
-                    // subject reading their own assignments is already
-                    // short-circuited above via `is_same_user`.
-                    CatalogUserAction::ReadRoleAssignments => subject_can_list_users,
-                };
-                results.push((idx, allowed));
-            }
-        }
-
-        results.sort_by_key(|(idx, _)| *idx);
-        Ok(results
-            .into_iter()
-            .map(|(_, allowed)| AuthorizationDecision::from(allowed))
-            .collect())
+        let items = users_with_actions
+            .iter()
+            .map(|(user_id, question)| {
+                let question = match question {
+                    AuthorizerQuestion::InspectPermissions => users_asked_about
+                        .contains(user_id)
+                        .then_some(AuthorizerQuestion::InspectPermissions),
+                    AuthorizerQuestion::Action(action) => {
+                        relation_on_server(user_id, *action).map(AuthorizerQuestion::Action)
+                    }
+                }?;
+                Some(check_item(
+                    metadata,
+                    &subject,
+                    &question,
+                    &ServerRelation::CanListUsers,
+                    self.openfga_server(),
+                ))
+            })
+            .collect();
+        self.check_or_allow(items).await
     }
 
     async fn are_allowed_server_actions_impl(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        actions: &[Self::ServerAction],
+        actions: &[AuthorizerQuestion<Self::ServerAction>],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
             |u| u.api_user_or_role().to_openfga(),
         );
-        let object = self.openfga_server().clone();
+        let server = self.openfga_server();
 
         let items: Vec<_> = actions
             .iter()
-            .map(|a| CheckRequestTupleKey {
-                user: user.clone(),
-                relation: a.to_string(),
-                object: object.clone(),
+            .map(|question| {
+                check_item(
+                    metadata,
+                    &user,
+                    question,
+                    &ServerRelation::CanReadAssignments,
+                    server.clone(),
+                )
             })
             .collect();
 
-        let guard_tuples = if for_user.is_some() {
-            vec![CheckRequestTupleKey {
-                user: metadata.actor().to_openfga(),
-                relation: ServerRelation::CanReadAssignments.to_string(),
-                object: object.clone(),
-            }]
-        } else {
-            vec![]
-        };
-
-        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, vec![])
             .await
     }
 
@@ -483,7 +396,7 @@ impl Authorizer for OpenFGAAuthorizer {
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        projects_with_actions: &[(&ArcProjectId, Self::ProjectAction)],
+        projects_with_actions: &[(&ArcProjectId, AuthorizerQuestion<Self::ProjectAction>)],
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
@@ -492,33 +405,18 @@ impl Authorizer for OpenFGAAuthorizer {
 
         let items: Vec<_> = projects_with_actions
             .iter()
-            .map(|(project, a)| CheckRequestTupleKey {
-                user: user.clone(),
-                relation: a.to_string(),
-                object: project.to_openfga(),
+            .map(|(project, question)| {
+                check_item(
+                    metadata,
+                    &user,
+                    question,
+                    &ProjectRelation::CanReadAssignments,
+                    project.to_openfga(),
+                )
             })
             .collect();
 
-        let guard_tuples = if for_user.is_some() {
-            // Collect unique project objects for permission checks
-            let unique_projects: HashSet<_> = projects_with_actions
-                .iter()
-                .map(|(project, _)| project.to_openfga())
-                .collect();
-
-            unique_projects
-                .into_iter()
-                .map(|project_obj| CheckRequestTupleKey {
-                    user: metadata.actor().to_openfga(),
-                    relation: ProjectRelation::CanReadAssignments.to_string(),
-                    object: project_obj,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-
-        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, vec![])
             .await
     }
 
@@ -1455,6 +1353,23 @@ impl OpenFGAAuthorizer {
             .map(AuthorizationDecision::from)
             .collect())
     }
+
+    /// The answer to each check of `items`, in order, in one batch check. An item without a
+    /// check is allowed without asking `OpenFGA`.
+    async fn check_or_allow(
+        &self,
+        items: Vec<Option<CheckRequestTupleKey>>,
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        let is_checked: Vec<bool> = items.iter().map(Option::is_some).collect();
+        let checks = items.into_iter().flatten().collect();
+        let mut answers = Self::batch_check(&self.client, checks).await?.into_iter();
+        Ok(is_checked
+            .into_iter()
+            .map(|is_checked| !is_checked || answers.next().unwrap_or(false))
+            .map(AuthorizationDecision::from)
+            .collect())
+    }
+
     /// A convenience wrapper around `batch_check` of `client`.
     async fn batch_check(
         client: &BasicOpenFgaClient,
@@ -1827,7 +1742,8 @@ pub(crate) mod tests {
         use http::StatusCode;
         use lakekeeper::{
             service::{
-                GenericTabularInfo, TableInfo, ViewInfo, authz::AuthZProjectOps,
+                GenericTabularInfo, TableInfo, ViewInfo,
+                authz::{AuthZProjectOps, AuthZRoleOps, AuthZUserOps, MustUse},
                 events::AuthorizationFailureSource,
             },
             tokio,
@@ -3024,8 +2940,14 @@ pub(crate) mod tests {
                     &metadata,
                     None,
                     &[
-                        (&project_id, ProjectRelation::CanCreateWarehouse),
-                        (&project_id, ProjectRelation::CanListWarehouses),
+                        (
+                            &project_id,
+                            AuthorizerQuestion::Action(ProjectRelation::CanCreateWarehouse),
+                        ),
+                        (
+                            &project_id,
+                            AuthorizerQuestion::Action(ProjectRelation::CanListWarehouses),
+                        ),
                     ],
                 )
                 .await
@@ -3052,8 +2974,14 @@ pub(crate) mod tests {
                     &metadata,
                     None,
                     &[
-                        (&project_id, ProjectRelation::CanCreateWarehouse),
-                        (&project_id, ProjectRelation::CanListWarehouses),
+                        (
+                            &project_id,
+                            AuthorizerQuestion::Action(ProjectRelation::CanCreateWarehouse),
+                        ),
+                        (
+                            &project_id,
+                            AuthorizerQuestion::Action(ProjectRelation::CanListWarehouses),
+                        ),
                     ],
                 )
                 .await
@@ -3092,7 +3020,7 @@ pub(crate) mod tests {
             // Admin tries to check target user's permissions without having CanReadAssignments
             // Should fail with CannotInspectPermissions
             let result = authorizer
-                .are_allowed_project_actions_impl(
+                .are_allowed_project_actions_vec(
                     &metadata,
                     Some(&target_user),
                     &[
@@ -3183,13 +3111,14 @@ pub(crate) mod tests {
             // the result reflects the SUBJECT — false. (The old code returned the
             // actor's permission here, which would be `true`.)
             let results = authorizer
-                .are_allowed_user_actions_impl(
+                .are_allowed_user_actions_vec(
                     &metadata,
                     Some(&subject),
                     &[(&target_id, CatalogUserAction::ReadRoleAssignments)],
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_inner();
             assert_eq!(results, vec![false]);
 
             // Grant the subject server Admin (⇒ `CanListUsers`); now the same query
@@ -3208,13 +3137,14 @@ pub(crate) mod tests {
                 .unwrap();
 
             let results = authorizer
-                .are_allowed_user_actions_impl(
+                .are_allowed_user_actions_vec(
                     &metadata,
                     Some(&subject),
                     &[(&target_id, CatalogUserAction::ReadRoleAssignments)],
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_inner();
             assert_eq!(results, vec![true]);
 
             // Self fast-path: inspecting a subject's permission on *itself* is
@@ -3224,14 +3154,132 @@ pub(crate) mod tests {
             let loner_id = UserId::new_unchecked("oidc", "loner");
             let loner = UserOrRole::User(loner_id.clone());
             let results = authorizer
-                .are_allowed_user_actions_impl(
+                .are_allowed_user_actions_vec(
                     &metadata,
                     Some(&loner),
                     &[(&loner_id, CatalogUserAction::ReadRoleAssignments)],
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_inner();
             assert_eq!(results, vec![true]);
+        }
+
+        /// Every caller may know what everybody may do: reading a role or a user, and any action
+        /// on oneself. Another action needs the right, on its own object only.
+        #[tokio::test]
+        async fn test_an_answer_that_is_the_same_for_everybody_needs_no_right_to_inspect() {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let caller_id = UserId::new_unchecked("oidc", "caller");
+            let caller = RequestMetadata::test_user(caller_id.clone());
+            let bob_id = UserId::new_unchecked("oidc", "bob");
+            let bob = UserOrRole::User(bob_id.clone());
+            let carol_id = UserId::new_unchecked("oidc", "carol");
+            let [listed, other] = [Role::new_random(), Role::new_random()];
+            // The caller may list the roles of the project of `listed`, which is the right to
+            // inspect that role.
+            let project_id = ProjectId::from(uuid::Uuid::now_v7());
+            authorizer
+                .write(
+                    Some(vec![
+                        TupleKey {
+                            user: caller_id.to_openfga(),
+                            relation: ProjectRelation::Describe.to_string(),
+                            object: project_id.to_openfga(),
+                            condition: None,
+                        },
+                        TupleKey {
+                            user: project_id.to_openfga(),
+                            relation: RoleRelation::Project.to_string(),
+                            object: listed.id.to_openfga(),
+                            condition: None,
+                        },
+                    ]),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let (read, update) = (RoleRelation::CanReadMetadata, RoleRelation::CanUpdate);
+            // (questions about bob, the answer; `None` for a refusal)
+            for (actions, expected) in [
+                (vec![(&other, read)], Some(vec![true])),
+                (
+                    vec![(&listed, update), (&other, read)],
+                    Some(vec![false, true]),
+                ),
+                (vec![(&listed, update), (&other, update)], None),
+                (vec![(&other, read), (&other, update)], None),
+            ] {
+                let answer = authorizer
+                    .are_allowed_role_actions_vec(&caller, Some(&bob), &actions)
+                    .await;
+                assert_answer(answer, expected);
+            }
+
+            let (read, update) = (CatalogUserAction::Read, CatalogUserAction::Update);
+            for (actions, expected) in [
+                (
+                    vec![(&bob_id, update), (&carol_id, read)],
+                    Some(vec![true, true]),
+                ),
+                (vec![(&bob_id, update), (&carol_id, update)], None),
+                (vec![(&carol_id, read), (&carol_id, update)], None),
+            ] {
+                let answer = authorizer
+                    .are_allowed_user_actions_vec(&caller, Some(&bob), &actions)
+                    .await;
+                assert_answer(answer, expected);
+            }
+        }
+
+        /// The right on one project does not answer for another project of the same call.
+        #[tokio::test]
+        async fn test_actions_on_two_projects_need_the_right_to_inspect_on_both() {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let caller_id = UserId::new_unchecked("oidc", "caller");
+            let caller = RequestMetadata::test_user(caller_id.clone());
+            let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
+            let [with_right, without_right] =
+                [(); 2].map(|()| Arc::new(ProjectId::from(uuid::Uuid::now_v7())));
+            authorizer
+                .write(
+                    Some(vec![TupleKey {
+                        user: caller_id.to_openfga(),
+                        relation: ProjectRelation::SecurityAdmin.to_string(),
+                        object: with_right.to_openfga(),
+                        condition: None,
+                    }]),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let action = ProjectRelation::CanGetMetadata;
+            for (actions, expected) in [
+                (vec![(&with_right, action)], Some(vec![false])),
+                (vec![(&with_right, action), (&without_right, action)], None),
+                (vec![(&without_right, action), (&with_right, action)], None),
+            ] {
+                let answer = authorizer
+                    .are_allowed_project_actions_vec(&caller, Some(&bob), &actions)
+                    .await;
+                assert_answer(answer, expected);
+            }
+        }
+
+        /// Asserts that `answer` allows what `expected` says, or refuses the caller the right to
+        /// inspect permissions if `expected` is `None`.
+        #[track_caller]
+        fn assert_answer(
+            answer: Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError>,
+            expected: Option<Vec<bool>>,
+        ) {
+            match (answer, expected) {
+                (Ok(decisions), Some(expected)) => assert_eq!(decisions.into_allowed(), expected),
+                (Err(IsAllowedActionError::CannotInspectPermissions(_)), None) => {}
+                (answer, expected) => panic!("expected {expected:?}, got {answer:?}"),
+            }
         }
 
         #[tokio::test]

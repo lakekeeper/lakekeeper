@@ -3862,7 +3862,12 @@ mod tests {
 
             let actions = project_ids
                 .iter()
-                .map(|p| (p, AllProjectRelations::CanGetMetadata))
+                .map(|p| {
+                    (
+                        p,
+                        AuthorizerQuestion::Action(AllProjectRelations::CanGetMetadata),
+                    )
+                })
                 .collect::<Vec<_>>();
 
             let results = authorizer

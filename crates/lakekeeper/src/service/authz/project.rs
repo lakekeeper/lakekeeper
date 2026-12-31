@@ -12,7 +12,10 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogProjectAction,
             IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions,
+                are_allowed_actions_on_objects,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -141,18 +144,22 @@ pub trait AuthZProjectOps: Authorizer {
                 )
             })
             .collect();
-        are_allowed_actions(
+        let kind = ObjectKind {
+            name: "project",
+            id: |project_id: &&ArcProjectId| project_id.to_string(),
+        };
+        are_allowed_actions_on_objects(
             metadata,
             None,
             ActingPrincipal::for_user(for_user),
-            "project",
+            kind,
             actions,
-            |undecided, principal| {
+            |questions, principal| {
                 Box::pin(async move {
                     self.are_allowed_project_actions_impl(
                         metadata,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                     )
                     .await
                 })

@@ -35,7 +35,9 @@ use crate::{
 pub enum AuthorizerQuestion<A> {
     /// May the caller know what the principal of the call may do on the object? Decided for
     /// the caller. If the answer is no, Lakekeeper refuses the request and reads no answer to
-    /// an [`AuthorizerQuestion::Action`] of the call.
+    /// an [`AuthorizerQuestion::Action`] of the call. An authorizer that answers all the
+    /// actions on the object without looking at the caller's or the principal's rights may
+    /// answer yes to every caller: its answers disclose nothing.
     InspectPermissions,
     /// May the principal of the call take this action on the object?
     Action(A),
