@@ -45,8 +45,9 @@ pub enum FindingDetails {
     },
     /// The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
     /// `equality-deletes`. At least one data file of the current snapshot has several
-    /// equality-delete files that apply to it. A reader must apply all of them when it reads the
-    /// data file, which makes reads slower.
+    /// equality-delete files that apply to it, which makes reads of the data file slower. Some
+    /// readers skip files whose column bounds show that they delete no row of the data file. These
+    /// files are counted too.
     EqualityDeletes {
         evidence: EqualityDeletesEvidence,
         thresholds: EqualityDeletesThresholds,
