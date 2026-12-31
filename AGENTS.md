@@ -67,6 +67,9 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 - All crate versions use `version.workspace = true`.
 - Minimize new dependencies — justify additions.
 - Describe current behavior in comments: no "rather than", "instead of", "no longer", "previously", and no plan or task labels. Version changelogs are exempt — stating the delta is their purpose.
+- Keep comments and docs short. Fix unclear text by rewriting or cutting it; make it longer only for a rule the reader acts on.
+- Say each fact in one place and point to it from the others.
+- API doc comments may name Lakekeeper's own actions, the values of the check API, but never an authorizer's actions or relations: the authorizer is pluggable, so the API reader cannot know them.
 
 ## Docs
 

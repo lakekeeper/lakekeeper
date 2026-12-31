@@ -4,8 +4,8 @@ description: "Policy-as-code authorization for Lakekeeper Plus with Cedar: decla
 
 # Authorization with Cedar { #authorization-with-cedar .lkp }
 
-!!! important "Using the Correct Cedar Schema Version"
-    Always use the Cedar schema version that exactly matches your Lakekeeper deployment when developing policies. Schema mismatches can cause policy validation failures or unexpected authorization behavior. Download the schema from the Lakekeeper UI (Lakekeeper Plus 0.11.2+) or retrieve it via the `/management/v1/permissions/cedar/schema` endpoint.
+!!! important "The Cedar Schema Across Upgrades"
+    Lakekeeper keeps the names in the schema stable, so the policies you have written keep working when you upgrade. When a release has to change what an existing policy allows, its release notes say so. Download the schema from the Lakekeeper UI (Lakekeeper Plus 0.11.2+) or retrieve it via the `/management/v1/permissions/cedar/schema` endpoint.
 
 <a href="../api/lakekeeper.cedarschema" download class="md-button md-button--primary">
   :material-download: Download Cedar Schema
@@ -38,6 +38,8 @@ To evaluate authorization requests, Cedar requires the following information:
 1. **Entities**: Application data Cedar uses to make authorization decisions, such as tables (including name, ID, warehouse, namespace, properties, etc.). Lakekeeper automatically provides all required entities (Tables, Generic Tables, Namespaces, Warehouses, etc.) for each decision. The user's roles are included too: roles from the token (when `LAKEKEEPER__OPENID_ROLES_CLAIM` is configured), from configured role providers such as LDAP, and [roles managed in Lakekeeper](#roles-managed-in-lakekeeper). You can also provide users and roles yourself—see [External Entity Management](#external-entity-management).
 1. **Context**: Transient request-specific data related to an action. For example, the `table_properties_updates` field is available when checking `Lakekeeper::Action::"CommitTable"`. Context is handled internally by Lakekeeper and requires no configuration.
 1. **Schema**: Defines entity types recognized by the application. Lakekeeper uses a built-in schema (downloadable above) that can be customized via `LAKEKEEPER__CEDAR__SCHEMA_*` environment variables. We recommend schema customization only for advanced use cases.
+
+A policy can fail on a single request, for example when it reads an attribute that the object does not have. A `permit` that fails grants nothing, and a `forbid` that fails denies the request. The server log names the policy, so that you can correct it, usually with a `has` check around the attribute it reads.
 
 Most deployments only need to configure `LAKEKEEPER__CEDAR__POLICY_SOURCES__*` and optionally `LAKEKEEPER__OPENID_ROLES_CLAIM` if role information is available in user tokens.
 
@@ -280,9 +282,11 @@ A grant on an object reaches everything beneath it: server, project, warehouse, 
 | `select` | Server down to table, view, generic table | Yes | `TableSelectActions`, `ViewSelectActions`, `GenericTableSelectActions`: read data and metadata. |
 | `write` | Server down to table, view, generic table | Yes | `TableWriteActions`, `ViewWriteActions`, `GenericTableWriteActions`: read and write data, and commit any change, such as a table's schema, partitioning and properties, expiring snapshots, or a view's definition. |
 | `create` | Server, project, warehouse, namespace | Yes | Part of `<Level>CreateActions`: create warehouses, namespaces, tables, views and generic tables inside the object, and see the object and the warehouses and namespaces inside it. It does not show the tables, views and generic tables inside, including the ones the holder creates, the tasks or the endpoint statistics; grant `describe` too where users need these. It also gives no storage credentials for the tables the holder creates; grant `select` or `write` for those. |
-| `manage` | Every level | Yes | `<Level>ManageActions`: full control of the object, including deleting it, and everything the weaker privileges allow. It does not attach or remove tags; that needs `manage_tags`. On a tag, full control of that tag. |
+| `manage` | Every level | Yes | `<Level>ManageActions`: full control of the object, including deleting it, and everything the weaker privileges allow. Attaching or removing tags needs `manage_tags`; on a warehouse, `manage` can restore tables from a backup together with their column tags. On a tag, full control of that tag. |
 | `manage_tags` | Server down to table, view, generic table | Yes | `Manage<Level>Tags` and `<Level>DescribeActions` on warehouses, namespaces, tables (column tags too), views and generic tables. No data access. |
 | `apply` | Tag | No | `TagApplyActions`: attach the tag, with any of its values, and remove it, and read the tag. |
+| `restore_in_place` | Server down to table | Yes | Restore tables in place from their own backups, and see them. A restore can attach tags from the backup to the columns it brings back. Also needs `write`: the commit a restore makes is checked as a write. |
+| `manage_backup_storage` | Server, project, warehouse | Yes | See a warehouse and its backup configuration, and replace the credential of its backup storage. Choosing where backups are stored also needs `manage` on the warehouse or above it. |
 | `read_grants` | Every level | Yes | `Read<Level>Grants`: see who holds which privilege on the object. On a project, warehouse or namespace also the subtree listing. |
 | `pass_grants` | Every level | No | Grant others a privilege the holder holds on the object, and `Read<Level>Grants` on it. |
 | `manage_grants` | Every level | Yes | `<Level>GrantActions`: grant and revoke any privilege on the object without holding it, see who holds which privilege on it, and check what another user or role may do there. On a warehouse or namespace also the subtree listing and the subtree revoke. On a project also the subtree listing and the project's roles. |
@@ -312,15 +316,18 @@ Notes:
 
 #### Upgrading from Lakekeeper Plus 0.15
 
-- **Hidden namespaces, warehouses and projects**: A grant now shows the path to its object, also where a `forbid` blocks the actions on the tables inside. If such a `forbid` hides a namespace, add `NamespaceActions` to it before you upgrade. For a warehouse, also add `WarehouseActions`; for a project, also `ProjectActions`.
-- **Your own schema file**: If you set `LAKEKEEPER__CEDAR__SCHEMA_FILE`, copy the `principal_has_privilege_below` context field from the built-in schema into your file and deploy it together with the image. Plus 0.16 does not start without it.
+- **Hidden namespaces, warehouses and projects**: A user with a grant on a table, view or namespace now also sees the namespaces, the warehouse and the project above it, see [Navigation from grants](#navigation-from-grants). A `forbid` that denies the tables in a namespace does not hide the namespace any more. If you use such a `forbid` to hide a namespace, add `NamespaceActions` to its actions before you upgrade. To hide a warehouse, also add `WarehouseActions`; to hide a project, also `ProjectActions`.
+- **Your own schema file**: If you replaced the built-in schema with `LAKEKEEPER__CEDAR__SCHEMA_FILE`, take the 0.16 schema, make your changes in it again and deploy that file together with the new image. Plus 0.16 does not start with a file made from the 0.15 schema.
 - **Database migration**: Permission checks wait until the migration has finished. It takes about 4 seconds for every 100,000 grants.
-- **During the upgrade**: Until every replica runs Plus 0.16, store no project or warehouse policy that reads `context.principal_has_privilege_below`.
-- **Switched predefined policies**: In a project or warehouse that switched any predefined policy before the upgrade, the new navigate policies start out off. To use them there, switch them on after every replica runs Plus 0.16.
+- **During the upgrade**: While 0.15 and 0.16 replicas run side by side, save no project or warehouse policy that uses something new in 0.16, such as `context.principal_has_privilege_below` or the privileges `restore_in_place` and `manage_backup_storage`. A 0.15 replica cannot validate such a policy and can deny every request in its project or warehouse.
+- **New predefined policies**: In a project or warehouse where you have switched a predefined policy on or off, the predefined policies that are new in 0.16 are off after the upgrade. This includes the policies for [navigation from grants](#navigation-from-grants). Switch them on once every replica runs Plus 0.16.
+- **Policies that fail on a request**: A `forbid` that [fails on a request](#how-it-works) now denies that request; Plus 0.15 skipped the policy. Before you upgrade, search the server log for "Error during Cedar authorization evaluation". Each line names a policy by its id, which the policy list shows. Correct these policies first.
 
 ### Navigation from grants
 
-A user with `describe`, `select`, `write`, `create`, `manage` or `manage_tags` on a warehouse, namespace, table, view or generic table can connect to the warehouse and browse to the object. They see the project, the warehouse and the namespaces on the path, not the other objects next to them. `select` and `write` on a project, warehouse or namespace also show it and what is in it. Navigation gives no access to data.
+A user with a grant on a table, view, generic table, namespace or warehouse can find their way to it. They see the project, the warehouse and the namespaces above the object, and they can connect to the warehouse. They do not see the other objects next to it. This holds for grants that the user holds directly or through a role. Navigation gives no access to data.
+
+These grants do not do this: `read_grants`, `pass_grants`, `manage_grants`, `read_policies`, `manage_policies` and `manage_backup_storage`. Neither does a grant on a soft-deleted table, view or generic table. `select` and `write` on a project, warehouse or namespace also show that object and everything inside it.
 
 Three predefined policies decide this: `predefined-grants-project-navigate`, `predefined-grants-warehouse-navigate` and `predefined-grants-namespace-navigate`. They allow these actions:
 
@@ -328,9 +335,9 @@ Three predefined policies decide this: `predefined-grants-project-navigate`, `pr
 - On a warehouse: `UseWarehouse`, `ListNamespacesInWarehouse`, `GetWarehouseMetadata`, `GetConfig`, `IncludeWarehouseInList`
 - On a namespace: `GetNamespaceMetadata`, `IncludeNamespaceInList`, `ListTables`, `ListViews`, `ListGenericTables`, `ListNamespacesInNamespace`
 
-To turn navigation from grants off in a project or warehouse, switch these policies off there. A grant shows the path even where a `forbid` blocks what the grant allows. To hide a namespace, warehouse or project, forbid `NamespaceActions`, `WarehouseActions` or `ProjectActions` on it.
+To turn navigation from grants off in a project or warehouse, switch these policies off there. The user sees these containers even where a `forbid` denies them the object itself. To hide a namespace, warehouse or project, forbid `NamespaceActions`, `WarehouseActions` or `ProjectActions` on it.
 
-Custom policies can read the same fact as `context.principal_has_privilege_below`: it is `true` when the user or one of their roles holds `describe`, `select`, `write`, `create`, `manage` or `manage_tags` on an object below the project, warehouse or namespace. Only the actions listed above carry it.
+Your own policies can use this too: `context.principal_has_privilege_below` is `true` on a project, warehouse or namespace when the user holds such a grant on an object below it. It is available only in policies on the actions listed above.
 
 ### Roles and the project
 
@@ -749,16 +756,27 @@ The following examples demonstrate common Cedar policy patterns. Unless otherwis
     ```cedar
     permit (
         principal == Lakekeeper::User::"oidc~<user-id>",
+        action in [
+            Lakekeeper::Action::"UseWarehouse",
+            Lakekeeper::Action::"GetConfig",
+            Lakekeeper::Action::"GetWarehouseMetadata",
+            Lakekeeper::Action::"ListNamespacesInWarehouse",
+            Lakekeeper::Action::"IncludeWarehouseInList"
+        ],
+        resource is Lakekeeper::Warehouse
+    ) when { resource.name == "dev" };
+
+    permit (
+        principal == Lakekeeper::User::"oidc~<user-id>",
         action in
             [Lakekeeper::Action::"NamespaceManageActions",
             Lakekeeper::Action::"TableManageActions",
             Lakekeeper::Action::"ViewManageActions"],
         resource
     ) when {
-        ( resource is Lakekeeper::Warehouse && resource.name == "dev" ) ||
-        ( resource is Lakekeeper::Namespace && resource.warehouse.name == "dev" && resource.name == "finance.revenue" ) ||
-        ( resource is Lakekeeper::Table && resource.warehouse.name == "dev" && resource.namespace.name like "finance.revenue*" ) || // Include sub-namespaces via wildcard
-        ( resource is Lakekeeper::View && resource.warehouse.name == "dev" && resource.namespace.name like "finance.revenue*" )
+        ( resource is Lakekeeper::Namespace && resource.warehouse.name == "dev" && ( resource.name == "finance.revenue" || resource.name like "finance.revenue.*" ) ) ||
+        ( resource is Lakekeeper::Table && resource.warehouse.name == "dev" && ( resource.namespace.name == "finance.revenue" || resource.namespace.name like "finance.revenue.*" ) ) ||
+        ( resource is Lakekeeper::View && resource.warehouse.name == "dev" && ( resource.namespace.name == "finance.revenue" || resource.namespace.name like "finance.revenue.*" ) )
     };
     ```
 
@@ -1235,7 +1253,17 @@ This ensures that authorization policies are always valid before serving request
 
 If you replace the built-in schema with `LAKEKEEPER__CEDAR__SCHEMA_FILE`, merge each release's schema changes into your file before you upgrade. Lakekeeper does not start if your file lacks a privilege, an attribute or a context field that the release sends.
 
-During a rolling upgrade, store no project or warehouse policy that uses something new in the schema until every replica runs the new version. An older version cannot validate such a policy and denies every request in its project or warehouse. Remove such policies before you downgrade.
+During a rolling upgrade, store no project or warehouse policy that uses something new in the schema until every replica runs the new version. An older replica cannot validate such a policy. Plus 0.15 and older can then deny every request in the policy's project or warehouse; newer versions treat the policy as stale, see below. Remove such policies before you downgrade.
+
+**Stored policies after an upgrade:**
+
+A new release can change the Cedar schema. A policy that you stored earlier may then fail validation. The release notes name the changes that can cause this. Lakekeeper calls such a policy stale.
+
+A stale policy stays active, and the other policies of the project or warehouse are not affected. If it fails on a request, a `permit` grants nothing and a `forbid` denies the request, as for [every policy that fails](#how-it-works).
+
+You find stale policies in the policy list of the project or warehouse: each one has a `stale` field with the reason. The server also logs a warning, and `lakekeeper_cedar_stale_policies_total` counts them.
+
+To fix a stale policy, correct it and save it. The same request may contain your other policies unchanged, stale ones too.
 
 **Refresh Behavior:**
 Configure automatic policy refresh using `LAKEKEEPER__CEDAR__REFRESH_INTERVAL_SECS` (default: 5 seconds):
@@ -1320,6 +1348,8 @@ A policy can name a group in place of every action in it. Each level has a ladde
 | Role | `RoleActions` only |
 
 A wider step contains the narrower ones: a permit on `ProjectManageActions` also allows every create and describe action on the project. Permit the narrowest group that covers what you mean. A `forbid` works the same way.
+
+A group can gain actions in a later release. To cover only the actions a group holds today, list them by name in your policy. The release notes tell you when an action leaves a group.
 
 `<Level>Actions` holds `<Level>ManageActions` and the level's tag action: `ManageWarehouseTags`, `ManageNamespaceTags`, `ManageTableTags`, `ManageViewTags` and `ManageGenericTableTags` on their objects, and `CreateTag` on a project. Tags can decide access, so no group below `<Level>Actions` holds these actions. On the server and on a tag, `<Level>Actions` holds the same as `<Level>ManageActions`.
 
@@ -1420,6 +1450,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `RenameWarehouse` | `rename` | `WarehouseManageActions` | Change the warehouse's name |
 | `ModifySoftDeletion` | `modify_soft_deletion` | `WarehouseManageActions` | Configure soft-deletion settings, and [skip soft deletion](./concepts.md#skipping-soft-deletion) |
 | `RegisterTable` | `register_table` | `WarehouseManageActions` | Register a table from an existing metadata file, or create a generic table on a location that already holds files. Asked together with `CreateTable` or `CreateGenericTableInNamespace` on the namespace |
+| `RegisterView` | `register_view` | `WarehouseManageActions` | Register a view from an existing view metadata file. Asked together with `CreateView` on the namespace |
 | `ModifyTaskQueueConfig` | `modify_task_queue_config` | `WarehouseManageActions` | Update task queue configuration |
 | `ControlAllTasks` | `control_all_tasks` | `WarehouseManageActions` | Manage all background tasks |
 | `SetWarehouseProtection` | `set_protection` | `WarehouseManageActions` | Enable or disable deletion protection |
@@ -1547,7 +1578,7 @@ These actions read and write Cedar policies. Name `CedarPolicyActions` (every le
 | `ListServerCedarPolicySources` | `list_cedar_policy_sources` | `ServerCedarPolicyActions`, `CedarPolicyReadActions` | List the server's policy sources |
 | `ListServerCedarEntitySources` | `list_cedar_entity_sources` | `ServerCedarPolicyActions`, `CedarPolicyReadActions` | List the server's entity sources |
 | `ListCedarPoliciesFromServerSources` | `list_cedar_policies_from_server_sources` | `ServerCedarPolicyActions`, `CedarPolicyReadActions` | Read the policies the server's sources provide |
-| `EvaluateCedarPolicies` | | `ServerCedarPolicyActions`, `CedarPolicyReadActions` | Try a policy against the engine without saving it. Reserved for a future endpoint |
+| `EvaluateCedarPolicies` | | `ServerCedarPolicyActions` | Test a policy without saving it. Reserved for a future endpoint |
 | `ListProjectCedarPolicies` | `list_cedar_policies` | `ProjectCedarPolicyActions`, `CedarPolicyReadActions` | List the project's policies |
 | `GetProjectCedarPolicy` | `get_cedar_policy` | `ProjectCedarPolicyActions`, `CedarPolicyReadActions` | Read one of the project's policies |
 | `ApplyProjectCedarPolicies` | `apply_cedar_policies` | `ProjectCedarPolicyActions` | Write the project's policies |
