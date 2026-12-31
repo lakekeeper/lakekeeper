@@ -1938,6 +1938,12 @@ async fn test_evaluation_uses_the_warehouse_targets(pool: PgPool) {
         serde_json::json!([{
             "kind": "snapshots-past-retention",
             "severity": "warning",
+            "severity-basis": {
+                "metric": "snapshots-past-retention",
+                "value": 1,
+                "warning": 1,
+                "critical": 5000,
+            },
             "evidence": {
                 "count": 1,
                 "examples": [{"snapshot-id": 1, "timestamp-ms": now}],
@@ -1948,7 +1954,6 @@ async fn test_evaluation_uses_the_warehouse_targets(pool: PgPool) {
                 "max-snapshot-age-ms": 0,
                 "max-ref-age-ms": i64::MAX,
                 "min-snapshots-to-keep": 1,
-                "warning-count": 1,
             },
         }])
     );

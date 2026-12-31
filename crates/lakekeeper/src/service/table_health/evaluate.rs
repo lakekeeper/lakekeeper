@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use futures::{StreamExt, TryStreamExt};
-use iceberg::spec::{
-    DataContentType, ManifestContentType, SnapshotRef, Struct, TableMetadata, TableProperties,
-};
+use iceberg::spec::{DataContentType, SnapshotRef, Struct, TableMetadata, TableProperties};
 use lakekeeper_io::{ErrorKind, LakekeeperStorage, Location};
 use lakekeeper_maintenance_rules::{
     compaction::{Grouping, grouping},
@@ -25,11 +23,12 @@ use lakekeeper_manifest::{
 
 use super::{
     Evaluation, EvaluationOutcome, FailureReason, Finding, Sizes,
+    finding_details::ManifestWithWrongLength,
     findings::{
         CountedTotals, EqualityDeleteFiles, FileSizes, FilesToCompact, FilesToRepartition,
-        LengthMismatch, equality_deletes, files_to_compact, files_to_repartition,
-        inconsistent_snapshot_summary, manifest_fragmentation, manifest_length_mismatch,
-        snapshots_past_retention, table_properties_not_understood,
+        equality_deletes, files_to_compact, files_to_repartition, inconsistent_snapshot_summary,
+        manifest_fragmentation, manifest_length_mismatch, snapshots_past_retention,
+        table_properties_not_understood,
     },
 };
 use crate::server::commit_tables::check_file_below_table_location;
@@ -147,11 +146,11 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     let snapshot_id = snapshot.snapshot_id();
 
     let list = read_manifest_list(snapshot, reader, tracker).await?;
-    let (manifests, mut rewritable, groupings) = manifest_refs(list.value, metadata);
+    let (manifests, mut rewritable, spec_by_manifest_path) = manifest_refs(list.value, metadata);
     if let Some(outcome) = outside_table_location(metadata, manifests.iter().map(|m| &*m.path)) {
         return Ok(outcome);
     }
-    let groupings = std::sync::Arc::new(groupings);
+    let spec_by_manifest_path = std::sync::Arc::new(spec_by_manifest_path);
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
     let target_manifest_bytes =
         table_target_size_bytes(metadata.properties()).unwrap_or(targets.manifest_size_bytes);
@@ -167,12 +166,12 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     let mut reads = std::pin::pin!(reader.visit_manifests(
         manifests,
         tracker.clone(),
-        move |bytes, manifest| manifest_totals(bytes, manifest, &groupings, file_sizes),
+        move |bytes, manifest| manifest_totals(bytes, manifest, &spec_by_manifest_path, file_sizes),
     ));
     while let Some(read) = reads.next().await {
         let (manifest, read) = read?;
         manifest_bytes = manifest_bytes.saturating_add(read.actual_length);
-        length_mismatches.extend(LengthMismatch::of(
+        length_mismatches.extend(ManifestWithWrongLength::of(
             &manifest.path,
             manifest.length,
             read.actual_length,
@@ -275,7 +274,7 @@ fn outside_table_location<'a>(
 fn snapshot_findings(
     metadata: &TableMetadata,
     totals: &ManifestTotals,
-    length_mismatches: Vec<LengthMismatch>,
+    length_mismatches: Vec<ManifestWithWrongLength>,
     small_manifests: Vec<(String, u64)>,
     target_manifest_bytes: u64,
     file_sizes: FileSizes,
@@ -287,7 +286,7 @@ fn snapshot_findings(
             small_manifests,
             target_manifest_bytes,
         ))
-        .chain(equality_deletes(metadata, &totals.equality_deletes))
+        .chain(equality_deletes(&totals.equality_deletes))
         .chain(files_to_repartition(
             &totals.files_to_repartition,
             file_sizes,
@@ -303,21 +302,39 @@ fn target_file_bytes(metadata: &TableMetadata, targets: &TableHealthTargets) -> 
         .unwrap_or(targets.file_size_bytes)
 }
 
-/// The data manifests with the [`Grouping`] of their files and their spec ids.
-type Groupings = HashMap<String, (Grouping, Option<i32>)>;
+/// The partition spec of a manifest.
+#[derive(Debug, Clone, Copy)]
+struct ManifestSpec {
+    id: Option<i32>,
+    /// False if the spec is unknown.
+    is_unpartitioned: bool,
+    /// How compaction groups data files of the spec.
+    grouping: Grouping,
+}
+
+impl ManifestSpec {
+    fn of(metadata: &TableMetadata, id: Option<i32>) -> Self {
+        Self {
+            id,
+            is_unpartitioned: id
+                .and_then(|id| metadata.partition_spec_by_id(id))
+                .is_some_and(|spec| spec.is_unpartitioned()),
+            grouping: grouping(metadata, id),
+        }
+    }
+}
 
 /// The [`ManifestTotals`] of `manifest`, with the candidates for compaction at `file_sizes`.
-/// `groupings` maps the data manifests to the [`Grouping`] of their files and their spec ids.
 fn manifest_totals(
     bytes: &[u8],
     manifest: &ManifestRef,
-    groupings: &Groupings,
+    spec_by_manifest_path: &HashMap<String, ManifestSpec>,
     file_sizes: FileSizes,
 ) -> Result<ManifestTotals, ReadError> {
-    let grouping = groupings.get(&manifest.path).copied();
+    let spec = spec_by_manifest_path.get(&manifest.path).copied();
     let mut totals = ManifestTotals::default();
     visit_manifest_stats(bytes, &manifest.path, |entry| {
-        totals.add(&entry, file_sizes, grouping);
+        totals.add(&entry, file_sizes, spec);
         Ok(())
     })?;
     Ok(totals)
@@ -357,15 +374,19 @@ fn manifest_list_entries(
     Ok(entries)
 }
 
-/// The manifests to read, the paths of those a manifest rewrite considers, and the data manifests
-/// with the [`Grouping`] of their files and their spec ids.
+/// The manifests to read, the paths of those a manifest rewrite considers, and the specs of the
+/// manifests by path.
 fn manifest_refs(
     entries: Vec<ManifestListEntryFull>,
     metadata: &TableMetadata,
-) -> (Vec<ManifestRef>, HashSet<String>, Groupings) {
+) -> (
+    Vec<ManifestRef>,
+    HashSet<String>,
+    HashMap<String, ManifestSpec>,
+) {
     let default_spec_id = metadata.default_partition_spec_id();
     let mut rewritable = HashSet::new();
-    let mut groupings = HashMap::new();
+    let mut spec_by_manifest_path = HashMap::new();
     let manifests = entries
         .into_iter()
         .map(|entry| {
@@ -376,22 +397,17 @@ fn manifest_refs(
             }) {
                 rewritable.insert(entry.manifest_path.clone());
             }
-            if entry.content == ManifestContentType::Data {
-                groupings.insert(
-                    entry.manifest_path.clone(),
-                    (
-                        grouping(metadata, entry.partition_spec_id),
-                        entry.partition_spec_id,
-                    ),
-                );
-            }
+            spec_by_manifest_path.insert(
+                entry.manifest_path.clone(),
+                ManifestSpec::of(metadata, entry.partition_spec_id),
+            );
             ManifestRef {
                 path: entry.manifest_path,
                 length: entry.manifest_length,
             }
         })
         .collect();
-    (manifests, rewritable, groupings)
+    (manifests, rewritable, spec_by_manifest_path)
 }
 
 /// Size of the file at `location` from its storage metadata, without reading it. `None` if the
@@ -443,12 +459,12 @@ struct ManifestTotals {
 
 impl ManifestTotals {
     /// Count `entry`, a candidate for compaction if a data file of a size `file_sizes` selects.
-    /// `grouping` is the [`Grouping`] of the data files of the entry's manifest and its spec id.
+    /// `spec` is that of the entry's manifest.
     fn add(
         &mut self,
         entry: &ManifestEntryStats<'_>,
         file_sizes: FileSizes,
-        grouping: Option<(Grouping, Option<i32>)>,
+        spec: Option<ManifestSpec>,
     ) {
         if !entry.alive {
             return;
@@ -461,19 +477,21 @@ impl ManifestTotals {
         match entry.content {
             DataContentType::Data => {
                 self.data_bytes = self.data_bytes.saturating_add(size);
-                let Some((grouping, spec_id)) = grouping.filter(|_| file_sizes.is_candidate(size))
-                else {
+                let Some(spec) = spec.filter(|_| file_sizes.is_candidate(size)) else {
                     return;
                 };
-                match (grouping, entry.partition) {
-                    (Grouping::Single, _) => self.files_to_compact.add(&Struct::empty(), size),
+                match (spec.grouping, entry.partition) {
+                    (Grouping::Single, _) => {
+                        self.files_to_compact
+                            .add(&Struct::empty(), size, file_sizes);
+                    }
                     (Grouping::ByPartition, Some(partition)) => {
-                        self.files_to_compact.add(partition, size);
+                        self.files_to_compact.add(partition, size, file_sizes);
                     }
                     // Compaction re-partitions a file of the current spec without a partition
                     // value too.
                     (Grouping::ByPartition, None) | (Grouping::Repartition, _) => {
-                        self.files_to_repartition.add(size, spec_id);
+                        self.files_to_repartition.add(size, spec.id, file_sizes);
                     }
                 }
             }
@@ -486,7 +504,12 @@ impl ManifestTotals {
             }
             DataContentType::EqualityDeletes => {
                 self.delete_file_bytes = self.delete_file_bytes.saturating_add(size);
-                self.equality_deletes.add(entry, size);
+                self.equality_deletes.add(
+                    entry,
+                    size,
+                    spec.and_then(|spec| spec.id),
+                    spec.is_some_and(|spec| spec.is_unpartitioned),
+                );
             }
         }
     }
@@ -528,9 +551,13 @@ mod tests {
         },
     };
     use lakekeeper_io::memory::MemoryStorage;
+    use serde_json::json;
 
     use super::*;
-    use crate::service::table_health::{Finding, FindingKind, Severity};
+    use crate::service::table_health::{
+        Finding, FindingDetails, Severity, SeverityBasis, SeverityMetric,
+        finding_details::{EqualityDeletesEvidence, ManifestLengthMismatchEvidence},
+    };
 
     const METADATA_PATH: &str = "memory://t/metadata/v1.metadata.json";
     const LIST_PATH: &str = "memory://t/metadata/snap-1.avro";
@@ -838,15 +865,20 @@ mod tests {
                     live_metadata_bytes: expected_metadata_bytes,
                 },
                 findings: vec![Finding {
-                    kind: FindingKind::EqualityDeletes,
+                    details: FindingDetails::EqualityDeletes {
+                        evidence: EqualityDeletesEvidence {
+                            count: 1,
+                            records: Some(10),
+                            bytes: 200
+                        }
+                    },
                     severity: Severity::Info,
-                    evidence: serde_json::json!({
-                        "count": 1,
-                        "records": 10,
-                        "bytes": 200,
-                        "delete-commits": 1,
-                    }),
-                    thresholds: serde_json::json!({"delete-file-threshold": 3}),
+                    severity_basis: Some(SeverityBasis {
+                        metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
+                        value: 1,
+                        warning: 100,
+                        critical: 1_000
+                    })
                 }],
                 snapshot_id: Some(SNAPSHOT_ID),
                 manifests_read: 2,
@@ -1063,17 +1095,18 @@ mod tests {
                     live_metadata_bytes: expected_metadata_bytes,
                 },
                 findings: vec![Finding {
-                    kind: FindingKind::ManifestLengthMismatch,
+                    details: FindingDetails::ManifestLengthMismatch {
+                        evidence: ManifestLengthMismatchEvidence {
+                            count: 1,
+                            examples: vec![ManifestWithWrongLength {
+                                path: DATA_MANIFEST_PATH.to_string(),
+                                recorded: Some(10),
+                                actual: u64::try_from(manifest_bytes).unwrap()
+                            }]
+                        }
+                    },
                     severity: Severity::Warning,
-                    evidence: serde_json::json!({
-                        "count": 1,
-                        "examples": [{
-                            "path": DATA_MANIFEST_PATH,
-                            "recorded": 10,
-                            "actual": manifest_bytes,
-                        }],
-                    }),
-                    thresholds: serde_json::json!({}),
+                    severity_basis: None
                 }],
                 snapshot_id: Some(SNAPSHOT_ID),
                 manifests_read: 1,
@@ -1117,7 +1150,7 @@ mod tests {
             let bytes = copy(&file_io, &storage, &manifest.manifest_path)
                 .await
                 .len();
-            examples.push(serde_json::json!({"path": manifest.manifest_path, "bytes": bytes}));
+            examples.push(json!({"path": manifest.manifest_path, "bytes": bytes}));
         }
         (storage, examples)
     }
@@ -1168,50 +1201,64 @@ mod tests {
         let table_over_warehouse = at_manifest_target(target_property, 16 * MIB).await;
 
         let findings = |outcome| match outcome {
-            EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+            EvaluationOutcome::Evaluated(evaluation) => json!(evaluation.findings),
             EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
         };
-        let small_files = Finding {
-            kind: FindingKind::FilesToCompact,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
+        let small_files = json!({
+            "kind": "files-to-compact",
+            "severity": "info",
+            "severity-basis": {
+                "metric": "excess-data-files",
+                "value": 4,
+                "warning": 1_000,
+                "critical": 10_000,
+            },
+            "evidence": {
                 "groups": 1,
                 "files": 5,
                 "bytes": 5000,
                 "examples": [{"files": 5, "bytes": 5000}],
-            }),
-            thresholds: serde_json::json!({
+            },
+            "thresholds": {
                 "target-file-size-bytes": 512 * 1024 * 1024,
                 "min-file-size-bytes": 384 * 1024 * 1024,
                 "max-file-size-bytes": 966_367_641,
                 "min-files": 5,
-            }),
-        };
-        let fragmentation = |target: u64| Finding {
-            kind: FindingKind::ManifestFragmentation,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
-                "count": 5,
-                "bytes": bytes,
-                "manifests-after-rewrite": 1,
-                "examples": examples,
-            }),
-            thresholds: serde_json::json!({
-                "target-manifest-size-bytes": target,
-                "min-manifests": 5,
-            }),
+            },
+        });
+        let fragmentation = |target: u64| {
+            json!({
+                "kind": "manifest-fragmentation",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-manifests",
+                    "value": 4,
+                    "warning": 100,
+                    "critical": 5_000,
+                },
+                "evidence": {
+                    "count": 5,
+                    "bytes": bytes,
+                    "manifests-after-rewrite": 1,
+                    "examples": examples,
+                },
+                "thresholds": {
+                    "target-manifest-size-bytes": target,
+                    "min-manifests": 5,
+                },
+            })
         };
         assert_eq!(
             findings(default_target),
-            vec![fragmentation(8 * MIB), small_files.clone()]
+            json!([fragmentation(8 * MIB), small_files])
         );
         assert_eq!(
             findings(large_warehouse_target),
-            vec![fragmentation(16 * MIB), small_files.clone()]
+            json!([fragmentation(16 * MIB), small_files])
         );
-        assert_eq!(findings(table_target), vec![small_files.clone()]);
-        assert_eq!(findings(small_warehouse_target), vec![small_files.clone()]);
-        assert_eq!(findings(table_over_warehouse), vec![small_files]);
+        assert_eq!(findings(table_target), json!([small_files]));
+        assert_eq!(findings(small_warehouse_target), json!([small_files]));
+        assert_eq!(findings(table_over_warehouse), json!([small_files]));
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -1276,31 +1323,37 @@ mod tests {
             .await
             .unwrap();
             match outcome {
-                EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+                EvaluationOutcome::Evaluated(evaluation) => json!(evaluation.findings),
                 EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
             }
         };
-        let small_at_512_mib = vec![Finding {
-            kind: FindingKind::FilesToCompact,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
+        let small_at_512_mib = json!([{
+            "kind": "files-to-compact",
+            "severity": "info",
+            "severity-basis": {
+                "metric": "excess-data-files",
+                "value": 4,
+                "warning": 1_000,
+                "critical": 10_000,
+            },
+            "evidence": {
                 "groups": 1,
                 "files": 6,
                 "bytes": bytes,
                 "examples": [{"files": 6, "bytes": bytes}],
-            }),
-            thresholds: serde_json::json!({
+            },
+            "thresholds": {
                 "target-file-size-bytes": 512 * MIB,
                 "min-file-size-bytes": 384 * MIB,
                 "max-file-size-bytes": 966_367_641,
                 "min-files": 5,
-            }),
-        }];
+            },
+        }]);
 
         assert_eq!(findings(None, 512 * MIB).await, small_at_512_mib);
-        assert_eq!(findings(None, 128 * MIB).await, []);
+        assert_eq!(findings(None, 128 * MIB).await, json!([]));
         assert_eq!(findings(Some(512 * MIB), 128 * MIB).await, small_at_512_mib);
-        assert_eq!(findings(Some(128 * MIB), 512 * MIB).await, []);
+        assert_eq!(findings(Some(128 * MIB), 512 * MIB).await, json!([]));
     }
 
     /// The findings of a table whose current spec 1 partitions by `id`, with data files of
@@ -1344,6 +1397,85 @@ mod tests {
         }
     }
 
+    /// Partition 7 of spec 1 and partition 7 of spec 2 have 2 equality-delete files each. The one of
+    /// the unpartitioned spec 0 applies to both.
+    #[tokio::test]
+    async fn equality_deletes_are_counted_by_spec_and_partition() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        let mut metadata =
+            metadata_with_summary(HashMap::new(), Some(summary([0, 5, 0, 500, 0, 50])));
+        for transform in [Transform::Identity, Transform::Truncate(1)] {
+            let spec = PartitionSpec::builder(schema())
+                .add_partition_field("id", "id_part", transform)
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_unbound();
+            metadata = metadata
+                .into_builder(None)
+                .add_default_partition_spec(spec)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+        }
+        let mut manifests = Vec::new();
+        for (spec_id, partition, files) in [
+            (0, Struct::empty(), 1),
+            (1, Struct::from_iter([Some(Literal::long(7))]), 2),
+            (2, Struct::from_iter([Some(Literal::long(7))]), 2),
+        ] {
+            let path = format!("memory://t/metadata/deletes-{spec_id}.avro");
+            let mut writer = ManifestWriterBuilder::new(
+                file_io.new_output(&path).unwrap(),
+                Some(SNAPSHOT_ID),
+                Arc::new(schema()),
+                PartitionSpec::clone(metadata.partition_spec_by_id(spec_id).unwrap()),
+            )
+            .build_v2_deletes();
+            for i in 0..files {
+                let file = file(
+                    DataContentType::EqualityDeletes,
+                    &format!("memory://t/data/{spec_id}-{i}.parquet"),
+                    100,
+                )
+                .partition(partition.clone())
+                .partition_spec_id(spec_id)
+                .build()
+                .unwrap();
+                writer.add_file(file, 1).unwrap();
+            }
+            manifests.push(writer.write_manifest_file().await.unwrap());
+            copy(&file_io, &storage, &path).await;
+        }
+        manifest_list(&file_io, manifests).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+
+        let EvaluationOutcome::Evaluated(evaluation) =
+            evaluated(&metadata, storage, &ProgressTracker::new())
+                .await
+                .unwrap()
+        else {
+            panic!("evaluation failed");
+        };
+
+        assert_eq!(
+            json!(evaluation.findings),
+            json!([{
+                "kind": "equality-deletes",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "max-equality-delete-files-per-partition",
+                    "value": 3,
+                    "warning": 100,
+                    "critical": 1_000,
+                },
+                "evidence": {"count": 5, "records": 50, "bytes": 500},
+            }])
+        );
+    }
+
     /// Two small files are no rewrite group compaction rewrites: not 5 files, not over the target.
     #[tokio::test]
     async fn a_few_small_files_of_an_earlier_spec_are_no_finding() {
@@ -1359,23 +1491,29 @@ mod tests {
             findings_of_earlier_spec_files(&[300 * MIB, 400 * MIB, 1024 * MIB, 4096 * MIB]).await;
 
         assert_eq!(
-            findings,
-            vec![Finding {
-                kind: FindingKind::FilesToRepartition,
-                severity: Severity::Info,
-                evidence: serde_json::json!({
+            json!(findings),
+            json!([{
+                "kind": "files-to-repartition",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "small-data-files",
+                    "value": 1,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
                     "count": 2,
                     "bytes": 1324 * MIB,
                     "spec-ids": [0],
-                }),
-                thresholds: serde_json::json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 512 * MIB,
                     "min-file-size-bytes": 384 * MIB,
                     "max-file-size-bytes": 966_367_641,
                     "min-files": 5,
                     "max-sorted-file-size-bytes": 3 * 1024 * MIB,
-                }),
-            }]
+                },
+            }])
         );
     }
 
@@ -1444,11 +1582,17 @@ mod tests {
             panic!("evaluation failed: {outcome:?}");
         };
         assert_eq!(
-            evaluation.findings,
-            vec![Finding {
-                kind: FindingKind::FilesToCompact,
-                severity: Severity::Info,
-                evidence: serde_json::json!({
+            json!(evaluation.findings),
+            json!([{
+                "kind": "files-to-compact",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-data-files",
+                    "value": 4,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
                     "groups": 3,
                     "files": 8,
                     "bytes": 1624 * MIB + 5000,
@@ -1457,14 +1601,14 @@ mod tests {
                         {"files": 2, "bytes": 600 * MIB},
                         {"files": 5, "bytes": 5000},
                     ],
-                }),
-                thresholds: serde_json::json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 512 * MIB,
                     "min-file-size-bytes": 384 * MIB,
                     "max-file-size-bytes": 966_367_641,
                     "min-files": 5,
-                }),
-            }]
+                },
+            }])
         );
     }
 
