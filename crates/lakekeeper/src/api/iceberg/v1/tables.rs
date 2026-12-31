@@ -588,7 +588,11 @@ pub fn router<I: TablesService<S>, S: crate::api::ThreadSafe>() -> Router<ApiCon
                  State(api_context): State<ApiContext<S>>,
                  Extension(metadata): Extension<RequestMetadata>,
                  Json(request): Json<CommitTransactionRequest>| {
-                    I::commit_transaction(Some(prefix), request, api_context, metadata)
+                    async {
+                        I::commit_transaction(Some(prefix), request, api_context, metadata)
+                            .await
+                            .map(|()| StatusCode::NO_CONTENT)
+                    }
                 },
             ),
         )
@@ -732,6 +736,128 @@ mod test {
     use serde::de::{IntoDeserializer, value::StrDeserializer};
 
     use super::*;
+
+    /// Implements `TablesService` for a router test. Methods without a supplied body panic.
+    macro_rules! mock_tables_service {
+        (
+            $service:ty,
+            $state:ty
+            $(, load_table = $load_table:expr)?
+            $(, register_table = $register_table:expr)?
+            $(, commit_transaction = $commit_transaction:expr)?
+            $(,)?
+        ) => {
+            #[::async_trait::async_trait]
+            impl super::TablesService<$state> for $service {
+                async fn list_tables(
+                    _parameters: super::super::namespace::NamespaceParameters,
+                    _query: super::ListTablesQuery,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<crate::api::ListTablesResponse> {
+                    panic!("Should not be called");
+                }
+
+                async fn create_table(
+                    _parameters: super::super::namespace::NamespaceParameters,
+                    _request: crate::api::CreateTableRequest,
+                    _data_access: impl Into<super::DataAccessMode> + Send,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<crate::api::LoadTableResult> {
+                    panic!("Should not be called");
+                }
+
+                async fn register_table(
+                    _parameters: super::super::namespace::NamespaceParameters,
+                    _request: crate::api::RegisterTableRequest,
+                    data_access: impl Into<super::DataAccessMode> + Send,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<crate::api::LoadTableResult> {
+                    mock_tables_service!(@register($($register_table)?) data_access)
+                }
+
+                async fn load_table(
+                    _parameters: super::TableParameters,
+                    request: super::LoadTableRequest,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<super::LoadTableResultOrNotModified> {
+                    mock_tables_service!(@body($($load_table)?) request)
+                }
+
+                async fn load_table_credentials(
+                    _parameters: super::TableParameters,
+                    _request: super::LoadTableCredentialsRequest,
+                    _data_access: super::DataAccess,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<iceberg_ext::catalog::rest::LoadCredentialsResponse>
+                {
+                    panic!("Should not be called");
+                }
+
+                async fn commit_table(
+                    _parameters: super::TableParameters,
+                    _request: crate::api::CommitTableRequest,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<crate::api::CommitTableResponse> {
+                    panic!("Should not be called");
+                }
+
+                async fn drop_table(
+                    _parameters: super::TableParameters,
+                    _drop_params: crate::api::iceberg::types::DropParams,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<()> {
+                    panic!("Should not be called");
+                }
+
+                async fn table_exists(
+                    _parameters: super::TableParameters,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<()> {
+                    panic!("Should not be called");
+                }
+
+                async fn rename_table(
+                    _prefix: Option<crate::api::iceberg::types::Prefix>,
+                    _request: crate::api::RenameTableRequest,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<()> {
+                    panic!("Should not be called");
+                }
+
+                async fn commit_transaction(
+                    prefix: Option<crate::api::iceberg::types::Prefix>,
+                    request: crate::api::CommitTransactionRequest,
+                    _state: crate::api::ApiContext<$state>,
+                    _request_metadata: crate::request_metadata::RequestMetadata,
+                ) -> crate::api::Result<()> {
+                    mock_tables_service!(@body($($commit_transaction)?) prefix, request)
+                }
+            }
+        };
+        (@body($closure:expr) $($args:ident),+ $(,)?) => {
+            ($closure)($($args),+)
+        };
+        (@body() $($args:ident),+ $(,)?) => {{
+            let _ = ($($args,)+);
+            panic!("Should not be called")
+        }};
+        (@register($closure:expr) $arg:ident) => {
+            ($closure)($arg.into())
+        };
+        (@register() $arg:ident) => {{
+            let _ = $arg;
+            panic!("Should not be called")
+        }};
+    }
 
     #[test]
     fn test_parse_data_access() {
@@ -909,16 +1035,11 @@ mod test {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn test_load_table_query_snapshots_deserialization() {
-        use async_trait::async_trait;
         use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
         use tower::ServiceExt;
 
-        use crate::{
-            api::{ApiContext, LoadTableResult},
-            request_metadata::RequestMetadata,
-        };
+        use crate::{api::ApiContext, request_metadata::RequestMetadata};
 
         #[derive(Debug, Clone)]
         struct TestService;
@@ -928,43 +1049,10 @@ mod test {
 
         impl crate::api::ThreadSafe for ThisState {}
 
-        #[async_trait]
-        impl super::TablesService<ThisState> for TestService {
-            async fn list_tables(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _query: super::ListTablesQuery,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::ListTablesResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn create_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::CreateTableRequest,
-                _data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
-                panic!("Should not be called");
-            }
-
-            async fn register_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::RegisterTableRequest,
-                _data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
-                panic!("Should not be called");
-            }
-
-            async fn load_table(
-                _parameters: super::TableParameters,
-                request: super::LoadTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResultOrNotModified> {
+        mock_tables_service!(
+            TestService,
+            ThisState,
+            load_table = |request: super::LoadTableRequest| {
                 // Return the snapshots filter in the error message for testing
                 let snapshots_str = match request.filters.snapshots {
                     super::SnapshotsQuery::All => "all",
@@ -978,62 +1066,7 @@ mod test {
                     .build()
                     .into())
             }
-
-            async fn load_table_credentials(
-                _parameters: super::TableParameters,
-                _request: super::LoadTableCredentialsRequest,
-                _data_access: super::DataAccess,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<iceberg_ext::catalog::rest::LoadCredentialsResponse>
-            {
-                panic!("Should not be called");
-            }
-
-            async fn commit_table(
-                _parameters: super::TableParameters,
-                _request: crate::api::CommitTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::CommitTableResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn drop_table(
-                _parameters: super::TableParameters,
-                _drop_params: crate::api::iceberg::types::DropParams,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn table_exists(
-                _parameters: super::TableParameters,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn rename_table(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::RenameTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn commit_transaction(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::CommitTransactionRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-        }
+        );
 
         let api_context = ApiContext {
             v1_state: ThisState,
@@ -1098,16 +1131,11 @@ mod test {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn test_referenced_by_deserialization() {
-        use async_trait::async_trait;
         use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
         use tower::ServiceExt;
 
-        use crate::{
-            api::{ApiContext, LoadTableResult},
-            request_metadata::RequestMetadata,
-        };
+        use crate::{api::ApiContext, request_metadata::RequestMetadata};
 
         #[derive(Debug, Clone)]
         struct TestService;
@@ -1117,43 +1145,10 @@ mod test {
 
         impl crate::api::ThreadSafe for ThisState {}
 
-        #[async_trait]
-        impl super::TablesService<ThisState> for TestService {
-            async fn list_tables(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _query: super::ListTablesQuery,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::ListTablesResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn create_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::CreateTableRequest,
-                _data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
-                panic!("Should not be called");
-            }
-
-            async fn register_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::RegisterTableRequest,
-                _data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
-                panic!("Should not be called");
-            }
-
-            async fn load_table(
-                _parameters: super::TableParameters,
-                request: super::LoadTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResultOrNotModified> {
+        mock_tables_service!(
+            TestService,
+            ThisState,
+            load_table = |request: super::LoadTableRequest| {
                 let referencing_view_str = serde_json::to_string(&request.referenced_by).unwrap();
 
                 Err(ErrorModel::builder()
@@ -1163,62 +1158,7 @@ mod test {
                     .build()
                     .into())
             }
-
-            async fn load_table_credentials(
-                _parameters: super::TableParameters,
-                _request: super::LoadTableCredentialsRequest,
-                _data_access: super::DataAccess,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<iceberg_ext::catalog::rest::LoadCredentialsResponse>
-            {
-                panic!("Should not be called");
-            }
-
-            async fn commit_table(
-                _parameters: super::TableParameters,
-                _request: crate::api::CommitTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::CommitTableResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn drop_table(
-                _parameters: super::TableParameters,
-                _drop_params: crate::api::iceberg::types::DropParams,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn table_exists(
-                _parameters: super::TableParameters,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn rename_table(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::RenameTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn commit_transaction(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::CommitTransactionRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-        }
+        );
 
         let api_context = ApiContext {
             v1_state: ThisState,
@@ -1641,16 +1581,11 @@ mod test {
     /// asked for could not reach the handler at all. Driven through axum because
     /// the extractor is the thing under test.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn register_table_forwards_the_requested_data_access() {
-        use async_trait::async_trait;
         use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
         use tower::ServiceExt;
 
-        use crate::{
-            api::{ApiContext, LoadTableResult},
-            request_metadata::RequestMetadata,
-        };
+        use crate::{api::ApiContext, request_metadata::RequestMetadata};
 
         #[derive(Debug, Clone)]
         struct TestService;
@@ -1660,107 +1595,19 @@ mod test {
 
         impl crate::api::ThreadSafe for ThisState {}
 
-        #[async_trait]
-        impl super::TablesService<ThisState> for TestService {
-            async fn list_tables(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _query: super::ListTablesQuery,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::ListTablesResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn create_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::CreateTableRequest,
-                _data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
-                panic!("Should not be called");
-            }
-
-            async fn register_table(
-                _parameters: super::super::namespace::NamespaceParameters,
-                _request: crate::api::RegisterTableRequest,
-                data_access: impl Into<super::DataAccessMode> + Send,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResult> {
+        mock_tables_service!(
+            TestService,
+            ThisState,
+            register_table = |data_access: super::DataAccessMode| {
                 // The delegation is what is under test, so report it back as an error.
                 Err(ErrorModel::builder()
-                    .message(format!("{:?}", data_access.into()))
+                    .message(format!("{data_access:?}"))
                     .r#type("UnsupportedOperationException".to_string())
                     .code(406)
                     .build()
                     .into())
             }
-
-            async fn load_table(
-                _parameters: super::TableParameters,
-                _request: super::LoadTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<LoadTableResultOrNotModified> {
-                panic!("Should not be called");
-            }
-
-            async fn load_table_credentials(
-                _parameters: super::TableParameters,
-                _request: super::LoadTableCredentialsRequest,
-                _data_access: super::DataAccess,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<iceberg_ext::catalog::rest::LoadCredentialsResponse>
-            {
-                panic!("Should not be called");
-            }
-
-            async fn commit_table(
-                _parameters: super::TableParameters,
-                _request: crate::api::CommitTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<crate::api::CommitTableResponse> {
-                panic!("Should not be called");
-            }
-
-            async fn drop_table(
-                _parameters: super::TableParameters,
-                _drop_params: crate::api::iceberg::types::DropParams,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn table_exists(
-                _parameters: super::TableParameters,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn rename_table(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::RenameTableRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-
-            async fn commit_transaction(
-                _prefix: Option<crate::api::iceberg::types::Prefix>,
-                _request: crate::api::CommitTransactionRequest,
-                _state: ApiContext<ThisState>,
-                _request_metadata: RequestMetadata,
-            ) -> crate::api::Result<()> {
-                panic!("Should not be called");
-            }
-        }
+        );
 
         let router = axum::Router::new()
             .merge(super::router::<TestService, ThisState>())
@@ -1809,5 +1656,67 @@ mod test {
             let error: IcebergErrorResponse = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(error.error.message, format!("{expected:?}"), "{header:?}");
         }
+    }
+
+    /// `commitTransaction` answers 204 with an empty body, matching the REST spec and the
+    /// status stored in the idempotency record.
+    #[tokio::test]
+    async fn test_commit_transaction_returns_no_content() {
+        use tower::ServiceExt;
+
+        use crate::{api::ApiContext, request_metadata::RequestMetadata};
+
+        #[derive(Debug, Clone)]
+        struct TestService;
+
+        #[derive(Debug, Clone)]
+        struct ThisState;
+
+        impl crate::api::ThreadSafe for ThisState {}
+
+        static COMMIT_CALL: std::sync::Mutex<
+            Option<(
+                Option<crate::api::iceberg::types::Prefix>,
+                crate::api::CommitTransactionRequest,
+            )>,
+        > = std::sync::Mutex::new(None);
+
+        mock_tables_service!(
+            TestService,
+            ThisState,
+            commit_transaction =
+                |prefix: Option<crate::api::iceberg::types::Prefix>,
+                 request: crate::api::CommitTransactionRequest| {
+                    *COMMIT_CALL.lock().unwrap() = Some((prefix, request));
+                    Ok(())
+                }
+        );
+
+        let router = axum::Router::new()
+            .merge(super::router::<TestService, ThisState>())
+            .with_state(ApiContext {
+                v1_state: ThisState,
+            });
+
+        let mut req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/test/transactions/commit")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"table-changes":[]}"#))
+            .unwrap();
+        req.extensions_mut()
+            .insert(RequestMetadata::new_unauthenticated());
+
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let bytes = http_body_util::BodyExt::collect(response)
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(bytes.is_empty());
+
+        let (prefix, request) = COMMIT_CALL.lock().unwrap().take().unwrap();
+        assert_eq!(prefix, Some(Prefix::from("test")));
+        assert!(request.table_changes.is_empty());
     }
 }

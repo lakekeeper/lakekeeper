@@ -5,7 +5,7 @@
 //! these tests live in a binary of their own. Capture is thread-local, so every test runs
 //! on the current-thread runtime `sqlx::test` provides.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use lakekeeper::{
     api::{
@@ -21,7 +21,11 @@ use lakekeeper::{
             user::{UserLastUpdatedWith, UserType},
         },
     },
-    audit::{ActorRecord, AuditJson, include_user_email_in_tests, principal_with_known_email},
+    audit::{
+        ActorRecord, AuditJson,
+        capture::{CapturedLogs, LogCapture},
+        include_user_email_in_tests, principal_with_known_email,
+    },
     service::{
         CatalogBackendError, CatalogStore, Transaction, UserId, UserUpsertMode,
         authz::{AllowAllAuthorizer, CatalogServerAction, GrantResource, GrantSpec, UserOrRoleId},
@@ -32,7 +36,11 @@ use lakekeeper::{
         user_cache::{UserEmail, user_emails},
     },
 };
-use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
+use lakekeeper_integration_tests::{
+    SetupTestCatalog,
+    audit_log::{committed_schema, wait_for_records},
+    memory_io_profile,
+};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -41,92 +49,18 @@ type Ctx = lakekeeper::api::ApiContext<
     lakekeeper::service::State<AllowAllAuthorizer, PostgresBackend, SecretsState>,
 >;
 
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl CapturedLogs {
-    fn records(&self) -> Vec<Value> {
-        let bytes = self.0.lock().expect("log buffer poisoned").clone();
-        String::from_utf8(bytes)
-            .expect("log output is utf-8")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|record| record["event_source"] == "audit")
-            .map(lakekeeper::audit::validate::contract_fields)
-            .collect()
-    }
-
-    /// The first `count` audit records; the listener writes on detached tasks.
-    async fn wait_for(&self, count: usize) -> Vec<Value> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let records = self.records();
-                if records.len() >= count {
-                    let schema = committed_schema();
-                    for (index, record) in records.iter().enumerate() {
-                        lakekeeper::audit::validate::assert_valid_record(
-                            &schema,
-                            record,
-                            &format!("record {index}"),
-                        );
-                    }
-                    return records;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("fewer than {count} audit records: {:#?}", self.records()))
-    }
-}
-
-/// The published schema, which every record must satisfy, emails included.
-fn committed_schema() -> Value {
-    serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/docs/audit/schema.json"),
-        )
-        .expect("the committed audit schema; generate it with `just update-audit-schema`"),
-    )
-    .expect("the committed schema is JSON")
-}
-
 struct Fixture {
     ctx: Ctx,
     warehouse_id: lakekeeper::WarehouseId,
     project_id: lakekeeper::ProjectId,
-    logs: CapturedLogs,
-    _guard: tracing::subscriber::DefaultGuard,
+    logs: LogCapture,
 }
 
 impl Fixture {
     /// A catalog whose audit listener reads from `catalog`, or from the catalog store.
     async fn new(pool: PgPool, catalog: Option<Arc<dyn EventCatalog>>) -> Self {
         include_user_email_in_tests();
-        let logs = CapturedLogs::default();
-        let guard = tracing::subscriber::set_default(
-            lakekeeper::audit::log_format(false)
-                .with_writer(logs.clone())
-                .finish(),
-        );
+        let logs = CapturedLogs::install();
         let (ctx, warehouse) = SetupTestCatalog::builder()
             .pool(pool)
             .storage_profile(memory_io_profile())
@@ -149,8 +83,26 @@ impl Fixture {
             warehouse_id: warehouse.warehouse_id,
             project_id: (*warehouse.project_id).clone(),
             logs,
-            _guard: guard,
         }
+    }
+
+    /// The first `count` audit records, each checked against the committed schema. The
+    /// listener writes on detached tasks.
+    async fn wait_for(&self, count: usize) -> Vec<Value> {
+        let records = wait_for_records(count, || self.logs.audit_records()).await;
+        assert!(
+            records.len() >= count,
+            "fewer than {count} audit records: {records:#?}"
+        );
+        let schema = committed_schema();
+        for (index, record) in records.iter().enumerate() {
+            lakekeeper::audit::validate::assert_valid_record(
+                &schema,
+                record,
+                &format!("record {index}"),
+            );
+        }
+        records
     }
 
     async fn user(&self, id: &UserId, email: Option<&str>) {
@@ -238,7 +190,7 @@ async fn the_actor_email_comes_from_the_token_first(pool: PgPool) {
         &[],
     )
     .await;
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     assert_eq!(records[0]["actor"]["email"], "alice@token.example.com");
 }
 
@@ -251,7 +203,7 @@ async fn the_actor_email_falls_back_to_the_catalog(pool: PgPool) {
 
     f.check(RequestMetadata::test_user(carol.clone()), &[])
         .await;
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     assert_eq!(records[0]["actor"]["email"], "carol@catalog.example.com");
 }
 
@@ -300,7 +252,7 @@ async fn decision_subjects_carry_their_emails(pool: PgPool) {
         &[&bob, &nameless, &unknown],
     )
     .await;
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     let subjects = subject_emails(&records[0]);
     assert_eq!(
         subjects[&bob.to_string()].as_deref(),
@@ -337,7 +289,7 @@ async fn grant_records_carry_the_recipients_email(pool: PgPool) {
         ))
         .await
         .unwrap();
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     assert_eq!(records[0]["operation"], "grant_created");
     assert_eq!(records[0]["actor"]["email"], "granter@example.com");
     assert_eq!(
@@ -375,7 +327,7 @@ async fn apply_grants_principals_carry_their_emails(pool: PgPool) {
     .await
     .unwrap();
 
-    let records = f.logs.wait_for(3).await;
+    let records = f.wait_for(3).await;
     let apply = records
         .iter()
         .find(|record| record["record_type"] == "authorization")
@@ -416,7 +368,7 @@ async fn subtree_principal_carries_its_email(pool: PgPool) {
     .await
     .unwrap();
 
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     let action = &records[0]["actions"][0];
     assert_eq!(action["action_name"], "read_subtree_grants");
     assert_eq!(action["principal_scope"], "one");
@@ -482,7 +434,7 @@ async fn roles_carry_their_provider_and_source(pool: PgPool) {
     .unwrap();
 
     // create_role, the check, apply_grants, and the grant_created record.
-    let records = f.logs.wait_for(4).await;
+    let records = f.wait_for(4).await;
     let check = records
         .iter()
         .find(|r| r["actions"][0]["action_name"] == "introspect_permissions")
@@ -567,7 +519,7 @@ async fn a_failed_lookup_writes_the_record_without_emails(pool: PgPool) {
 
     f.check(RequestMetadata::test_user(user("email-caller")), &[&bob])
         .await;
-    let records = f.logs.wait_for(1).await;
+    let records = f.wait_for(1).await;
     assert!(records[0]["actor"].get("email").is_none());
     assert_eq!(subject_emails(&records[0])[&bob.to_string()], None);
 }

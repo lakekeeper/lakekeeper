@@ -243,7 +243,7 @@ impl LoadChain {
         });
         Ok(Self {
             warehouse: parents.warehouse,
-            namespaces: parents.namespaces,
+            namespaces: parents.found.namespaces,
             views,
             end,
             requested_target,
@@ -341,7 +341,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{MatchedEngines, TrinoEngineConfig, TrustedEngine},
-        service::{ResolvedWarehouse, TableInfo, UserId},
+        service::{FoundNamespaces, ResolvedWarehouse, TableInfo, UserId},
     };
 
     fn ident(namespace: &str, name: &str) -> TableIdent {
@@ -421,12 +421,12 @@ mod tests {
             };
             for name in ["v1", "v2"] {
                 let mut view = ViewInfo::new_random(warehouse_id);
-                view.tabular_ident = loaded.ident(name);
+                view.requested_ident = loaded.ident(name);
                 view.namespace_id = namespace_id;
                 loaded.add(view);
             }
             let mut table = TableInfo::new_random(warehouse_id);
-            table.tabular_ident = loaded.ident("t");
+            table.requested_ident = loaded.ident("t");
             table.namespace_id = namespace_id;
             loaded.add(table);
             loaded
@@ -434,12 +434,16 @@ mod tests {
 
         /// `name` in the loaded namespace.
         fn ident(&self, name: &str) -> TableIdent {
-            TableIdent::new(self.namespace.namespace_ident().clone(), name.to_string())
+            TableIdent::new(
+                self.namespace.requested_namespace_ident().clone(),
+                name.to_string(),
+            )
         }
 
         fn add(&mut self, info: impl Into<ViewOrTableInfo>) {
             let info = info.into();
-            self.tabulars.insert(info.tabular_ident().clone(), info);
+            self.tabulars
+                .insert(info.requested_tabular_ident().clone(), info);
         }
 
         /// What [`LoadChain::from_loaded`] makes of the chain to `t` through `views`.
@@ -461,9 +465,13 @@ mod tests {
             )
             .unwrap();
             let namespace_id = self.namespace.namespace_id();
+            let name = self.namespace.requested_namespace_ident().clone();
             let parents = CurrentParents {
                 warehouse: Arc::new(ResolvedWarehouse::new_with_id(self.warehouse_id)),
-                namespaces: HashMap::from([(namespace_id, self.namespace.clone())]),
+                found: FoundNamespaces {
+                    namespaces: HashMap::from([(namespace_id, self.namespace.clone())]),
+                    ids: HashMap::from([(name, namespace_id)]),
+                },
                 outdated: if outdated {
                     HashSet::from([namespace_id])
                 } else {
@@ -480,10 +488,12 @@ mod tests {
         let views = chain
             .views
             .iter()
-            .map(|(view, _)| view.tabular_ident.name().to_string())
+            .map(|(view, _)| view.requested_ident.name().to_string())
             .collect();
         let (end, name, missing_parent) = match &chain.end {
-            LoadChainEnd::Target { target, .. } => ("target", target.tabular_ident(), None),
+            LoadChainEnd::Target { target, .. } => {
+                ("target", target.requested_tabular_ident(), None)
+            }
             LoadChainEnd::MissingView(missing) => (
                 "missing view",
                 &missing.clone().into_requested(),
@@ -581,7 +591,7 @@ mod tests {
     fn test_an_entry_before_the_target_that_is_not_a_view_is_an_internal_error() {
         let mut loaded = Loaded::new(None);
         let mut table = TableInfo::new_random(loaded.warehouse_id);
-        table.tabular_ident = loaded.ident("v1");
+        table.requested_ident = loaded.ident("v1");
         table.namespace_id = loaded.namespace.namespace_id();
         loaded.add(table);
 

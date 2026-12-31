@@ -59,7 +59,7 @@ jobs:
     # test-docker use the same rule. The job that joins the group last wins:
     # when two pushes land within a minute, the older run can cancel the newer
     # one, and `latest-main` stays on the older commit until the next push.
-    concurrency:
+    concurrency: &build-binary-concurrency
       group: ${{ github.workflow }}-build-binary-${{ matrix.target }}-${{ needs.release_please.outputs.releases_created == 'true' && github.run_id || github.ref }}
       cancel-in-progress: true
     # not supported by windows nor macos
@@ -92,10 +92,6 @@ jobs:
             os: ubuntu-22.04
             name: lakekeeper-powerpc64le-unknown-linux-gnu.tar.gz
 
-          - target: aarch64-apple-darwin
-            os: macos-26
-            name: lakekeeper-aarch64-apple-darwin.tar.gz
-
     #          - target: x86_64-pc-windows-msvc
     #            os: windows-latest
     #            name: lakekeeper-x86_64-pc-windows-msvc.zip
@@ -111,10 +107,11 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     continue-on-error: true
-    env:
+    env: &build-binary-env
       RUSTFLAGS: --cfg tracing_unstable -D warnings
 
-    steps:
+    # build-binary-macos runs these steps too.
+    steps: &build-binary-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -169,6 +166,27 @@ jobs:
         with:
           name: bin-${{ matrix.name }}
           path: ${{ matrix.name }}
+
+  # GitHub often has no macOS runner free and cancels this job before it starts.
+  # Images and Linux binaries are published without it. For a release, re-run
+  # only this job: publish-binary-macos then adds its binary. The one-entry
+  # matrix gives the shared steps their matrix values. With the name Build
+  # Binary, the macOS build shows as `Build Binary (aarch64-apple-darwin, …)`
+  # on every branch.
+  build-binary-macos:
+    name: Build Binary
+    needs:
+      - release_please
+    concurrency: *build-binary-concurrency
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-26
+            name: lakekeeper-aarch64-apple-darwin.tar.gz
+    runs-on: ${{ matrix.os }}
+    env: *build-binary-env
+    steps: *build-binary-steps
 
   build-docker:
     name: Build Docker
@@ -426,7 +444,8 @@ jobs:
           docker manifest create vakamo/lakekeeper:latest-main vakamo/lakekeeper:${COMMIT_SHA}-amd64 vakamo/lakekeeper:${COMMIT_SHA}-arm64 vakamo/lakekeeper:${COMMIT_SHA}-ppc64le
           docker manifest push vakamo/lakekeeper:latest-main
 
-  # Create GitHub release with Rust build targets and release notes
+  # Add the Linux binaries to the GitHub Release that release-please published.
+  # publish-binary-macos adds the macOS binary.
   publish-binary:
     name: Publish Binary
     runs-on: ubuntu-24.04
@@ -439,17 +458,34 @@ jobs:
     steps:
       - name: Download Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-
-      - name: Publish Release
-        run: gh release edit ${{ needs.release_please.outputs.tag_name }} --draft=false --repo=lakekeeper/lakekeeper
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build | Add Artifacts to Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
-          files: bin-lakekeeper-*/lakekeeper-*
-          tag_name: ${{ needs.release_please.outputs.tag_name }}
+          pattern: bin-lakekeeper-*-linux-gnu.tar.gz
+
+      - name: Add Artifacts to Release
+        run: gh release upload "$TAG" bin-lakekeeper-*/lakekeeper-* --clobber --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release_please.outputs.tag_name }}
+
+  publish-binary-macos:
+    name: Publish Binary (macOS)
+    runs-on: ubuntu-24.04
+    needs:
+      - build-binary-macos
+      - release_please
+      - test-docker
+    if: ${{ needs.release_please.outputs.releases_created == 'true' }}
+    steps:
+      - name: Download Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bin-lakekeeper-aarch64-apple-darwin.tar.gz
+
+      - name: Add Artifact to Release
+        run: gh release upload "$TAG" lakekeeper-aarch64-apple-darwin.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release_please.outputs.tag_name }}
 
   publish-container-lakekeeper:
     name: Publish Container (Lakekeeper)

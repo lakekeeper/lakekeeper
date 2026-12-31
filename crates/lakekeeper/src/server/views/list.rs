@@ -102,7 +102,7 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
     let mut identifiers = Vec::with_capacity(view_infos.len());
     let mut protection_status = Vec::with_capacity(view_infos.len());
     for view_info in view_infos {
-        identifiers.push(view_info.tabular.tabular_ident);
+        identifiers.push(view_info.tabular.requested_ident);
         protection_status.push(view_info.tabular.protected);
     }
 

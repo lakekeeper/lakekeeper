@@ -15,5 +15,6 @@ pub mod expire_snapshots;
 pub mod rewrite_manifests;
 mod snapshot;
 pub mod table_properties;
+pub mod targets;
 
 pub use consts::*;

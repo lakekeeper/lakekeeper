@@ -18,6 +18,12 @@ Check the [Authorization Configuration](./configuration.md#authorization) for co
 !!! note "Policies decide, and grants feed them"
     Cedar decides from policies. Lakekeeper Plus also keeps [grants](./grants.md), handed out at runtime through the Grants API. Its predefined policies turn grants into access inside projects; server actions need the five server-grant `permit`s from the schema. Your own policies can read grants as `resource.principal_privileges`. Switch the predefined policies off with `LAKEKEEPER__CEDAR__PREDEFINED_POLICIES_ENABLED=false`. Initial access comes from your policy source, or from [Instance Admins](./instance-admins.md).
 
+## Interactive Tour
+
+Click through the Lakekeeper Plus console: define a tag, tag a table and its columns, then write one Cedar policy that follows the tag. Click the highlighted spot or use the arrow keys.
+
+<iframe src="https://vakamo.com/tour/tag-policies/index.html" title="Lakekeeper Plus interactive tour: tag-driven Cedar policies" style="width:100%;aspect-ratio:16/10;border:0;border-radius:8px" loading="lazy"></iframe>
+
 ## How it Works
 
 Lakekeeper uses the built-in Cedar Authorizer to evaluate whether a request is allowed. Each Cedar authorization request consists of three components:
@@ -273,7 +279,7 @@ A grant on an object reaches everything beneath it: server, project, warehouse, 
 | `describe` | Every level | Yes | `<Level>DescribeActions`: see the object and its metadata, and list what is in it. On a tag, `ReadTag`. |
 | `select` | Server down to table, view, generic table | Yes | `TableSelectActions`, `ViewSelectActions`, `GenericTableSelectActions`: read data and metadata. |
 | `write` | Server down to table, view, generic table | Yes | `TableWriteActions`, `ViewWriteActions`, `GenericTableWriteActions`: read and write data, and commit any change, such as a table's schema, partitioning and properties, expiring snapshots, or a view's definition. |
-| `create` | Server, project, warehouse, namespace | Yes | Part of `<Level>CreateActions`: create warehouses, namespaces, tables, views and generic tables inside the object, and see the object and the warehouses and namespaces inside it. It does not show the tables, views and generic tables inside, including the ones the holder creates, the tasks or the endpoint statistics; grant `describe` too where users need these. |
+| `create` | Server, project, warehouse, namespace | Yes | Part of `<Level>CreateActions`: create warehouses, namespaces, tables, views and generic tables inside the object, and see the object and the warehouses and namespaces inside it. It does not show the tables, views and generic tables inside, including the ones the holder creates, the tasks or the endpoint statistics; grant `describe` too where users need these. It also gives no storage credentials for the tables the holder creates; grant `select` or `write` for those. |
 | `manage` | Every level | Yes | `<Level>ManageActions`: full control of the object, including deleting it, and everything the weaker privileges allow. It does not attach or remove tags; that needs `manage_tags`. On a tag, full control of that tag. |
 | `manage_tags` | Server down to table, view, generic table | Yes | `Manage<Level>Tags` and `<Level>DescribeActions` on warehouses, namespaces, tables (column tags too), views and generic tables. No data access. |
 | `apply` | Tag | No | `TagApplyActions`: attach the tag, with any of its values, and remove it, and read the tag. |
@@ -585,6 +591,8 @@ For each authorization request, Lakekeeper provides Cedar with the complete enti
 - `Lakekeeper::Table::"<table-transactions-id>"` (parent: ns2)
 
 This hierarchy allows policies to reference any level in the path — you can grant access based on warehouse names, namespace hierarchies, or specific table properties.
+
+Names and paths reach Cedar in the upper and lower case they are stored in, whatever upper and lower case the request used. A table stored as `Orders` is `Orders` in Cedar, also when a query asks for `orders`, so write names in policies as they are stored. A name that a request gives, such as the name of a new table or the destination of a move, reaches Cedar as it will be stored.
 
 ## Entity ID Formats
 
@@ -1321,7 +1329,7 @@ Grant administration and policy administration stand outside every `<Level>Actio
 
 The **Group** column below names the narrowest group an action is in. An action marked "none" is in no group: a policy reaches it by naming it, or by leaving `action` unconstrained.
 
-One action is also a group: `UpdateStorage` holds `UpdateStorageCredential`. Replacing the storage credential checks `UpdateStorageCredential`. Changing the storage profile checks both actions, because it replaces the credential too. A permit with `action in [Lakekeeper::Action::"UpdateStorage"]` allows both operations. A permit with `action == Lakekeeper::Action::"UpdateStorageCredential"` allows replacing the credential only. Write `in` for `UpdateStorage`, not `==`: `action == Lakekeeper::Action::"UpdateStorage"` does not match `UpdateStorageCredential`, so a permit written that way allows neither operation, and a forbid written that way does not stop credential replacement.
+One action is also a group: `UpdateStorage` holds `UpdateStorageCredential`. Replacing the storage credential checks `UpdateStorageCredential`. Replacing the whole storage profile checks both actions, because it replaces the credential too. Changing settings of the storage profile keeps the credential and checks `UpdateStorage` and `GetWarehouseMetadata`, because its response returns the warehouse. A permit with `action in [Lakekeeper::Action::"UpdateStorage"]` allows replacing the credential and the storage profile, and with `GetWarehouseMetadata` also changing settings. A permit with `action == Lakekeeper::Action::"UpdateStorageCredential"` allows replacing the credential only. Write `in` for `UpdateStorage`, not `==`: `action == Lakekeeper::Action::"UpdateStorage"` does not match `UpdateStorageCredential`. A permit written that way allows validating the storage the warehouse currently runs with, and, together with `GetWarehouseMetadata`, changing settings. A forbid written that way does not stop credential replacement. A forbid on `UpdateStorageCredential` does not stop changing settings, because that operation does not check it.
 
 ### Server Actions
 
@@ -1405,7 +1413,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `GetWarehouseTableHealthTotals` | `get_table_health_totals` | `WarehouseDescribeActions` | View the sizes of all tables in the warehouse, summed. Asked together with `ListEverythingInWarehouse` |
 | `CreateNamespaceInWarehouse` | `create_namespace` | `WarehouseCreateActions` | Create a namespace directly in the warehouse |
 | `DeleteWarehouse` | `delete` | `WarehouseManageActions` | Delete the warehouse |
-| `UpdateStorage` | `update_storage` | `WarehouseManageActions` | Change or validate the storage profile, or validate the storage the warehouse currently runs with. Changing or validating the profile also checks `UpdateStorageCredential` |
+| `UpdateStorage` | `update_storage` | `WarehouseManageActions` | Replace or validate the storage profile, change its settings, or validate the storage the warehouse currently runs with. Replacing or validating the profile also checks `UpdateStorageCredential`. Changing settings also checks `GetWarehouseMetadata` |
 | `UpdateStorageCredential` | `update_storage_credential` | `UpdateStorage` | Replace, clear or validate the storage credential, and leave the storage profile as it is |
 | `DeactivateWarehouse` | `deactivate` | `WarehouseManageActions` | Deactivate the warehouse (suspend operations) |
 | `ActivateWarehouse` | `activate` | `WarehouseManageActions` | Activate a deactivated warehouse |
@@ -1417,7 +1425,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `SetWarehouseProtection` | `set_protection` | `WarehouseManageActions` | Enable or disable deletion protection |
 | `SetWarehouseFormatVersionPolicy` | `set_format_version_policy` | `WarehouseManageActions` | Change the warehouse's Iceberg format-version policy |
 | `ManageWarehouseTags` | `manage_tags` | `WarehouseActions` | Attach or detach tags on the warehouse |
-| `AcceptMovedNamespaceInWarehouse` | `accept_moved_namespace` | none | Accept a namespace moved in at the warehouse root. Asked together with `CreateNamespaceInWarehouse` |
+| `AcceptMovedNamespaceInWarehouse` | `accept_moved_namespace` | none | Accept a namespace moved in at the warehouse root. Asked together with `MoveNamespace` on the moved namespace and `CreateNamespaceInWarehouse` |
 
 ### Namespace Actions
 
@@ -1430,7 +1438,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `ListViews` | `list_views` | `NamespaceDescribeActions` | List views in the namespace |
 | `ListGenericTables` | `list_generic_tables` | `NamespaceDescribeActions` | List generic tables in the namespace |
 | `ListNamespacesInNamespace` | `list_namespaces` | `NamespaceDescribeActions` | List child namespaces |
-| `CreateTable` | `create_table` | `NamespaceCreateActions` | Create a table in the namespace |
+| `CreateTable` | `create_table` | `NamespaceCreateActions` | Create a table in the namespace. The response includes the same storage credentials that loading the new table would give |
 | `CreateView` | `create_view` | `NamespaceCreateActions` | Create a view in the namespace |
 | `CreateGenericTableInNamespace` | `create_generic_table` | `NamespaceCreateActions` | Create a generic table in the namespace |
 | `CreateNamespaceInNamespace` | `create_namespace` | `NamespaceCreateActions` | Create a child namespace |
@@ -1438,9 +1446,9 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `SetNamespaceProtection` | `set_protection` | `NamespaceManageActions` | Enable or disable deletion protection |
 | `ManageNamespaceTags` | `manage_tags` | `NamespaceActions` | Attach or detach tags on the namespace |
 | `UpdateNamespaceProperties` | `update_properties` | `NamespaceManageActions` | Modify namespace properties |
-| `MoveNamespace` | `move` | none | Move the namespace to a new path: the source half of a move |
-| `AcceptMovedNamespaceInNamespace` | `accept_moved_namespace` | none | Accept a namespace moved in as a child. Asked together with `CreateNamespaceInNamespace` |
-| `AcceptMovedTabularInNamespace` | `accept_moved_tabular` | none | Accept a table, view or generic table moved in from another namespace. Asked together with the matching create action |
+| `MoveNamespace` | `move` | none | Move the namespace to a new path: the source half of a move. Asked together with `CreateNamespaceInNamespace` and `AcceptMovedNamespaceInNamespace` on the parent of the new path, or with `CreateNamespaceInWarehouse` and `AcceptMovedNamespaceInWarehouse` when the new path is at the warehouse root. A rename that keeps the parent asks the same checks |
+| `AcceptMovedNamespaceInNamespace` | `accept_moved_namespace` | none | Accept a namespace moved in as a child. Asked together with `MoveNamespace` on the moved namespace and `CreateNamespaceInNamespace` |
+| `AcceptMovedTabularInNamespace` | `accept_moved_tabular` | none | Accept a table, view or generic table moved in from another namespace. Asked together with `MoveTable`, `MoveView` or `MoveGenericTable` on the moved object, after the matching create action |
 
 A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTable`, `MoveView`, `MoveGenericTable` and the `AcceptMoved…` actions are in no group. Name them to allow a move. Moving out and moving in are decided separately. The predefined policies allow moving an object out with `manage` together with `manage_grants` on it, and moving something in with `create` or `manage` on the destination.
 
@@ -1457,7 +1465,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `CommitTable` | `commit` | `TableWriteActions` | Commit table changes (data, schema, properties). `context.data_commit` says whether the commit changes only data |
 | `DropTable` | `drop` | `TableManageActions` | Delete the table |
 | `RenameTable` | `rename` | `TableManageActions` | Change the table's name |
-| `MoveTable` | `move` | none | Move the table to another namespace: the source half of a move. Asked together with `RenameTable` |
+| `MoveTable` | `move` | none | Move the table to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameTable` |
 | `UndropTable` | `undrop` | `TableManageActions` | Restore a soft-deleted table |
 | `ControlTableTasks` | `control_tasks` | `TableManageActions` | Manage the table's background tasks |
 | `SetTableProtection` | `set_protection` | `TableManageActions` | Enable or disable deletion protection |
@@ -1476,7 +1484,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `CommitView` | `commit` | `ViewWriteActions` | Commit a new version of the view (definition, properties) |
 | `DropView` | `drop` | `ViewManageActions` | Delete the view |
 | `RenameView` | `rename` | `ViewManageActions` | Change the view's name |
-| `MoveView` | `move` | none | Move the view to another namespace: the source half of a move. Asked together with `RenameView` |
+| `MoveView` | `move` | none | Move the view to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameView` |
 | `UndropView` | `undrop` | `ViewManageActions` | Restore a soft-deleted view |
 | `ControlViewTasks` | `control_tasks` | `ViewManageActions` | Manage the view's background tasks |
 | `SetViewProtection` | `set_protection` | `ViewManageActions` | Enable or disable deletion protection |
@@ -1494,7 +1502,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `WriteGenericTableData` | `write_data` | `GenericTableWriteActions` | Get write credentials for the generic table, together with `ReadGenericTableData` |
 | `DropGenericTable` | `drop` | `GenericTableManageActions` | Delete the generic table |
 | `RenameGenericTable` | `rename` | `GenericTableManageActions` | Change the generic table's name |
-| `MoveGenericTable` | `move` | none | Move the generic table to another namespace: the source half of a move. Asked together with `RenameGenericTable` |
+| `MoveGenericTable` | `move` | none | Move the generic table to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameGenericTable` |
 | `UndropGenericTable` | `undrop` | `GenericTableManageActions` | Restore a soft-deleted generic table |
 | `ControlGenericTableTasks` | `control_tasks` | `GenericTableManageActions` | Manage the generic table's background tasks |
 | `SetGenericTableProtection` | `set_protection` | `GenericTableManageActions` | Enable or disable deletion protection |

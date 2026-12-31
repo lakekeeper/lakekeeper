@@ -1031,12 +1031,17 @@ mod tests {
         requested: I,
     ) -> TabularDecisionScope<TabularInfo<T>, I> {
         let namespace = NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random());
+        let tabular_ident = TableIdent::new(
+            namespace.requested_namespace_ident().clone(),
+            "t".to_string(),
+        );
         let tabular = TabularInfo {
             warehouse_id,
             namespace_id: namespace.namespace_id(),
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
-            tabular_ident: TableIdent::new(namespace.namespace_ident().clone(), "t".to_string()),
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             tabular_id,
             location: Location::from_str("s3://bucket/t").unwrap(),
             metadata_location: None,

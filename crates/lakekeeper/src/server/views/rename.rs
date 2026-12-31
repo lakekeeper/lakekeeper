@@ -13,7 +13,7 @@ use crate::{
         tabular::{
             TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
             commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, rename_or_move, tabular_move_destination,
+            ensure_rename_stays_in_namespace, tabular_move_destination,
         },
     },
     service::{
@@ -26,7 +26,7 @@ use crate::{
         },
         contract_verification::ContractVerification,
         events::{
-            APIEventContext,
+            APIEventContext, DecidedAuthorization,
             context::{EntityType, ResolvedView},
         },
         requested_objects::{resolve_namespace_by_name, resolve_view_by_name},
@@ -55,11 +55,7 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         state.v1_state.events.clone(),
         warehouse_id,
         source.clone(),
-        rename_or_move(
-            move_destination.as_ref(),
-            CatalogViewAction::Rename,
-            |destination| CatalogViewAction::Move { destination },
-        ),
+        CatalogViewAction::rename_or_move(move_destination.clone()),
     );
 
     // ------------------- IDEMPOTENCY CHECK -------------------
@@ -78,18 +74,18 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
-    let authz_result = authorize_rename_view(
+    let decided = authorize_rename_view(
         event_ctx.request_metadata(),
         warehouse_id,
         &source,
         &destination,
-        move_destination.clone(),
+        move_destination.is_some(),
         &state.v1_state,
     )
     .await;
     let authorizer = state.v1_state.authz;
     let (event_ctx, (warehouse, destination_namespace, source_view_info)) =
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx.record_decided_authorization(decided)?;
 
     let source_id = source_view_info.view_id();
     let source_namespace_id = source_view_info.namespace_id();
@@ -159,14 +155,24 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     Ok(())
 }
 
+/// `Rename` on the source view, then `CreateView` on the destination namespace, then the move
+/// checks of [`authorize_tabular_move`]. A refusal before the move checks is recorded under the
+/// action the request named.
 async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
-    move_destination: Option<Arc<Vec<String>>>,
+    is_move: bool,
     state: &State<A, C, S>,
-) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError> {
+) -> Result<
+    DecidedAuthorization<
+        CatalogViewAction,
+        (ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo),
+        AuthZError,
+    >,
+    AuthZError,
+> {
     let authorizer = &state.authz;
     let (destination_namespace, source) = tokio::join!(
         // The destination is read uncached: it is the one resolution here with no version
@@ -206,25 +212,22 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
         .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
 
     let source_namespace = source.namespace().clone();
-    let (destination_namespace, source) = authorize_tabular_move(
+    let ends = TabularRenameEnds {
+        source_namespace: &source_namespace,
+        destination_namespace,
+        is_move,
+    };
+    let decided = authorize_tabular_move(
         authorizer,
         request_metadata,
-        TabularRenameEnds {
-            source_namespace: &source_namespace,
-            destination_namespace,
-            move_destination,
-        },
+        ends,
         source,
-        |source, destination| {
-            authorizer.require_view_action(
-                request_metadata,
-                source.into(),
-                CatalogViewAction::Move { destination },
-            )
-        },
+        CatalogViewAction::rename_or_move,
+        |source, action| authorizer.require_view_action(request_metadata, source.into(), action),
     )
-    .await?;
-
-    let (warehouse, _, source_view_info) = source.into_parts();
-    Ok((warehouse, destination_namespace, source_view_info))
+    .await;
+    Ok(decided.map(|(destination_namespace, source)| {
+        let (warehouse, _, source_view_info) = source.into_parts();
+        (warehouse, destination_namespace, source_view_info)
+    }))
 }

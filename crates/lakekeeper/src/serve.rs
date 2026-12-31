@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Arc, vec};
 use anyhow::anyhow;
 use futures::future::BoxFuture;
 use limes::{Authenticator, AuthenticatorEnum};
+use strum::IntoEnumIterator as _;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
         },
         health::ServiceHealthProvider,
         tasks::{
-            TaskQueueRegistry,
+            RunningLabelSampler, RunningTaskLabels, TaskQueueRegistry,
             task_drain::{
                 ArcTaskRunnerControl, DrainSettings, stop_signals, wait_for_stop_and_drain,
             },
@@ -380,47 +381,55 @@ fn spawn_stop_service(
     }
 }
 
-/// The background services that only some processes start.
+/// A background service that only some processes start.
 ///
-/// A headless worker starts none of them, so its small database pool serves its tasks. The
-/// processes that serve the HTTP API run them for the whole deployment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProcessServices {
+/// A headless worker starts none of them, so its small database pool serves its tasks. Each
+/// process that serves the HTTP API starts them, except as noted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
+enum ProcessService {
     /// Writes the counted API calls to the statistics sinks.
-    endpoint_statistics: bool,
+    EndpointStatistics,
     /// Samples how long tasks wait. Headless workers come and go with the autoscaler, so they
     /// add no series or queries.
-    oldest_due_sampler: bool,
+    OldestDueSampler,
+    /// Reads the tasks that work on tables into the running labels this process's `loadTable`
+    /// shows. While no registered queue has a running label, it makes no database call.
+    /// Read-only maintenance skips it, as the database may then be half migrated.
+    RunningTaskLabels,
     /// Queues the due runs of task schedules. Due schedules are claimed in the database, so one
     /// process is enough. It writes, so read-only maintenance skips it.
-    task_schedule_materializer: bool,
+    TaskScheduleMaterializer,
 }
 
-impl ProcessServices {
-    fn new(serve_http_api: bool, read_only_maintenance: bool) -> Self {
-        Self {
-            endpoint_statistics: serve_http_api,
-            oldest_due_sampler: serve_http_api,
-            task_schedule_materializer: serve_http_api && !read_only_maintenance,
-        }
+impl ProcessService {
+    /// The services a process starts.
+    fn select(serve_http_api: bool, read_only_maintenance: bool) -> Vec<Self> {
+        Self::iter()
+            .filter(|service| match service {
+                Self::EndpointStatistics | Self::OldestDueSampler => serve_http_api,
+                Self::RunningTaskLabels | Self::TaskScheduleMaterializer => {
+                    serve_http_api && !read_only_maintenance
+                }
+            })
+            .collect()
     }
 }
 
-/// Spawns the services that `services` selects. An unused `tracker` is dropped.
+/// Spawns the services in `services`. An unused `tracker` is dropped.
 fn spawn_process_services<
     A: Authorizer,
     C: CatalogStore,
     S: SecretStore,
     H: ::std::hash::BuildHasher,
 >(
-    services: ProcessServices,
+    services: &[ProcessService],
     tracker: EndpointStatisticsTracker,
     state: &State<A, C, S>,
     cancellation_token: &CancellationToken,
     service_futures: &mut JoinSet<Result<(), anyhow::Error>>,
     service_ids: &mut HashMap<tokio::task::Id, String, H>,
 ) {
-    if services.endpoint_statistics {
+    if services.contains(&ProcessService::EndpointStatistics) {
         let handle = service_futures.spawn(async move {
             tracker.run().await;
             Ok(())
@@ -428,7 +437,7 @@ fn spawn_process_services<
         service_ids.insert(handle.id(), "Endpoint Statistics Tracker".to_string());
     }
 
-    if services.oldest_due_sampler {
+    if services.contains(&ProcessService::OldestDueSampler) {
         let sampler = crate::api::task_queue_demand::OldestDueSampler::new::<C>(
             state.catalog.clone(),
             state.registered_task_queues.clone(),
@@ -441,7 +450,17 @@ fn spawn_process_services<
         service_ids.insert(handle.id(), "Oldest Due Task Sampler".to_string());
     }
 
-    if services.task_schedule_materializer {
+    if services.contains(&ProcessService::RunningTaskLabels) {
+        let sampler = RunningLabelSampler::new(state);
+        let cancellation_token = cancellation_token.clone();
+        let handle = service_futures.spawn(async move {
+            sampler.run(cancellation_token).await;
+            Ok(())
+        });
+        service_ids.insert(handle.id(), "Running Task Label Sampler".to_string());
+    }
+
+    if services.contains(&ProcessService::TaskScheduleMaterializer) {
         let catalog_state = state.catalog.clone();
         let cancellation_token = cancellation_token.clone();
         let handle = service_futures.spawn(async move {
@@ -454,6 +473,34 @@ fn spawn_process_services<
             Ok(())
         });
         service_ids.insert(handle.id(), "Task Schedule Materializer".to_string());
+    }
+}
+
+/// Registers the built-in task queues if `enabled`. In read-only maintenance mode it registers
+/// none and logs that: the operator drains writes before running schema migrations, and workers
+/// would otherwise tick against a half-migrated DB.
+async fn register_built_in_task_queues<C: CatalogStore, S: SecretStore, A: Authorizer>(
+    task_queue_registry: &TaskQueueRegistry,
+    enabled: bool,
+    read_only_maintenance: bool,
+    catalog_state: &C::State,
+    secrets_state: &S,
+    authorizer: &A,
+) {
+    if read_only_maintenance {
+        tracing::info!(
+            "Maintenance mode is read-only: skipping built-in task queue worker registration."
+        );
+    }
+    if enabled && !read_only_maintenance {
+        task_queue_registry
+            .register_built_in_queues::<C, _, _>(
+                catalog_state.clone(),
+                secrets_state.clone(),
+                authorizer.clone(),
+                CONFIG.task_poll_interval,
+            )
+            .await;
     }
 }
 
@@ -569,25 +616,16 @@ async fn serve_inner<
 
     // Task queues
     let task_queue_registry = TaskQueueRegistry::new();
-    // In read-only maintenance mode we don't start built-in queue workers:
-    // the operator drains writes before running schema migrations, and
-    // workers would otherwise tick against a half-migrated DB.
     let skip_built_in_queues_for_maintenance = CONFIG.maintenance_mode.is_read_only();
-    if skip_built_in_queues_for_maintenance {
-        tracing::info!(
-            "Maintenance mode is read-only: skipping built-in task queue worker registration."
-        );
-    }
-    if enable_built_in_queues && !skip_built_in_queues_for_maintenance {
-        task_queue_registry
-            .register_built_in_queues::<C, _, _>(
-                catalog_state.clone(),
-                secrets_state.clone(),
-                authorizer.clone(),
-                CONFIG.task_poll_interval,
-            )
-            .await;
-    }
+    register_built_in_task_queues::<C, _, _>(
+        &task_queue_registry,
+        enable_built_in_queues,
+        skip_built_in_queues_for_maintenance,
+        &catalog_state,
+        &secrets_state,
+        &authorizer,
+    )
+    .await;
 
     // Register additional task queues if provided
     // Registered task queues have interior mutability. A later registration of a task
@@ -600,6 +638,7 @@ async fn serve_inner<
             secrets: secrets_state,
             contract_verifiers: contract_verification,
             registered_task_queues,
+            running_task_labels: RunningTaskLabels::default(),
             events: dispatcher,
             license_status,
             build_info,
@@ -669,7 +708,7 @@ async fn serve_inner<
     service_ids.insert(metrics_handle.id(), "Metrics Server".to_string());
 
     spawn_process_services(
-        ProcessServices::new(CONFIG.serve_http_api, skip_built_in_queues_for_maintenance),
+        &ProcessService::select(CONFIG.serve_http_api, skip_built_in_queues_for_maintenance),
         tracker,
         &state.v1_state,
         &cancellation_token,
@@ -936,35 +975,30 @@ fn validate_authenticator_idp_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::ProcessServices;
+    use super::ProcessService;
 
     #[test]
     fn headless_workers_start_no_process_services() {
-        let all = ProcessServices {
-            endpoint_statistics: true,
-            oldest_due_sampler: true,
-            task_schedule_materializer: true,
-        };
-        let none = ProcessServices {
-            endpoint_statistics: false,
-            oldest_due_sampler: false,
-            task_schedule_materializer: false,
-        };
+        let read_only = [
+            ProcessService::EndpointStatistics,
+            ProcessService::OldestDueSampler,
+        ];
+        let all = [
+            read_only.as_slice(),
+            &[
+                ProcessService::RunningTaskLabels,
+                ProcessService::TaskScheduleMaterializer,
+            ],
+        ]
+        .concat();
         for (serve_http_api, read_only_maintenance, expected) in [
             (true, false, all),
-            (
-                true,
-                true,
-                ProcessServices {
-                    task_schedule_materializer: false,
-                    ..all
-                },
-            ),
-            (false, false, none),
-            (false, true, none),
+            (true, true, read_only.to_vec()),
+            (false, false, vec![]),
+            (false, true, vec![]),
         ] {
             assert_eq!(
-                ProcessServices::new(serve_http_api, read_only_maintenance),
+                ProcessService::select(serve_http_api, read_only_maintenance),
                 expected,
                 "serve_http_api: {serve_http_api}, read-only maintenance: {read_only_maintenance}"
             );

@@ -199,7 +199,7 @@ where
     let tabular_location = match entity_id {
         WarehouseTaskEntityId::Table { table_id } => {
             let drop_result =
-                C::drop_tabular(warehouse_id, table_id, true, trx.transaction()).await;
+                C::drop_tabular(warehouse_id, table_id, true, None, trx.transaction()).await;
 
             let location = match drop_result {
                 Err(DropTabularError::TabularNotFound(..)) => {
@@ -230,8 +230,14 @@ where
             location
         }
         WarehouseTaskEntityId::View { view_id } => {
-            let location = match C::drop_tabular(warehouse_id, view_id, true, trx.transaction())
-                .await
+            let location = match C::drop_tabular(
+                warehouse_id,
+                view_id,
+                true,
+                None,
+                trx.transaction(),
+            )
+            .await
             {
                 Err(DropTabularError::TabularNotFound(..)) => {
                     tracing::warn!(
@@ -263,6 +269,7 @@ where
                 warehouse_id,
                 generic_table_id,
                 true,
+                None,
                 trx.transaction(),
             )
             .await

@@ -4,7 +4,7 @@ description: "Contribute to Lakekeeper: development setup, pull request and CI e
 
 # Developer Guide
 
-All commits to main go through a PR. CI checks have to pass before merging the PR. Keep in mind that CI checks include lints. Before merge, commits are squashed, but GitHub is taking care of this, so don't worry. PR titles should follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). We encourage small and orthogonal PRs. If you want to work on a bigger feature, please open an issue and discuss it with us first.
+All commits to main go through a PR. CI checks have to pass before merging the PR. Keep in mind that CI checks include lints. Before merge, commits are squashed, but GitHub is taking care of this, so don't worry. PR titles should follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). Put `!` in the title when, and only when, the change is breaking as the [pull request template](https://github.com/lakekeeper/lakekeeper/blob/main/.github/PULL_REQUEST_TEMPLATE.md) defines it. A change to the Rust API alone is not breaking: list it under Downstream follow-up in the PR description. We encourage small and orthogonal PRs. If you want to work on a bigger feature, please open an issue and discuss it with us first.
 
 If you want to work on something but don't know what, take a look at our issues tagged with `help wanted`. To claim an open issue with no assignees, comment only `/assign` on the issue. If you're still unsure, please reach out to us via the [Lakekeeper Discord](https://discord.gg/jkAGG8p93B). If you have questions while working on something, please use the GitHub issue or our Discord. We are happy to guide you!
 
@@ -250,6 +250,12 @@ A fixture is compared by value, so the record must be deterministic. Pin generat
 `check-audit-format` compares fixtures on field paths and JSON types, not values. Containers record their own type, so `{}`, `[]` and an absent field stay distinct. Values are not compared, because a renamed value cannot be told apart from a more realistic test input, and a renamed value of a registered set already shows in the schema. A fixture whose name is gone is compared with the fixture that took its place: among the new names, the one closest to it. So a plain rename owes nothing, and a field dropped in a rename still counts as removed. Rename fixtures in a pull request of their own: a rename next to an unrelated new fixture can be paired with the wrong one. A fixture deleted with no new name is compared with every fixture left; what none of them records counts as removed: `major`.
 
 **Extend the corpus test.** `crates/lakekeeper-integration-tests/tests/integration/audit_corpus.rs` drives real requests through the service layer and validates every captured record against the committed schema. It catches what the schema cannot: a handler that stops emitting. Drive one more call through `CatalogServer` or `ApiServer` and raise `EXPECTED_RECORDS` by the number of records it emits. The count is exact so that capture silently dropping to zero fails. Run it with `just test-audit-corpus`; it needs the local Postgres from the [Initial setup](#initial-setup). Keep every test in that file on a current-thread runtime: capture is thread-local, so `flavor = "multi_thread"` captures nothing.
+
+Vend records (`storage_credentials_vended`) are switched on for a whole test process, so the corpus test for vend records is in a test binary of its own, `audit_vended_credentials`: `crates/lakekeeper-integration-tests/tests/audit_vended_credentials/corpus.rs`, with its own `EXPECTED_RECORDS`. It needs the local Postgres and an S3-compatible store with STS. Set the `LAKEKEEPER_TEST__S3_*` variables from [Test cloud storage profiles](#test-cloud-storage-profiles), then run the test binary:
+
+```sh
+cargo nextest run --profile s3_compat --all-features -p lakekeeper-integration-tests --test audit_vended_credentials
+```
 
 Outside `audit_format`: the fields the subscriber adds (`timestamp`, `level`, `message`, `target`, `span`, `spans`, `filename`, `line_number`) belong to `tracing-subscriber` and can change on a dependency upgrade. They are stripped before comparison, and `docs/docs/logging.md` states this as a contract.
 

@@ -88,16 +88,28 @@ impl AdlsLocation {
                     format!("ADLS path segment `{path_segment}` must not contain backslashes."),
                 ));
             }
-            // Reject segments whose decoded form would create silent
-            // path-divergence bugs. Our `Location` stores the raw URL input,
-            // but `url::Url::parse` (used by the SDK during request-URL
-            // construction) normalises encoded dot-segments and may decode
-            // `%2F`. The result is a Lakekeeper-side path that disagrees with
-            // what Azure actually receives. Reject up-front rather than let
-            // it surface as InvalidUri / silent 403 / wrong-path writes.
-            //   - `%20` (and other whitespace) → Azure rejects InvalidUri
-            //   - `%2E` / `%2E%2E` → `url::Url` strips, path silently shrinks
+            // Reject segments that would create silent path-divergence bugs.
+            // Our `Location` stores the raw URL input, but `url::Url::parse`
+            // (used by the SDK during request-URL construction) normalises
+            // encoded dot-segments and may decode `%2F`, and Azure drops
+            // trailing dots. The result is a Lakekeeper-side path that
+            // disagrees with what Azure stores.
+            //   - a segment that ends with a dot as stored, also before
+            //     trailing whitespace → Azure drops the dot, so `t.` addresses
+            //     `t`. `blob_name` escapes `%`, so `t%2E` reaches Azure as a
+            //     name that ends with `%2E`, and nothing is dropped.
+            //   - `%2E` / `%2E%2E` as the whole segment → `url::Url` strips,
+            //     path silently shrinks
+            //   - `%20` (and other whitespace) only → Azure rejects InvalidUri
             //   - `%2F` (or any encoded slash) → ambiguous nesting
+            if path_segment.trim_end().ends_with('.') {
+                return Err(InvalidLocationError::new(
+                    location_dbg.clone(),
+                    format!(
+                        "ADLS path segment `{path_segment}` must not end with a dot: Azure drops trailing dots, so the path would address another directory."
+                    ),
+                ));
+            }
             let decoded = percent_decode_str(path_segment).decode_utf8_lossy();
             let invalid = decoded.contains('/')
                 || decoded == "."
@@ -162,20 +174,25 @@ impl AdlsLocation {
         self.location.scheme()
     }
 
+    /// The path for the request URLs of the `azure_storage_datalake` SDK, percent-encoded
+    /// so that the SDK sends the stored path.
+    ///
+    /// The SDK builds the URL with `Url::join`, which parses the path: it takes `%XX` triplets
+    /// as already encoded (a stored `%41bc` would reach the server as `Abc`), ends the path at
+    /// `?` or `#`, and strips trailing spaces (a stored `t ` would address `t`). So `%`, `?`,
+    /// `#`, spaces and controls are encoded here, for the one decode pass of the server.
+    /// Query parameters take [`Self::path`]: the SDK encodes those itself.
     #[must_use]
     pub fn blob_name(&self) -> String {
-        // The azure_storage_datalake SDK constructs the wire URL via
-        // `Url::join`, which interprets `%XX` triplets in the blob name as
-        // already percent-encoded — so a stored blob name `%41bc` would go
-        // out on the wire as `%41bc` and the server would URL-decode it to
-        // `Abc`, aliasing two distinct keys. To keep the byte-literal model,
-        // pre-encode `%` (and the other URL-syntactic chars `?`/`#`) here so
-        // the SDK's join produces the right wire bytes for one server-side
-        // decode pass to land on our intended key.
         use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-        const SDK_ESCAPE: &AsciiSet = &CONTROLS.add(b'%').add(b'?').add(b'#');
-        let path = self.location.path().unwrap_or_default();
-        utf8_percent_encode(path, SDK_ESCAPE).to_string()
+        const SDK_ESCAPE: &AsciiSet = &CONTROLS.add(b'%').add(b'?').add(b'#').add(b' ');
+        utf8_percent_encode(self.path(), SDK_ESCAPE).to_string()
+    }
+
+    /// The path within the filesystem as stored, not encoded.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        self.location.path().unwrap_or_default()
     }
 
     /// Create a new `AdlsLocation` from a Location.
@@ -694,6 +711,11 @@ mod test {
             // dot-segments — `url::Url` normalises these, path silently shrinks
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2E/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2e%2e/bar",
+            // trailing dot — Azure drops it, `t.` addresses `t`
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo./bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t..",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t. /bar",
             // encoded slash — ambiguous nesting once decoded
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2F/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Fy/bar",
@@ -711,6 +733,11 @@ mod test {
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%20y/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Ey/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%5Cy/bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/.hidden/x.y",
+            // an encoded dot or space is part of the name, as stored
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2E",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2e/bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.%20",
         ] {
             let loc = Location::from_str(ok).unwrap();
             AdlsLocation::try_from_location(&loc, false)

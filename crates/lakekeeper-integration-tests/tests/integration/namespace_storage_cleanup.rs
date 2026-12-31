@@ -67,7 +67,7 @@ mod test {
     #[lakekeeper_storage_postgres::db_test]
     async fn test_purge_drop_with_nested_locations_on_memory_storage(pool: PgPool) {
         let mut profile = MemoryProfile::default();
-        profile.storage_layout =
+        profile.settings.storage_layout =
             Some(StorageLayout::try_new_full("{name}".to_string(), "{uuid}".to_string()).unwrap());
         let (ctx, warehouse) = SetupTestCatalog::builder()
             .pool(pool)
@@ -106,8 +106,8 @@ mod test {
         use lakekeeper::{
             api::management::v1::warehouse::TabularDeleteProfile,
             service::storage::{
-                AzCredential, GenericAdlsProfile, StorageCredential, StorageProfile,
-                storage_layout::StorageLayout,
+                AdlsConnection, AdlsStorageSettings, AzCredential, GenericAdlsProfile,
+                StorageCredential, StorageProfile, storage_layout::StorageLayout,
             },
         };
         use lakekeeper_integration_tests::setup;
@@ -122,15 +122,19 @@ mod test {
 
         fn adls_profile(storage_layout: Option<StorageLayout>) -> StorageProfile {
             GenericAdlsProfile {
-                filesystem: env("LAKEKEEPER_TEST__AZURE_STORAGE_FILESYSTEM"),
-                key_prefix: Some(format!("test-{}", uuid::Uuid::now_v7())),
-                account_name: env("LAKEKEEPER_TEST__AZURE_STORAGE_ACCOUNT_NAME"),
-                authority_host: None,
-                host: None,
-                sas_token_validity_seconds: None,
-                allow_alternative_protocols: false,
-                sas_enabled: true,
-                storage_layout,
+                connection: AdlsConnection {
+                    filesystem: env("LAKEKEEPER_TEST__AZURE_STORAGE_FILESYSTEM"),
+                    key_prefix: Some(format!("test-{}", uuid::Uuid::now_v7())),
+                    account_name: env("LAKEKEEPER_TEST__AZURE_STORAGE_ACCOUNT_NAME"),
+                    authority_host: None,
+                    host: None,
+                },
+                settings: AdlsStorageSettings {
+                    sas_token_validity_seconds: None,
+                    allow_alternative_protocols: false,
+                    sas_enabled: true,
+                    storage_layout,
+                },
             }
             .into()
         }

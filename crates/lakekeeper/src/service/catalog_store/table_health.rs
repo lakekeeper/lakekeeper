@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+
 use crate::{
     WarehouseId,
     api::{
@@ -10,8 +14,8 @@ use crate::{
     service::{
         CatalogStore, TableId, Transaction,
         table_health::{
-            EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            TableNeedingMeasurement, WarehouseToEnumerate,
+            EarlierEvaluation, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
+            TableToEvaluate,
         },
     },
 };
@@ -27,7 +31,7 @@ where
     /// each other. Call it before anything in the transaction touches the task row: a commit
     /// holds off the finish, then writes the task row.
     ///
-    /// Replaces the table's stored result unless that comes from a newer measurement version
+    /// Replaces the table's stored result unless that comes from a newer evaluation version
     /// ([`TableHealthWriteOutcome::NewerExists`]), the table is gone or staged
     /// ([`TableHealthWriteOutcome::TableGone`]), health is off for the table
     /// ([`TableHealthWriteOutcome::Skipped`]; its property turned off deletes the stored result),
@@ -85,6 +89,18 @@ where
         Self::health_not_before_impl(warehouse_id, table_ids, transaction).await
     }
 
+    /// The time of the table's last update, if the table was maintained since an evaluation read
+    /// `evaluated_snapshots`: an evaluated snapshot was removed, or a new snapshot replaces files.
+    async fn table_maintained_since(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        evaluated_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<Option<DateTime<Utc>>> {
+        Self::table_maintained_since_impl(warehouse_id, table_id, evaluated_snapshots, transaction)
+            .await
+    }
+
     /// Delete the stored health of the given tables.
     async fn delete_table_health(
         warehouse_id: WarehouseId,
@@ -95,45 +111,25 @@ where
     }
 
     /// A page of the warehouse's Iceberg tables, soft-deleted ones included and staged ones
-    /// left out, that have no stored result or one of a version older than `version`. Ordered by
-    /// table id, starting after `after`.
-    async fn list_tables_needing_measurement(
+    /// left out. Ordered by table id, starting after `after`. Tables where health is off are
+    /// included; the caller filters them by their `health_property`.
+    async fn list_tables_to_evaluate(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> super::Result<Vec<TableNeedingMeasurement>> {
-        Self::list_tables_needing_measurement_impl(warehouse_id, version, after, limit, transaction)
-            .await
+    ) -> super::Result<Vec<TableToEvaluate>> {
+        Self::list_tables_to_evaluate_impl(warehouse_id, after, limit, transaction).await
     }
 
-    /// Record that the warehouse's tables were enumerated for `version`. A newer recorded
-    /// version is kept.
-    async fn set_health_enumerated(
-        warehouse_id: WarehouseId,
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> super::Result<()> {
-        Self::set_health_enumerated_impl(warehouse_id, version, transaction).await
-    }
-
-    /// The warehouses without a recorded enumeration of `version` or a newer one.
-    async fn list_warehouses_to_enumerate(
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> super::Result<Vec<WarehouseToEnumerate>> {
-        Self::list_warehouses_to_enumerate_impl(version, transaction).await
-    }
-
-    /// Move each table's waiting `table_health` measurement to its `due` time if it waits
+    /// Move each table's waiting `table_health` evaluation to its `due` time if it waits
     /// longer. A waiting retry of a failed run moves only if `retry` is set.
-    async fn move_health_measurements_earlier(
+    async fn move_health_evaluations_earlier(
         warehouse_id: WarehouseId,
-        measurements: &[EarlierMeasurement],
+        evaluations: &[EarlierEvaluation],
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> super::Result<()> {
-        Self::move_health_measurements_earlier_impl(warehouse_id, measurements, transaction).await
+        Self::move_health_evaluations_earlier_impl(warehouse_id, evaluations, transaction).await
     }
 }
 

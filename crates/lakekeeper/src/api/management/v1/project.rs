@@ -8,8 +8,10 @@ use uuid::Uuid;
 pub use crate::service::{
     WarehouseStatus,
     storage::{
-        AzCredential, GcsCredential, GcsProfile, GcsServiceKey, GenericAdlsProfile, OneLakeProfile,
-        S3Credential, S3Profile, StorageCredential, StorageProfile,
+        AdlsConnection, AdlsStorageSettings, AzCredential, GcsConnection, GcsCredential,
+        GcsProfile, GcsServiceKey, GcsStorageSettings, GenericAdlsProfile, OneLakeConnection,
+        OneLakeProfile, OneLakeStorageSettings, S3Connection, S3Credential, S3Profile,
+        S3StorageSettings, StorageConnection, StorageCredential, StorageProfile,
     },
 };
 use crate::{
@@ -22,7 +24,7 @@ use crate::{
                 GetTaskQueueConfigResponse, SetTaskQueueConfigRequest,
                 get_task_queue_config as get_task_queue_config_from_store,
                 require_configurable_queue,
-                set_task_queue_config as set_task_queue_config_in_store,
+                set_task_queue_config as set_task_queue_config_in_store, validate_request_shape,
             },
         },
     },
@@ -459,6 +461,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
+        validate_request_shape(&request)?;
 
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;

@@ -1,5 +1,6 @@
 use std::{collections::HashMap, fmt::Formatter, sync::Arc, time::Duration};
 
+use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 use tokio::sync::RwLock;
 
 use crate::{
@@ -17,8 +18,18 @@ use crate::{
 
 pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> + Send + Sync>;
 
-/// Whether a queue is exposed via the schedule endpoint, and (under
-/// `open-api`) what payload schema its request body uses.
+/// Reads the payload of a manual schedule as the queue's registered payload type and returns the
+/// payload to store, see [`TaskData::into_stored_payload`](super::TaskData::into_stored_payload).
+/// A payload that does not read as that type is a `400`.
+pub type SchedulePayloadFn = Arc<
+    dyn Fn(serde_json::Value) -> Result<serde_json::Value, iceberg_ext::catalog::rest::ErrorModel>
+        + Send
+        + Sync,
+>;
+
+/// Whether a queue is exposed via the schedule endpoint, and whether the task control endpoints
+/// can move its tasks to a later time in the future. Under `open-api`, also what payload schema
+/// the schedule request body uses.
 ///
 /// Folds two coupled fields into one decision so a reader can't end up
 /// with `Disabled` + a meaningless payload schema, or `Enabled` while
@@ -27,10 +38,12 @@ pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> +
 #[derive(Clone)]
 pub enum UserScheduling {
     /// Not exposed via the schedule endpoint. The `OpenAPI` patcher omits
-    /// the queue's path; the endpoint rejects manual scheduling for this
-    /// queue with `400 QueueNotUserSchedulable`. Destructive or
-    /// lifecycle-managed queues (e.g. `tabular_purge`, `tabular_expiration`)
-    /// must use this so they can't be enqueued out-of-band.
+    /// the queue's path, and the endpoint refuses to enqueue a task of this
+    /// queue with `400 QueueNotUserSchedulable`. The task control endpoints
+    /// refuse a `run-at` that moves a task of this queue to a later time in
+    /// the future, with `400 TaskCannotBeMovedLater`. Destructive or
+    /// lifecycle-managed queues (e.g. `tabular_purge`, `soft_deletion`) must
+    /// use this.
     Disabled,
     /// Exposed via the schedule endpoint. `payload_schema` shapes the
     /// per-queue request body: `None` strips the `payload` field;
@@ -48,7 +61,8 @@ pub enum UserScheduling {
 }
 
 impl UserScheduling {
-    /// Whether the queue is exposed via the schedule endpoint.
+    /// Whether the queue is exposed via the schedule endpoint, and whether the task control
+    /// endpoints can move its tasks to a later time in the future.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::Disabled)
@@ -119,6 +133,17 @@ pub type ConfigCheckFn = Arc<
 /// the config cannot be parsed.
 type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
 
+/// The table health targets a saved config sets, see [`TaskConfig::table_health_targets`]. An
+/// error if the config cannot be parsed.
+pub(crate) type TableHealthTargetsFn =
+    fn(
+        serde_json::Value,
+    ) -> Result<TableHealthTargetOverrides, iceberg_ext::catalog::rest::ErrorModel>;
+
+fn table_health_targets_fn<T: TaskConfig>() -> TableHealthTargetsFn {
+    |raw_config| Ok(parse_queue_config::<T>(raw_config)?.table_health_targets())
+}
+
 #[derive(Clone)]
 struct RegisteredQueue {
     /// API configuration for this queue
@@ -133,12 +158,11 @@ struct RegisteredQueue {
     /// Pre-check called by the schedule endpoint. Wraps
     /// `T::check_schedule_eligibility` into a type-erased dispatch.
     schedule_eligibility_fn: ScheduleEligibilityFn,
-    /// Structural validator for the queue's task payload — deserialises the
-    /// caller-supplied JSON against the queue's `TaskData` type. The schedule
-    /// endpoint runs this before enqueueing so a malformed payload fails
-    /// fast with `400` instead of producing a task the worker can't decode
-    /// at pickup. Built from the `D` generic at `register_queue` time.
-    payload_validator_fn: ValidatorFn,
+    /// Reads the caller-supplied JSON as the queue's `TaskData` type and
+    /// returns the payload to store. The schedule endpoint runs this before
+    /// enqueueing, so a malformed payload fails with `400` and never reaches a
+    /// worker. Built from the `D` generic at `register_queue` time.
+    schedule_payload_fn: SchedulePayloadFn,
     /// Names this queue was known by before a rename. The config endpoints
     /// resolve these to the queue's current name so requests against an old
     /// `task-queue/{name}/config` path keep working. From
@@ -146,6 +170,8 @@ struct RegisteredQueue {
     legacy_names: Vec<&'static TaskQueueName>,
     /// From `TaskConfig::on_warehouse_delete` at registration time.
     on_warehouse_delete: OnWarehouseDelete,
+    /// From `TaskConfig::running_label` at registration time.
+    running_label: Option<&'static str>,
     /// From `TaskConfig::max_time_since_last_heartbeat` at registration time.
     max_time_since_last_heartbeat: chrono::Duration,
     /// Named resource demand ranges autoscalers ask for.
@@ -160,9 +186,10 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("config_check_fn", &"Fn(...)")
             .field("effective_config_fn", &"Fn(...)")
             .field("schedule_eligibility_fn", &"Fn(...)")
-            .field("payload_validator_fn", &"Fn(...)")
+            .field("schedule_payload_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
             .field("on_warehouse_delete", &self.on_warehouse_delete)
+            .field("running_label", &self.running_label)
             .field(
                 "max_time_since_last_heartbeat",
                 &self.max_time_since_last_heartbeat,
@@ -172,12 +199,16 @@ impl std::fmt::Debug for RegisteredQueue {
     }
 }
 
-/// A container for registered task queues that can be used for validation and API configuration.
+/// A container for registered task queues that can be used for validation and API configuration,
+/// and for the queues whose table health targets this process reads.
 /// This can be included in the Axum application state.
 #[derive(Clone, Default, Debug)]
 pub struct RegisteredTaskQueues {
     // Mapping of queue names to their configurations
     queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
 }
 
 impl RegisteredTaskQueues {
@@ -220,6 +251,24 @@ impl RegisteredTaskQueues {
             .get(queue_name)?
             .effective_config_fn;
         effective_config_fn(raw_config)
+    }
+
+    /// The queues whose table health targets this process reads, each with the function that
+    /// reads them from its config: the registered queues of scope [`QueueScope::Warehouse`] and
+    /// those of [`TaskQueueRegistry::register_table_health_targets`]. Sorted by name.
+    #[must_use]
+    pub(crate) async fn table_health_targets_fns(
+        &self,
+    ) -> Vec<(&'static TaskQueueName, TableHealthTargetsFn)> {
+        let mut v: Vec<_> = self
+            .table_health_targets
+            .read()
+            .await
+            .iter()
+            .map(|(name, f)| (*name, *f))
+            .collect();
+        v.sort_unstable_by_key(|(name, _)| *name);
+        v
     }
 
     /// Get the API configuration for all registered queues
@@ -302,17 +351,18 @@ impl RegisteredTaskQueues {
         v
     }
 
-    /// Structural payload validator for the schedule endpoint. Returns
-    /// `None` if the queue is not registered. Deserialises the
-    /// caller-supplied JSON against the queue's `TaskData` type; fails the
-    /// schedule request with `400` before enqueue if the shape is wrong.
+    /// The function that returns the payload a manual schedule stores, see
+    /// [`SchedulePayloadFn`]. Returns `None` if the queue is not registered.
     #[must_use]
-    pub async fn payload_validator_fn(&self, queue_name: &TaskQueueName) -> Option<ValidatorFn> {
+    pub async fn schedule_payload_fn(
+        &self,
+        queue_name: &TaskQueueName,
+    ) -> Option<SchedulePayloadFn> {
         self.queues
             .read()
             .await
             .get(queue_name)
-            .map(|q| Arc::clone(&q.payload_validator_fn))
+            .map(|q| Arc::clone(&q.schedule_payload_fn))
     }
 
     /// Eligibility pre-check for the schedule endpoint. Returns `None` if
@@ -330,8 +380,9 @@ impl RegisteredTaskQueues {
     }
 
     /// Whether a registered queue accepts manual scheduling via the
-    /// `task-queue/{name}/schedule` endpoint. Returns `None` if the queue is
-    /// not registered.
+    /// `task-queue/{name}/schedule` endpoint, and so whether the task control
+    /// endpoints may move its tasks to a later time in the future. Returns
+    /// `None` if the queue is not registered.
     #[must_use]
     pub async fn is_user_schedulable(&self, queue_name: &TaskQueueName) -> Option<bool> {
         self.queues
@@ -409,6 +460,28 @@ impl RegisteredTaskQueues {
             .collect()
     }
 
+    /// The queues with a [`TaskConfig::running_label`](super::TaskConfig::running_label). Sorted
+    /// by queue name.
+    #[cfg(feature = "router")]
+    pub(crate) async fn running_label_targets(&self) -> Vec<RunningLabelTarget> {
+        let mut targets: Vec<_> = self
+            .queues
+            .read()
+            .await
+            .iter()
+            .filter_map(|(name, q)| {
+                q.running_label.map(|label| RunningLabelTarget {
+                    queue_name: name,
+                    legacy_queue_names: q.legacy_names.clone(),
+                    max_time_since_last_heartbeat: q.max_time_since_last_heartbeat,
+                    label: format!("lakekeeper.{label}.running"),
+                })
+            })
+            .collect();
+        targets.sort_unstable_by_key(|target| target.queue_name);
+        targets
+    }
+
     /// Queues whose tasks are cancelled when their warehouse is deleted, each with its
     /// legacy names. Sorted by name, so concurrent deletes cancel the queues in the same order.
     #[must_use]
@@ -458,6 +531,18 @@ pub(crate) struct DemandTarget {
     pub(crate) resource_demand: super::TaskResourceDemandRange,
 }
 
+/// A queue with a running label, and the label.
+#[cfg(feature = "router")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningLabelTarget {
+    pub(crate) queue_name: &'static TaskQueueName,
+    pub(crate) legacy_queue_names: Vec<&'static TaskQueueName>,
+    /// Used where no task configuration of the queue sets a heartbeat timeout.
+    pub(crate) max_time_since_last_heartbeat: chrono::Duration,
+    /// `lakekeeper.<running label>.running`.
+    pub(crate) label: String,
+}
+
 #[cfg(feature = "router")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum DemandLookupError {
@@ -488,6 +573,10 @@ impl std::fmt::Debug for RegisteredTaskQueueWorker {
 pub struct TaskQueueRegistry {
     // Mapping of queue names to their configurations
     registered_queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
+
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
 
     // Mapping of queue names to their worker configuration
     task_workers: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredTaskQueueWorker>>>,
@@ -534,6 +623,7 @@ impl TaskQueueRegistry {
     pub fn new() -> Self {
         Self {
             registered_queues: Arc::new(RwLock::new(HashMap::new())),
+            table_health_targets: Arc::new(RwLock::new(HashMap::new())),
             task_workers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -552,12 +642,33 @@ impl TaskQueueRegistry {
         } = task_queue;
         let schema_validator_fn = |v| serde_json::from_value::<T>(v).map(|_| ());
         let schema_validator_fn = Arc::new(schema_validator_fn) as ValidatorFn;
-        // Structural payload validator: deserialises caller-supplied JSON
-        // against the queue's `TaskData` type. Fails fast at the schedule
-        // endpoint instead of letting a malformed payload land on the
-        // worker and fail at pickup.
-        let payload_validator_fn = |v| serde_json::from_value::<D>(v).map(|_| ());
-        let payload_validator_fn = Arc::new(payload_validator_fn) as ValidatorFn;
+        // Reads caller-supplied JSON as the queue's `TaskData` type, which
+        // decides the payload to store. A malformed payload fails at the
+        // schedule endpoint and never reaches a worker.
+        let schedule_payload_fn: SchedulePayloadFn = Arc::new(move |v: serde_json::Value| {
+            serde_json::from_value::<D>(v.clone())
+                .map_err(|e| {
+                    iceberg_ext::catalog::rest::ErrorModel::bad_request(
+                        format!(
+                            "Payload does not match queue '{queue_name}' schema. \
+                             The schedulable queues today take no payload; omit the field \
+                             unless the queue documents a specific shape. Underlying error: {e}"
+                        ),
+                        "InvalidTaskPayload",
+                        Some(Box::new(e)),
+                    )
+                })?
+                .into_stored_payload(v)
+                .map_err(|e| {
+                    iceberg_ext::catalog::rest::ErrorModel::internal(
+                        format!(
+                            "Failed to serialize the payload to store for queue '{queue_name}'."
+                        ),
+                        "TaskPayloadSerializationError",
+                        Some(Box::new(e)),
+                    )
+                })
+        });
         let config_check_fn: ConfigCheckFn =
             Arc::new(|raw_config| T::check_config(&parse_queue_config::<T>(raw_config)?));
         let effective_config_fn: EffectiveConfigFn = |raw_config| {
@@ -594,14 +705,21 @@ impl TaskQueueRegistry {
                 config_check_fn,
                 effective_config_fn,
                 schedule_eligibility_fn,
-                payload_validator_fn,
+                schedule_payload_fn,
                 legacy_names: T::legacy_queue_names(),
                 on_warehouse_delete: T::on_warehouse_delete(),
+                running_label: T::running_label(),
                 max_time_since_last_heartbeat: T::max_time_since_last_heartbeat(),
                 demand_classes: Vec::new(),
             },
         ) {
             tracing::warn!("Overwriting registration for queue `{queue_name}`");
+        }
+        if let QueueScope::Warehouse = scope {
+            self.table_health_targets
+                .write()
+                .await
+                .insert(queue_name, table_health_targets_fn::<T>());
         }
 
         self.task_workers.write().await.insert(
@@ -611,6 +729,19 @@ impl TaskQueueRegistry {
                 num_workers,
             },
         );
+        self
+    }
+
+    /// Makes table health in this process read the targets ([`TaskConfig::table_health_targets`])
+    /// from the warehouse configs saved for the queue [`TaskConfig::queue_name`] of `T`, without
+    /// registering the queue. Registering the queue with scope [`QueueScope::Warehouse`] does this
+    /// too. Call it in each process that runs table health workers but does not register the
+    /// queue, so that every process judges the tables by the same targets.
+    pub async fn register_table_health_targets<T: TaskConfig>(&self) -> &Self {
+        self.table_health_targets
+            .write()
+            .await
+            .insert(T::queue_name(), table_health_targets_fn::<T>());
         self
     }
 
@@ -654,8 +785,8 @@ impl TaskQueueRegistry {
         poll_interval: Duration,
     ) -> &Self {
         use super::{
-            table_health_enumeration_queue, table_health_queue, tabular_expiration_queue,
-            tabular_purge_queue, task_log_cleanup_queue,
+            table_health_queue, tabular_expiration_queue, tabular_purge_queue,
+            task_log_cleanup_queue,
         };
 
         let catalog_state_clone_for_tabular_expiration = catalog_state.clone();
@@ -739,8 +870,6 @@ impl TaskQueueRegistry {
         })
         .await;
 
-        table_health_enumeration_queue::register::<C>(self, catalog_state.clone(), poll_interval)
-            .await;
         table_health_queue::register::<C, S>(
             self,
             catalog_state,
@@ -760,6 +889,7 @@ impl TaskQueueRegistry {
             // so that tasks that register later are reflected to the state
             // that previously registered tasks have a reference to.
             queues: self.registered_queues.clone(),
+            table_health_targets: self.table_health_targets.clone(),
         }
     }
 
@@ -1450,7 +1580,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_payload_validator_dispatches_through_registry() {
+    async fn test_schedule_payload_dispatches_through_registry() {
         static EMPTY_QN: LazyLock<TaskQueueName> = LazyLock::new(|| "empty-payload".into());
         static REQUIRED_FIELD_QN: LazyLock<TaskQueueName> =
             LazyLock::new(|| "required-field-payload".into());
@@ -1513,29 +1643,42 @@ mod test {
             })
             .await;
 
-        let empty_validator = queues
-            .payload_validator_fn(&EMPTY_QN)
+        let empty_payload = queues
+            .schedule_payload_fn(&EMPTY_QN)
             .await
             .expect("empty queue registered");
         // Empty queue accepts the canonical `{}` the endpoint defaults to.
-        assert!(empty_validator(serde_json::json!({})).is_ok());
+        assert_eq!(
+            empty_payload(serde_json::json!({})).unwrap(),
+            serde_json::json!({})
+        );
+        // A payload type that keeps the default stores the request payload unchanged.
+        assert_eq!(
+            empty_payload(serde_json::json!({"extra": 1})).unwrap(),
+            serde_json::json!({"extra": 1})
+        );
 
-        let required_validator = queues
-            .payload_validator_fn(&REQUIRED_FIELD_QN)
+        let required_payload = queues
+            .schedule_payload_fn(&REQUIRED_FIELD_QN)
             .await
             .expect("required-field queue registered");
         // Required-field queue rejects `{}` (the endpoint's default) when the
-        // payload type has a non-optional field — proving an empty-default
-        // payload doesn't silently slip past validation for queues that
-        // actually need shape.
-        assert!(
-            required_validator(serde_json::json!({})).is_err(),
-            "required-field payload must reject empty `{{}}`"
+        // payload type has a non-optional field.
+        let error = required_payload(serde_json::json!({}))
+            .expect_err("required-field payload must reject empty `{}`");
+        assert_eq!(
+            (error.code, error.r#type.as_str(), error.message.as_str()),
+            (
+                400,
+                "InvalidTaskPayload",
+                "Payload does not match queue 'required-field-payload' schema. The schedulable \
+                 queues today take no payload; omit the field unless the queue documents a \
+                 specific shape. Underlying error: missing field `must_have`"
+            )
         );
-        // Correct shape passes.
-        assert!(
-            required_validator(serde_json::json!({"must_have": "yes"})).is_ok(),
-            "valid shape must pass"
+        assert_eq!(
+            required_payload(serde_json::json!({"must_have": "yes"})).unwrap(),
+            serde_json::json!({"must_have": "yes"})
         );
     }
 
@@ -1714,6 +1857,73 @@ mod test {
                 "{queue_name} {class:?}"
             );
         }
+    }
+
+    #[cfg(feature = "router")]
+    #[tokio::test]
+    async fn running_label_targets_list_only_queues_with_a_label() {
+        static A: LazyLock<TaskQueueName> = LazyLock::new(|| "a".into());
+        static A_LEGACY: LazyLock<TaskQueueName> = LazyLock::new(|| "old-a".into());
+        static B: LazyLock<TaskQueueName> = LazyLock::new(|| "b".into());
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct ACfg {}
+        impl TaskConfig for ACfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &A
+            }
+            fn legacy_queue_names() -> Vec<&'static TaskQueueName> {
+                vec![&A_LEGACY]
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(90)
+            }
+            fn running_label() -> Option<&'static str> {
+                Some("a-label")
+            }
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct BCfg {}
+        impl TaskConfig for BCfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &B
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(60)
+            }
+        }
+
+        let registration = |queue_name| QueueRegistration {
+            queue_name,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            user_scheduling: UserScheduling::Disabled,
+            user_configuration: UserConfiguration::Enabled,
+        };
+        let registry = TaskQueueRegistry::new();
+        registry
+            .register_queue::<ACfg, TestPayload>(registration(&A))
+            .await;
+        registry
+            .register_queue::<BCfg, TestPayload>(registration(&B))
+            .await;
+
+        assert_eq!(
+            registry
+                .registered_task_queues()
+                .running_label_targets()
+                .await,
+            vec![RunningLabelTarget {
+                queue_name: &A,
+                legacy_queue_names: vec![&A_LEGACY],
+                max_time_since_last_heartbeat: chrono::Duration::seconds(90),
+                label: "lakekeeper.a-label.running".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]

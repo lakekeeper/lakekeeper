@@ -5,7 +5,7 @@ pub mod publisher;
 pub mod types;
 
 pub use catalog::{CatalogStoreReader, EventCatalog};
-pub use context::APIEventContext;
+pub use context::{APIEventContext, DecidedAuthorization};
 pub use dispatch::{EventDispatcher, EventListener};
 pub use publisher::{
     CloudEventBackend, CloudEventsMessage, CloudEventsPublisher,

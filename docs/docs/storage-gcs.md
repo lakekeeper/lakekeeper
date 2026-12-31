@@ -108,3 +108,5 @@ GCS returns `responseHeader` as the allowed request headers of a preflight, and 
 ## Updating the Storage Profile
 
 `bucket` and `key-prefix` cannot change on `update-storage-profile`. An update that omits `storage-layout` keeps the current layout.
+
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).

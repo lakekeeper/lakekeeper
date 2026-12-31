@@ -79,7 +79,7 @@ async fn read_policy(
     let Ok(storage) = profile.lakekeeper_io(credential).await else {
         return Ok(PolicyRead::ClientUnavailable);
     };
-    match storage.bucket_policy(&profile.bucket).await {
+    match storage.bucket_policy(&profile.connection.bucket).await {
         Ok(Some(policy)) => Ok(PolicyRead::Found(policy)),
         Ok(None) => Ok(PolicyRead::Missing),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(PolicyRead::Denied),
@@ -97,8 +97,8 @@ struct Scope<'a> {
 impl<'a> Scope<'a> {
     fn of(profile: &'a StackitProfile) -> Self {
         Self {
-            bucket: &profile.bucket,
-            key_prefix: profile.key_prefix.as_deref(),
+            bucket: &profile.connection.bucket,
+            key_prefix: profile.connection.key_prefix.as_deref(),
         }
     }
 
@@ -435,7 +435,9 @@ fn quoted(values: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::storage::{MemoryProfile, validation::ValidationCheckStatus};
+    use crate::service::storage::{
+        MemoryProfile, StackitConnection, StackitStorageSettings, validation::ValidationCheckStatus,
+    };
 
     const LAKEKEEPER: &str =
         "urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3";
@@ -694,10 +696,15 @@ mod tests {
     #[test]
     fn the_scope_comes_from_the_profile() {
         let profile = StackitProfile::builder()
-            .bucket("my-bucket".to_string())
-            .region("eu01".to_string())
-            .key_prefix("lakekeeper".to_string())
+            .connection(
+                StackitConnection::builder()
+                    .bucket("my-bucket".to_string())
+                    .region("eu01".to_string())
+                    .key_prefix("lakekeeper".to_string())
+                    .build(),
+            )
             .credentials_group_urn(LAKEKEEPER.to_string())
+            .settings(StackitStorageSettings::builder().build())
             .build();
         let scope = Scope::of(&profile);
         assert_eq!(scope.bucket, "my-bucket");

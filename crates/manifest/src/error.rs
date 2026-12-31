@@ -4,12 +4,105 @@ pub use lakekeeper_io::{
     RetryableErrorKind,
 };
 
+/// Why a file can't be parsed or rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseErrorKind {
+    /// The content is not valid, or an edit sets a value that the file does not hold or cannot
+    /// hold.
+    Invalid,
+    /// A part of the file, or of the file a rewrite writes, is larger than the readers accept.
+    /// The content can be valid.
+    TooLarge,
+}
+
 #[derive(thiserror::Error, Debug)]
 #[error("Failed to parse content of file `{path}` as {target_type} - {reason}")]
 pub struct ParseError {
+    pub kind: ParseErrorKind,
     pub target_type: String,
     pub reason: String,
     pub path: String,
+}
+
+/// Why a file or a block of it is refused.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    kind: ParseErrorKind,
+    reason: String,
+}
+
+impl Refusal {
+    pub(crate) fn too_large(reason: String) -> Self {
+        Self {
+            kind: ParseErrorKind::TooLarge,
+            reason,
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            kind: ParseErrorKind::Invalid,
+            reason,
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+/// Builds the [`ParseError`]s of one file.
+#[derive(Debug, Clone, Copy)]
+pub struct ParseErrors<'a> {
+    target_type: &'static str,
+    path: &'a str,
+}
+
+impl<'a> ParseErrors<'a> {
+    /// The errors of the file at `path`. `target_type` names the kind of file, such as
+    /// `Manifest List`.
+    #[must_use]
+    pub fn new(target_type: &'static str, path: &'a str) -> Self {
+        Self { target_type, path }
+    }
+
+    pub(crate) fn manifest_list(path: &'a str) -> Self {
+        Self::new("Manifest List", path)
+    }
+
+    pub(crate) fn manifest(path: &'a str) -> Self {
+        Self::new("Manifest (Avro)", path)
+    }
+
+    pub(crate) fn position_delete_file(path: &'a str) -> Self {
+        Self::new("Position Delete File (Avro)", path)
+    }
+
+    /// An error of kind [`ParseErrorKind::Invalid`].
+    #[must_use]
+    pub fn invalid(&self, reason: impl Into<String>) -> ParseError {
+        self.of(reason.into())
+    }
+
+    /// An error of kind [`ParseErrorKind::TooLarge`].
+    #[must_use]
+    pub fn too_large(&self, reason: impl Into<String>) -> ParseError {
+        self.of(Refusal::too_large(reason.into()))
+    }
+
+    pub(crate) fn of(&self, refusal: impl Into<Refusal>) -> ParseError {
+        let Refusal { kind, reason } = refusal.into();
+        ParseError {
+            kind,
+            target_type: self.target_type.to_string(),
+            reason,
+            path: self.path.to_string(),
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

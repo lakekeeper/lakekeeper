@@ -43,9 +43,9 @@ use crate::{
             resolve_tabular_batch_by_id_in_warehouse, resolve_view_by_id, resolve_warehouse_by_id,
         },
         tasks::{
-            CancelTasksFilter, ResolvedTaskEntity, TaskDetailsScope, TaskEntity, TaskFilter,
-            TaskId, TaskInfo, TaskIntermediateStatus, TaskMetadata, TaskOutcome, TaskQueueName,
-            TaskResolveScope, WarehouseTaskEntityId,
+            CancelTasksFilter, MovedTask, RegisteredTaskQueues, ResolvedTaskEntity,
+            TaskDetailsScope, TaskEntity, TaskFilter, TaskId, TaskInfo, TaskIntermediateStatus,
+            TaskMetadata, TaskOutcome, TaskQueueName, TaskResolveScope, WarehouseTaskEntityId,
             tabular_expiration_queue::{
                 LEGACY_QUEUE_NAME as SOFT_DELETION_LEGACY_QUEUE_NAME,
                 QUEUE_NAME as SOFT_DELETION_QUEUE_NAME,
@@ -72,18 +72,12 @@ const SCHEDULE_TASK_PERMISSION_GENERIC_TABLE: CatalogGenericTableAction =
     CatalogGenericTableAction::ControlTasks;
 const SCHEDULE_TASK_WAREHOUSE_PERMISSION: CatalogWarehouseAction =
     CatalogWarehouseAction::ControlAllTasks;
-/// Maximum number of days the `task-queue/{name}/schedule` endpoint accepts
-/// for `scheduled-for`. Bounds operator typos that would otherwise
-/// permanently occupy the active-task slot for a `(warehouse, entity, queue)`
-/// triple and silently disable adaptive (hook-fired) scheduling.
-///
-/// Independent of any queue's `maximum_interval_seconds` adaptive ceiling
-/// (e.g. ROF defaults to 90 days). An operator scheduling 200 days out is
-/// accepted here but the adaptive scheduler would never have targeted that
-/// far — the task occupies the slot until it runs or is cancelled. We
-/// don't cross-reference per-queue ceilings to keep this layer queue-agnostic;
-/// queues with shorter ceilings should document the divergence in their
-/// operator guide.
+/// Maximum number of days ahead that `scheduled-for` accepts on the
+/// `task-queue/{name}/schedule` endpoint. A `run-at` on the task control endpoints
+/// can move a task to a later time at most this many days from now. A task that
+/// waits for a time far ahead holds its slot for its entity and queue, so no other
+/// run of that queue for the entity can be enqueued until the task runs or someone
+/// cancels it. Such a time is usually a typo.
 const MAX_SCHEDULE_HORIZON_DAYS: i64 = 365;
 const CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION: CatalogWarehouseAction =
     CatalogWarehouseAction::GetAllTasks;
@@ -678,6 +672,11 @@ pub enum ControlTaskAction {
     /// Run the task at the specified time, moving the `scheduled_for` time to the provided timestamp.
     /// Affects only tasks in `Scheduled` or `Stopping` state.
     /// Timestamps must be in RFC 3339 format.
+    /// A `run-at` that would move a task to a later time in the future fails with
+    /// `400 TaskCannotBeMovedLater` if the task's queue has no schedule endpoint or is not known to
+    /// this server, and otherwise with `400 ScheduledForTooFarInFuture` if the time is more than
+    /// 365 days in the future. No task of the request moves then. If several tasks are refused,
+    /// the error names the first of them in `task-ids`.
     #[serde(rename_all = "kebab-case")]
     RunAt {
         /// The time to run the task at
@@ -796,7 +795,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     }
 
     /// Control a task (stop or cancel)
-    #[allow(clippy::too_many_lines)]
     async fn control_tasks(
         warehouse_id: WarehouseId,
         query: ControlTasksRequest,
@@ -806,26 +804,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         if query.task_ids.is_empty() {
             return Ok(());
         }
-
-        if query.task_ids.len() > 100 {
-            return Err(ErrorModel::bad_request(
-                "Cannot control more than 100 tasks at once.",
-                "TooManyTasks",
-                None,
-            )
-            .into());
-        }
-
-        // Each task id may only appear once
-        let unique_task_ids: HashSet<TaskId> = query.task_ids.iter().copied().collect();
-        if unique_task_ids.len() != query.task_ids.len() {
-            return Err(ErrorModel::bad_request(
-                "Duplicate task IDs are not allowed in the request.",
-                "DuplicateTaskIds",
-                None,
-            )
-            .into());
-        }
+        validate_control_tasks_request(&query)?;
 
         // -------------------- AUTHZ --------------------
         let event_ctx = APIEventContext::for_warehouse(
@@ -867,37 +846,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = Arc::new(event_ctx.resolve(tabular_expiration_entities));
 
         // -------------------- Business Logic --------------------
-        let task_ids = &event_ctx.action().task_ids;
-        let mut undropped = Vec::new();
+        let ControlTasksRequest { action, task_ids } = event_ctx.action();
         let mut t = C::Transaction::begin_write(catalog_state).await?;
-        match event_ctx.action().action {
-            ControlTaskAction::Stop => C::stop_tasks(task_ids, t.transaction()).await?,
-            ControlTaskAction::Cancel => {
-                if !event_ctx.resolved().is_empty() {
-                    undropped = C::clear_tabular_deleted_at_for_tasks(
-                        event_ctx.resolved(),
-                        task_ids,
-                        warehouse_id,
-                        t.transaction(),
-                    )
-                    .await.map_err(|e| e.append_detail("Some of the specified tasks are tabular expiration / soft-deletion tasks that require Table undrop."))?;
-                }
-                C::cancel_scheduled_tasks(
-                    None,
-                    &[],
-                    CancelTasksFilter::TaskIds(task_ids.clone()),
-                    true,
-                    t.transaction(),
-                )
-                .await?;
-            }
-            ControlTaskAction::RunNow => {
-                C::run_tasks_at(task_ids, None, t.transaction()).await?;
-            }
-            ControlTaskAction::RunAt { scheduled_for } => {
-                C::run_tasks_at(task_ids, Some(scheduled_for), t.transaction()).await?;
-            }
-        }
+        let undropped = if *action == ControlTaskAction::Cancel && !event_ctx.resolved().is_empty()
+        {
+            C::clear_tabular_deleted_at_for_tasks(
+                event_ctx.resolved(),
+                task_ids,
+                warehouse_id,
+                t.transaction(),
+            )
+            .await.map_err(|e| e.append_detail("Some of the specified tasks are tabular expiration / soft-deletion tasks that require Table undrop."))?
+        } else {
+            Vec::new()
+        };
+        apply_control_task_action::<C>(
+            &context.v1_state.registered_task_queues,
+            action,
+            task_ids,
+            t.transaction(),
+        )
+        .await?;
         t.commit().await?;
 
         if !undropped.is_empty() {
@@ -967,7 +936,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // -------------------- Business Logic --------------------
-        let entity_name = tabular_info.tabular_ident().clone().into_name_parts();
+        let entity_name = tabular_info
+            .canonical_tabular_ident()
+            .clone()
+            .into_name_parts();
         let entity_id = match &tabular_info {
             ViewOrTableInfo::Table(t) => WarehouseTaskEntityId::Table {
                 table_id: t.tabular_id,
@@ -1076,34 +1048,15 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         Ok(GetProjectTaskDetailsResponse::try_from(task_details)?)
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn control_project_tasks(
         query: ControlTasksRequest,
         context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
     ) -> Result<()> {
-        if query.task_ids.len() > 100 {
-            return Err(ErrorModel::bad_request(
-                "Cannot control more than 100 tasks at once.",
-                "TooManyTasks",
-                None,
-            )
-            .into());
-        }
         if query.task_ids.is_empty() {
             return Ok(());
         }
-
-        // Each task id may only appear once
-        let unique_task_ids: HashSet<TaskId> = query.task_ids.iter().copied().collect();
-        if unique_task_ids.len() != query.task_ids.len() {
-            return Err(ErrorModel::bad_request(
-                "Duplicate task IDs are not allowed in the request.",
-                "DuplicateTaskIds",
-                None,
-            )
-            .into());
-        }
+        validate_control_tasks_request(&query)?;
 
         // -------------------- AUTHZ --------------------
         let project_id = request_metadata.require_project_id(None)?;
@@ -1134,27 +1087,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await?;
 
         // -------------------- Business Logic --------------------
-        let task_ids: Vec<TaskId> = query.task_ids;
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
-        match query.action {
-            ControlTaskAction::Stop => C::stop_tasks(&task_ids, t.transaction()).await?,
-            ControlTaskAction::Cancel => {
-                C::cancel_scheduled_tasks(
-                    None,
-                    &[],
-                    CancelTasksFilter::TaskIds(task_ids),
-                    true,
-                    t.transaction(),
-                )
-                .await?;
-            }
-            ControlTaskAction::RunNow => {
-                C::run_tasks_at(&task_ids, None, t.transaction()).await?;
-            }
-            ControlTaskAction::RunAt { scheduled_for } => {
-                C::run_tasks_at(&task_ids, Some(scheduled_for), t.transaction()).await?;
-            }
-        }
+        apply_control_task_action::<C>(
+            &context.v1_state.registered_task_queues,
+            &query.action,
+            &query.task_ids,
+            t.transaction(),
+        )
+        .await?;
         t.commit().await?;
 
         Ok(())
@@ -1429,6 +1369,8 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
         )
         .await
 }
+
+/// Returns the warehouse and the tabulars of the soft-deletion tasks of the request.
 async fn check_control_tasks_authorization<
     A: Authorizer + Clone,
     C: CatalogStore,
@@ -1540,39 +1482,166 @@ async fn check_control_tasks_authorization<
     Ok((warehouse, tabular_expiration_entities))
 }
 
-/// Pure validation that runs before `AuthZ` on the schedule endpoint.
+/// Checks a control request before authorization.
+fn validate_control_tasks_request(query: &ControlTasksRequest) -> Result<()> {
+    if query.task_ids.len() > 100 {
+        return Err(ErrorModel::bad_request(
+            "Cannot control more than 100 tasks at once.",
+            "TooManyTasks",
+            None,
+        )
+        .into());
+    }
+
+    // Each task id may only appear once
+    let unique_task_ids: HashSet<TaskId> = query.task_ids.iter().copied().collect();
+    if unique_task_ids.len() != query.task_ids.len() {
+        return Err(ErrorModel::bad_request(
+            "Duplicate task IDs are not allowed in the request.",
+            "DuplicateTaskIds",
+            None,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuses a `run-at` to `scheduled_for` that moved a task to a later time in the future that is
+/// not allowed. The caller must not commit after an error, so that no task of the request moves.
+/// The error names the first refused task in the order of `task_ids`.
 ///
-/// Only request-shape limits live here. Entity-type rules (e.g. "this
-/// operation doesn't support views") belong in each queue's
-/// `check_schedule_eligibility` impl, since they're queue-specific.
-///
-/// What this does check:
-/// - `scheduled-for` more than `MAX_SCHEDULE_HORIZON_DAYS` in the future
-///   would occupy the unique-index slot for `(warehouse, entity, queue)`
-///   and silently block adaptive (hook-fired) enqueues until an admin
-///   notices and cancels the row. Most often a year-typo.
-///
-/// `now` is passed in so tests get deterministic horizon checks.
+/// The server decides when a task of a queue registered with
+/// [`UserScheduling::Disabled`](crate::service::tasks::UserScheduling::Disabled) runs: a caller
+/// can run it sooner, but cannot hold it back. For a queue it does not register, the server cannot
+/// tell whether the queue allows the move. Both get `TaskCannotBeMovedLater`. A task of any other
+/// queue can move to a later time at most [`MAX_SCHEDULE_HORIZON_DAYS`] days from now; a time
+/// further ahead gets `ScheduledForTooFarInFuture`.
+async fn refuse_moving_tasks_later(
+    task_queues: &RegisteredTaskQueues,
+    task_ids: &[TaskId],
+    scheduled_for: chrono::DateTime<chrono::Utc>,
+    moved: &HashMap<TaskId, MovedTask>,
+) -> Result<()> {
+    let now = chrono::Utc::now();
+    if scheduled_for <= now {
+        return Ok(());
+    }
+    for task_id in task_ids {
+        // A task that runs or has ended is not moved.
+        let Some(task) = moved.get(task_id) else {
+            continue;
+        };
+        let before = task.scheduled_for_before_move;
+        if scheduled_for <= before {
+            continue;
+        }
+        let (message, error_type) = match task_queues.resolve_queue_name(&task.queue_name).await {
+            Some(queue_name) => {
+                if task_queues.is_user_schedulable(queue_name).await != Some(true) {
+                    (
+                        format!(
+                            "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. A \
+                             task of this queue cannot be moved to a later time in the future."
+                        ),
+                        "TaskCannotBeMovedLater",
+                    )
+                } else if beyond_schedule_horizon(scheduled_for, now) {
+                    (
+                        format!(
+                            "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. \
+                             It cannot be moved to a later time more than \
+                             {MAX_SCHEDULE_HORIZON_DAYS} days in the future (got {scheduled_for})."
+                        ),
+                        "ScheduledForTooFarInFuture",
+                    )
+                } else {
+                    continue;
+                }
+            }
+            None => (
+                format!(
+                    "Task '{task_id}' of queue '{}' is scheduled for {before}. This server does \
+                     not know the queue, so the task cannot be moved to a later time in the \
+                     future.",
+                    task.queue_name
+                ),
+                "TaskCannotBeMovedLater",
+            ),
+        };
+        return Err(ErrorModel::bad_request(message, error_type, None).into());
+    }
+    Ok(())
+}
+
+/// Applies `action` to the tasks `task_ids`. A refused `run-at` returns its error after it moved
+/// the tasks, so the caller must not commit the transaction then.
+async fn apply_control_task_action<C: CatalogStore>(
+    task_queues: &RegisteredTaskQueues,
+    action: &ControlTaskAction,
+    task_ids: &[TaskId],
+    transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
+) -> Result<()> {
+    match action {
+        ControlTaskAction::Stop => C::stop_tasks(task_ids, transaction).await,
+        ControlTaskAction::Cancel => {
+            C::cancel_scheduled_tasks(
+                None,
+                &[],
+                CancelTasksFilter::TaskIds(task_ids.to_vec()),
+                true,
+                transaction,
+            )
+            .await
+        }
+        ControlTaskAction::RunNow => C::run_tasks_at(task_ids, None, transaction)
+            .await
+            .map(|_| ()),
+        ControlTaskAction::RunAt { scheduled_for } => {
+            // The database keeps task times to the microsecond, so a repeated request equals the
+            // time it stored.
+            let scheduled_for = chrono::SubsecRound::trunc_subsecs(*scheduled_for, 6);
+            let moved = C::run_tasks_at(task_ids, Some(scheduled_for), transaction).await?;
+            refuse_moving_tasks_later(task_queues, task_ids, scheduled_for, &moved).await
+        }
+    }
+}
+
+/// Checks a schedule request before authorization.
 fn validate_schedule_request_static_checks(
     request: &crate::api::management::v1::task_queue::ScheduleTaskRequest,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     if let Some(when) = request.scheduled_for {
-        let max_horizon = now + chrono::Duration::days(MAX_SCHEDULE_HORIZON_DAYS);
-        if when > max_horizon {
-            return Err(ErrorModel::bad_request(
-                format!(
-                    "`scheduled-for` cannot be more than {MAX_SCHEDULE_HORIZON_DAYS} days \
-                     in the future (got {when}). Use a closer timestamp or omit the field \
-                     to run on the next worker poll."
-                ),
-                "ScheduledForTooFarInFuture",
-                None,
-            )
-            .into());
-        }
+        require_within_schedule_horizon(when, now)?;
     }
 
+    Ok(())
+}
+
+/// Whether `scheduled_for` is more than [`MAX_SCHEDULE_HORIZON_DAYS`] after `now`.
+fn beyond_schedule_horizon(
+    scheduled_for: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    scheduled_for > now + chrono::Duration::days(MAX_SCHEDULE_HORIZON_DAYS)
+}
+
+/// Refuses a `scheduled-for` more than [`MAX_SCHEDULE_HORIZON_DAYS`] after `now`.
+fn require_within_schedule_horizon(
+    scheduled_for: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    if beyond_schedule_horizon(scheduled_for, now) {
+        return Err(ErrorModel::bad_request(
+            format!(
+                "`scheduled-for` cannot be more than {MAX_SCHEDULE_HORIZON_DAYS} days in the \
+                 future (got {scheduled_for}). Use a closer timestamp."
+            ),
+            "ScheduledForTooFarInFuture",
+            None,
+        )
+        .into());
+    }
     Ok(())
 }
 

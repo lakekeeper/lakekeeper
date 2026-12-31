@@ -18,6 +18,7 @@ use crate::{
         authz::{AuthZGenericTableOps as _, Authorizer, CatalogGenericTableAction},
         events::{APIEventContext, context::ResolvedGenericTable},
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
+        storage::VendEndpoint,
     },
 };
 
@@ -97,13 +98,14 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
                 &info.location,
                 storage_permissions,
                 &request_metadata,
-                &info,
+                &gt_tabular,
             )
-            .await?;
+            .await?
+            .release(VendEndpoint::LoadGenericTable, &state.v1_state.events);
 
         let creds = table_config.storage_credentials(&info.location);
 
-        (Some(table_config.config.into()), creds)
+        (Some(table_config.into_response_config().into()), creds)
     } else {
         (None, None)
     };

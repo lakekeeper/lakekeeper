@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use http::StatusCode;
 use iceberg_ext::catalog::rest::ErrorModel;
@@ -11,25 +11,29 @@ use crate::{
         InvalidNamespaceIdentifier, NamespaceId, NamespaceIdentOrId, NamespaceNotFound,
         NamespaceWithParent, ResolvedWarehouse, SerializationError,
         authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogNamespaceAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
+            CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError, MustUse,
+            UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            decided_together,
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
-            delegate_authorization_failure_source,
+            AuthorizationFailureReason, AuthorizationFailureSource, DecidedAuthorization,
+            context::EntityType, delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, MissingObject, NamespaceDecisionScope, ObjectBatchDecisionScope,
-            TagsOfRequestedObjects, namespace_tag_targets, require_decision_tags,
+            AwaitingAuthorization, FoundOrMissing, MissingObject, NamespaceDecisionScope,
+            ObjectBatchDecisionScope, TagsOfRequestedObjects, namespace_tag_targets,
+            require_decision_tags,
         },
     },
 };
 
-const CAN_SEE_PERMISSION: CatalogNamespaceAction = CatalogNamespaceAction::GetMetadata;
+/// The action a principal needs to see a namespace.
+pub(super) const CAN_SEE_PERMISSION: CatalogNamespaceAction = CatalogNamespaceAction::GetMetadata;
 
 pub trait NamespaceAction
 where
@@ -539,24 +543,134 @@ pub(crate) async fn may_list_everything_in<A: Authorizer>(
     Ok(Ok(can_list_everything))
 }
 
+/// Decides the move of `namespace` under the name `name` into `parent`, or into the warehouse
+/// root if `None`. Two calls of the authorizer run at the same time: `Move` on the namespace,
+/// and `CreateNamespace` and `AcceptMovedNamespace` where it arrives.
+///
+/// Two checks at the destination, not one. `CreateNamespace` answers "may a child be added
+/// here", the same question `create_namespace` asks. `AcceptMovedNamespace` answers "may a
+/// namespace arrive here with its contents and their direct grants". An authorizer may require
+/// grant authority for it; otherwise a namespace could be filled and granted under a permissive
+/// parent and then moved into a `managed_access` subtree. The warehouse root gets the same two
+/// checks, as `create_namespace` does: a `managed_access` warehouse is a destination whose
+/// grants are meant to be controlled centrally too.
+///
+/// The `Move` it decides on has the parent's stored path and `name` as its destination.
+/// `AcceptMovedNamespace` names the namespace's stored path. The errors answer as
+/// [`decided_together`] orders them, the moved namespace first. A 403 prints the action with
+/// its paths, so this order keeps it from printing the stored path of an end the caller may
+/// not see.
+///
+/// A missing namespace answers before anything is asked. With a missing parent, only whether
+/// the caller may see the namespace is asked, so that a namespace the caller may not see still
+/// answers first. Neither decides on a `Move`: the `Err` is recorded under the action the
+/// request named.
+///
+/// Returns the namespace, and the destination the move was decided on.
+pub(crate) async fn require_namespace_move<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    namespace: AwaitingAuthorization<NamespaceDecisionScope>,
+    parent: Option<AwaitingAuthorization<NamespaceDecisionScope>>,
+    name: &str,
+    force: bool,
+) -> Result<
+    DecidedAuthorization<
+        CatalogNamespaceAction,
+        (NamespaceDecisionScope, DecidedNamespaceDestination),
+        AuthZError,
+    >,
+    AuthZError,
+> {
+    let namespace = namespace
+        .open_or(AuthZCannotSeeNamespace::new_missing)
+        .map_err(RequireNamespaceActionError::from)?;
+    let parent = match parent.map(AwaitingAuthorization::open_for_decision) {
+        None => None,
+        Some(FoundOrMissing::Found(parent)) => Some(parent),
+        Some(FoundOrMissing::Missing(missing)) => {
+            let seen = authorizer
+                .require_namespace_action(metadata, namespace.into(), CAN_SEE_PERMISSION)
+                .await;
+            let error = match seen {
+                Ok(_) => AuthZCannotSeeNamespace::new_missing(missing).into(),
+                Err(hidden) => hidden,
+            };
+            return Err(error.into());
+        }
+    };
+
+    let parent_id = parent
+        .as_ref()
+        .map(|parent| parent.namespace().namespace_id());
+    let mut destination = parent.as_ref().map_or_else(Vec::new, |parent| {
+        parent.namespace().canonical_ident().as_ref().clone()
+    });
+    destination.push(name.to_string());
+    let destination = Arc::new(destination);
+    let decided_destination = DecidedNamespaceDestination {
+        parent_id,
+        path: Arc::clone(&destination),
+    };
+    let action = CatalogNamespaceAction::Move { destination, force };
+    let source = Arc::new(namespace.namespace().canonical_ident().as_ref().clone());
+
+    let arrival = async {
+        if let Some(parent) = parent {
+            let actions = [
+                CatalogNamespaceAction::CreateNamespace {
+                    name: Some(name.to_string()),
+                    properties: Arc::default(),
+                },
+                CatalogNamespaceAction::AcceptMovedNamespace { source },
+            ];
+            let arrived = authorizer
+                .require_namespace_actions(metadata, parent.into(), &actions)
+                .await;
+            return arrived.map(drop).map_err(AuthZError::from);
+        }
+        let actions = [
+            CatalogWarehouseAction::CreateNamespace {
+                name: Some(name.to_string()),
+                properties: Arc::default(),
+            },
+            CatalogWarehouseAction::AcceptMovedNamespace { source },
+        ];
+        let warehouse = namespace.to_warehouse_scope().into();
+        let arrived = authorizer
+            .require_warehouse_actions(metadata, warehouse, &actions)
+            .await;
+        arrived.map(drop).map_err(AuthZError::from)
+    };
+    let (moved, arrived) = tokio::join!(
+        authorizer.require_namespace_action(metadata, namespace.clone().into(), action.clone()),
+        arrival,
+    );
+    let result = decided_together(moved.map_err(AuthZError::from), arrived)
+        .map(|(namespace, ())| (namespace, decided_destination));
+    Ok(DecidedAuthorization::new(action, result))
+}
+
+/// The destination a namespace move was decided on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecidedNamespaceDestination {
+    /// The destination's parent, `None` for the warehouse root.
+    pub(crate) parent_id: Option<NamespaceId>,
+    /// The destination's path: the parent's stored path and the new name.
+    pub(crate) path: Arc<Vec<String>>,
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use AuthorizationFailureReason::{ActionForbidden, CannotSeeResource, ResourceNotFound};
 
     use super::*;
-    use crate::{
-        WarehouseId,
-        service::{
-            NamespaceHierarchy, TagTarget, TagWithName, TagsToRead, UserId,
-            authz::{
-                AuthZError, AuthzWarehouseOps as _, CatalogWarehouseAction, tests::HidingAuthorizer,
-            },
-            requested_objects::{
-                TagsOfRequestedObjects, WarehouseDecisionScope, test_objects::answer,
-            },
-        },
+    use crate::service::{
+        NamespaceHierarchy, NamespaceIdent, TagTarget, TagWithName, TagsToRead, UserId,
+        authz::tests::HidingAuthorizer,
+        requested_objects::{WarehouseDecisionScope, test_objects::answer},
     };
 
     fn caller() -> RequestMetadata {
@@ -726,6 +840,66 @@ mod tests {
             .into_allowed();
 
         assert_eq!(allowed, vec![true, false, false]);
+    }
+
+    /// A move answers for a missing namespace before it asks anything. With a missing
+    /// destination parent it asks only whether the caller may see the namespace, in one call
+    /// of the authorizer: a namespace the caller may not see answers, else the parent's "not
+    /// found". No `Move` is asked.
+    #[tokio::test]
+    async fn test_a_move_answers_for_a_missing_end() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let namespace = || {
+            NamespaceDecisionScope::new(
+                Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+                NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+                NamespaceIdentOrId::Id(namespace_id),
+            )
+        };
+        let missing = |requested| AwaitingAuthorization::missing(warehouse_id, requested);
+        let parent_missing = || {
+            let parent = NamespaceIdent::new("dst".to_string());
+            missing(NamespaceIdentOrId::Name(parent))
+        };
+        let not_found = |reason| Some((404, "NoSuchNamespaceException".to_string(), reason));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let authz = HidingAuthorizer::new().with_check_hook(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {})
+        });
+
+        let moved_missing = missing(NamespaceIdentOrId::Id(namespace_id));
+        let result =
+            require_namespace_move(&authz, &caller(), moved_missing, None, "moved", false).await;
+        assert_eq!(result.err().map(answer), not_found(ResourceNotFound));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 0);
+
+        let result = require_namespace_move(
+            &authz,
+            &caller(),
+            namespace().into(),
+            Some(parent_missing()),
+            "moved",
+            false,
+        )
+        .await;
+        assert_eq!(result.err().map(answer), not_found(ResourceNotFound));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+
+        authz.hide(&format!("namespace:{namespace_id}"));
+        let result = require_namespace_move(
+            &authz,
+            &caller(),
+            namespace().into(),
+            Some(parent_missing()),
+            "moved",
+            false,
+        )
+        .await;
+        assert_eq!(result.err().map(answer), not_found(CannotSeeResource));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
     }
 
     /// A refusal names the namespace as the request named it, so an answer never tells the

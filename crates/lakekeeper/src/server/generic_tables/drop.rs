@@ -115,6 +115,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
                 warehouse_id,
                 TabularId::GenericTable(generic_table_id),
                 force,
+                None,
                 t.transaction(),
             )
             .await?;

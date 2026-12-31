@@ -16,7 +16,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use url::Url;
 
 use super::{
-    S3Profile, StorageProfile,
+    S3Connection, StorageProfile,
     validation::{ProbeDeadlines, ValidationCheck, ValidationCheckName, elapsed_ms},
 };
 
@@ -221,16 +221,17 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
         .chain([PROBE_KEY])
         .collect();
     match profile {
-        StorageProfile::S3(s3) => s3_target(s3, &key),
-        StorageProfile::Stackit(stackit) => {
-            s3_target(&stackit.to_s3().map_err(|e| e.to_string())?, &key)
-        }
+        StorageProfile::S3(s3) => s3_target(&s3.connection, &key),
+        StorageProfile::Stackit(stackit) => s3_target(
+            &stackit.connection.to_s3().map_err(|e| e.to_string())?,
+            &key,
+        ),
         StorageProfile::Gcs(gcs) => {
             let mut url =
                 Url::parse("https://storage.googleapis.com").map_err(|e| e.to_string())?;
             push_path(
                 &mut url,
-                std::iter::once(gcs.bucket.as_str()).chain(key.iter().copied()),
+                std::iter::once(gcs.connection.bucket.as_str()).chain(key.iter().copied()),
             );
             Ok(ProbeTarget::Http {
                 url,
@@ -244,7 +245,7 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
             let mut url = Url::parse(&format!("https://{host}")).map_err(|e| e.to_string())?;
             push_path(
                 &mut url,
-                std::iter::once(adls.filesystem.as_str()).chain(key.iter().copied()),
+                std::iter::once(adls.connection.filesystem.as_str()).chain(key.iter().copied()),
             );
             Ok(ProbeTarget::Http {
                 url,
@@ -261,7 +262,7 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
     }
 }
 
-fn s3_target(s3: &S3Profile, key: &[&str]) -> Result<ProbeTarget, String> {
+fn s3_target(s3: &S3Connection, key: &[&str]) -> Result<ProbeTarget, String> {
     let endpoint = match &s3.endpoint {
         Some(endpoint) => endpoint.clone(),
         None => Url::parse(&format!(
@@ -560,13 +561,17 @@ mod tests {
         .await;
         let endpoint = format!("http://{}", url.authority());
         let mut profile = S3Profile::builder()
-            .bucket("my-wh".to_string())
-            .region("local".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("my-wh".to_string())
+                    .region("local".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
-        profile.endpoint = Some(endpoint.parse().unwrap());
-        profile.path_style_access = Some(true);
+        profile.connection.endpoint = Some(endpoint.parse().unwrap());
+        profile.connection.path_style_access = Some(true);
         let profile = StorageProfile::S3(profile);
         let request = crate::request_metadata::RequestMetadata::new_unauthenticated();
 
@@ -711,7 +716,9 @@ mod tests {
     }
 
     use crate::service::storage::{
-        GcsProfile, S3Flavor, S3Profile, StackitProfile, StorageProfile,
+        GcsConnection, GcsProfile, GcsStorageSettings, S3Connection, S3Flavor, S3Profile,
+        S3StorageSettings, StackitConnection, StackitProfile, StackitStorageSettings,
+        StorageProfile,
     };
 
     fn url_of(profile: &StorageProfile) -> String {
@@ -723,18 +730,22 @@ mod tests {
 
     fn s3(endpoint: Option<&str>, path_style: Option<bool>, region: &str) -> StorageProfile {
         let mut p = S3Profile::builder()
-            .bucket("my-wh".to_string())
-            .key_prefix("pre/fix".to_string())
-            .region(region.to_string())
-            .flavor(if endpoint.is_some() {
-                S3Flavor::S3Compat
-            } else {
-                S3Flavor::Aws
-            })
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("my-wh".to_string())
+                    .key_prefix("pre/fix".to_string())
+                    .region(region.to_string())
+                    .flavor(if endpoint.is_some() {
+                        S3Flavor::S3Compat
+                    } else {
+                        S3Flavor::Aws
+                    })
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
-        p.endpoint = endpoint.map(|e| e.parse().unwrap());
-        p.path_style_access = path_style;
+        p.connection.endpoint = endpoint.map(|e| e.parse().unwrap());
+        p.connection.path_style_access = path_style;
         StorageProfile::S3(p)
     }
 
@@ -767,11 +778,15 @@ mod tests {
     }
 
     #[test]
-    fn stackit_goes_through_its_s3_profile() {
+    fn stackit_goes_through_its_s3_connection() {
         let p = StackitProfile::builder()
-            .bucket("my-wh".to_string())
-            .region("eu01".to_string())
-            .sts_enabled(false)
+            .connection(
+                StackitConnection::builder()
+                    .bucket("my-wh".to_string())
+                    .region("eu01".to_string())
+                    .build(),
+            )
+            .settings(StackitStorageSettings::builder().sts_enabled(false).build())
             .build();
         assert_eq!(
             url_of(&StorageProfile::Stackit(p)),
@@ -782,10 +797,14 @@ mod tests {
     #[test]
     fn gcs_uses_the_storage_api_host() {
         let p = GcsProfile {
-            bucket: "my-wh".to_string(),
-            key_prefix: Some("pre".to_string()),
-            sts_enabled: false,
-            storage_layout: None,
+            connection: GcsConnection {
+                bucket: "my-wh".to_string(),
+                key_prefix: Some("pre".to_string()),
+            },
+            settings: GcsStorageSettings {
+                sts_enabled: false,
+                storage_layout: None,
+            },
         };
         let ProbeTarget::Http { url, access } = probe_target(&StorageProfile::Gcs(p)).unwrap()
         else {

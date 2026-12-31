@@ -13,6 +13,12 @@ An optimize run has two steps:
 
 Optimize is off by default, and the operator can [turn it on for all warehouses](./configuration.md#table-maintenance-defaults). The server must offer it (`LAKEKEEPER__OPTIMIZE__AVAILABLE=true`), and it needs optimize workers, which no Lakekeeper process runs by default. The Helm chart sets up both when you set `optimizeWorkers.enabled: true`. See [Optimize Workers](./optimize-workers.md).
 
+## Interactive Tour
+
+Click through the Lakekeeper Plus console: a table with 24 small files, optimize switched on for it, one run and its report, and the table with one file afterwards. Click the highlighted spot or use the arrow keys.
+
+<iframe src="https://vakamo.com/tour/compaction/index.html" title="Lakekeeper Plus interactive tour: compaction" style="width:100%;aspect-ratio:16/10;border:0;border-radius:8px" loading="lazy"></iframe>
+
 ## When It Runs
 
 After each commit, Lakekeeper checks whether the table has collected small files or delete files, or had many commits since its last manifest rewrite. If so, it schedules a run for about one minute later, so that a burst of writes leads to one run.
@@ -66,7 +72,7 @@ Optimize does not run on these tables:
 Compaction skips these tables, but manifest rewrite still runs on them:
 
 - Tables whose default write format is not Parquet.
-- Tables stored on Azure Data Lake Storage (ADLS).
+- Tables whose default format for delete files (`write.delete.format.default`) is not Parquet.
 - Tables with a column that compaction cannot write back unchanged. The task log names the column.
 - Tables whose data location (`write.data.path`) is outside the table location.
 
@@ -101,6 +107,23 @@ A task that fails is tried again, up to three attempts in total. The task log sa
 - **The worker ran out of memory.** Add a larger [size class](./optimize-workers.md#size-classes).
 - **The spill disk is full.** Give the workers more [spill disk](./optimize-workers.md#memory-cores-and-spill-disk).
 - **The table references data files outside the table location.** See [Tables That Optimize Skips](#tables-that-optimize-skips).
+
+## See Whether Optimize Runs on a Table
+
+A job that writes to a table, for example with `MERGE INTO`, can check whether optimize is rewriting the table and wait until the run has ended.
+
+While an optimize run works on a table, loading the table returns the label `lakekeeper.optimize.running` with the value `true`. You can read it here:
+
+- In the REST response of `loadTable`: `labels["object-labels"]["lakekeeper.optimize.running"]`.
+- In Iceberg Java 1.12.0 and later: the table object implements `org.apache.iceberg.SupportsLabels`. Read `((SupportsLabels) table).labels().objectLabels()`.
+
+Load the table again for each check, because `refresh()` keeps the labels from the time the table was loaded. Spark and Flink catalogs cache loaded tables by default. Spark keeps a cached table until 30 seconds after its last use, and Flink keeps it with no time limit. Set the catalog property `cache-enabled=false` for the job that checks the label.
+
+Lakekeeper reads the running optimize runs every 2 seconds, so the label can appear and go a few seconds late. If a worker crashes, the label goes when the run's heartbeat times out: by default 60 seconds after the worker's last heartbeat.
+
+A long compaction runs as several runs, one after the other. Between two runs the label is missing while the next run waits for a worker, and while a failed run waits to be tried again.
+
+The label shows only the runs that work on the table when the job loads it. A run can start right after that, so a job whose commit conflicts with a run must still retry the commit.
 
 ## Turn Optimize Off for a Server
 

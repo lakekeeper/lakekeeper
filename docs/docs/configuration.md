@@ -111,6 +111,8 @@ Behind a connection pooler in transaction or statement pooling mode a session-le
 ALTER ROLE lakekeeper SET search_path = lakekeeper, public;
 ```
 
+A role setting applies only to new connections. Connections the pooler already holds keep the old path, so restart the pooler after the change.
+
 `lakekeeper migrate` refuses to run against the wrong schema, so a misconfigured `search_path` is caught before any data is written. If queries instead start failing with `relation ... does not exist` after a migration that succeeded, the pooler stopped applying the `search_path`: switch it to session pooling, or set the path on the role as above.
 
 Do not set `search_path` through the `options` parameter of the connection URL. It has to be percent-encoded inside the URL, and poolers reject or ignore the parameter, so it fails silently.
@@ -826,6 +828,7 @@ Lakekeeper can generate detailed audit logs for all authorization events. Audit 
 | `LAKEKEEPER__AUDIT__TRACING__ENABLED` | `false` | `true` | Enable audit logging for authorization events. When enabled, all authorization checks (both successful and failed) are logged at the `INFO` level with `event_source = "audit"`. Audit logs include the actor, action, resource, and outcome. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_USER_EMAIL` | `true` | `false` | Put the email of the users an audit record names on it: the actor, the subjects of its checks, the recipients of its grants. Best-effort, from the token or the [user cache](#caching); absent when not known. See [User Emails on Audit Records](./logging.md#audit-user-emails), including the note on personal data. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_ROLE_SOURCE_ID` | `false` | `true` | Put a role's `source_id` next to its id and `provider_id` on audit records, read through the [role cache](#caching). Some providers let a source id be a free-form name, so it might hold personal data. See [Role Sources on Audit Records](./logging.md#audit-role-sources). |
+| `LAKEKEEPER__AUDIT__TRACING__RECORD_VENDED_CREDENTIALS` | `true` | `false` | Write an audit record for every response that hands out vended storage credentials: the table, the storage permissions, the kind of credential and when it expires. Takes effect only while `LAKEKEEPER__AUDIT__TRACING__ENABLED` is `true`. Loading a table is the most frequent request, so this can write many records. See [Operational Audit Events](./logging.md#operational-audit-events). |
 
 ### Trusted Engines
 

@@ -56,9 +56,12 @@ pub(crate) async fn create_table(
         transaction,
     )
     .await?;
-    let Some(table_info) = tabular_info.into_table_info() else {
+    let Some(mut table_info) = tabular_info.into_table_info() else {
         return Err(UnexpectedTabularInResponse::new().into());
     };
+    table_info
+        .properties
+        .clone_from(table_metadata.properties());
     let table_id = table_info.table_id();
 
     insert_table(table_metadata, transaction, *warehouse_id, table_id).await?;

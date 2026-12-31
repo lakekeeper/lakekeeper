@@ -49,8 +49,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    SetupTestCatalog, create_generic_table, create_view, create_view_request, memory_io_profile,
-    random_request_metadata,
+    SetupTestCatalog, TestWarehouseResponse, create_generic_table, create_ns, create_table_request,
+    create_view, create_view_request, drop_table, memory_io_profile, random_request_metadata,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -3215,14 +3215,19 @@ impl EventListener for GrantEventCapture {
     }
 }
 
-/// The rows a resource is born with are announced too. The audit backend derives its
-/// per-grant records from grant events alone, so a create that stored ownership without
-/// announcing it would leave no trace of who may act on the resource.
-#[lakekeeper_storage_postgres::db_test]
-async fn creating_a_resource_announces_the_grants_it_wrote(pool: PgPool) {
+/// A warehouse whose authorizer makes the creator of a resource its owner, a user alice, and the
+/// grant events the server sends from now on.
+async fn announcing_setup(
+    pool: PgPool,
+) -> (
+    DenyCtx,
+    TestWarehouseResponse,
+    UserId,
+    tokio::sync::mpsc::UnboundedReceiver<GrantsChangedEvent>,
+) {
     let alice = UserId::try_from("oidc~alice").unwrap();
     let (ctx, warehouse) = SetupTestCatalog::builder()
-        .pool(pool.clone())
+        .pool(pool)
         .storage_profile(memory_io_profile())
         .authorizer(HidingAuthorizer::new().with_bootstrap_grants(OWNS_FOUR_LEVELS))
         .user_id(Some(alice.clone()))
@@ -3230,13 +3235,43 @@ async fn creating_a_resource_announces_the_grants_it_wrote(pool: PgPool) {
         .build()
         .setup()
         .await;
-    let warehouse_id = warehouse.warehouse_id;
-
-    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     ctx.v1_state
         .events
         .append(std::sync::Arc::new(GrantEventCapture(sender)))
         .await;
+    (ctx, warehouse, alice, events)
+}
+
+/// The next grant event that creates a grant on a resource `is_wanted` accepts.
+///
+/// Announcing is fire-and-forget, so the warehouse the setup created may still be announcing
+/// itself. Never receiving the event is the failure the callers are about, and the timeout
+/// reports it.
+async fn next_announcement(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<GrantsChangedEvent>,
+    is_wanted: impl Fn(&GrantResource) -> bool,
+) -> GrantsChangedEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event: GrantsChangedEvent =
+                events.recv().await.expect("the capture outlives dispatch");
+            if event.created.iter().any(|spec| is_wanted(&spec.resource)) {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("the create announced the grants it wrote")
+}
+
+/// The rows a resource is born with are announced too. The audit backend derives its
+/// per-grant records from grant events alone, so a create that stored ownership without
+/// announcing it would leave no trace of who may act on the resource.
+#[lakekeeper_storage_postgres::db_test]
+async fn creating_a_resource_announces_the_grants_it_wrote(pool: PgPool) {
+    let (ctx, warehouse, alice, mut events) = announcing_setup(pool).await;
+    let warehouse_id = warehouse.warehouse_id;
 
     CatalogServer::create_namespace(
         Some(warehouse_id.to_string().into()),
@@ -3259,24 +3294,10 @@ async fn creating_a_resource_announces_the_grants_it_wrote(pool: PgPool) {
     .unwrap()
     .namespace_id();
 
-    // Announcing is fire-and-forget, so the warehouse the setup created may still be
-    // announcing itself. Wait for the namespace's own event; never receiving it is the
-    // failure this test is about, and the timeout reports it.
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let event: GrantsChangedEvent =
-                events.recv().await.expect("the capture outlives dispatch");
-            if event
-                .created
-                .iter()
-                .any(|spec| matches!(spec.resource, GrantResource::Namespace { .. }))
-            {
-                break event;
-            }
-        }
+    let event = next_announcement(&mut events, |resource| {
+        matches!(resource, GrantResource::Namespace { .. })
     })
-    .await
-    .expect("the create announced the grants it wrote");
+    .await;
     assert_eq!(event.removed, Vec::new());
     assert_eq!(
         event.created,
@@ -3290,6 +3311,74 @@ async fn creating_a_resource_announces_the_grants_it_wrote(pool: PgPool) {
         }]
     );
     assert_eq!(event.request_metadata.actor(), &Actor::Principal(alice));
+}
+
+/// Creating a table and registering one announce the creator's ownership, as creating a
+/// namespace does.
+#[lakekeeper_storage_postgres::db_test]
+async fn creating_and_registering_a_table_announce_the_grants_they_wrote(pool: PgPool) {
+    let (ctx, warehouse, alice, mut events) = announcing_setup(pool).await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix: Prefix = warehouse_id.to_string().into();
+    let alice_metadata = as_principal(&alice, &warehouse.project_id);
+    let namespace = create_ns(ctx.clone(), warehouse_id.to_string(), "ns".to_string())
+        .await
+        .namespace;
+    let ns_params = NamespaceParameters {
+        namespace,
+        prefix: Some(prefix.clone()),
+    };
+    let owned_by_alice = |table_id| {
+        vec![GrantSpec {
+            principal: UserOrRoleId::User(alice.clone()),
+            resource: GrantResource::Table {
+                warehouse_id,
+                table_id,
+            },
+            privilege: "ownership".to_string(),
+        }]
+    };
+    let is_table = |resource: &GrantResource| matches!(resource, GrantResource::Table { .. });
+
+    let created = CatalogServer::create_table(
+        ns_params.clone(),
+        create_table_request(Some("created".to_string()), Some(false)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        alice_metadata.clone(),
+    )
+    .await
+    .unwrap();
+    let table_id = created.metadata.uuid().into();
+    let event = next_announcement(&mut events, is_table).await;
+    assert_eq!(event.removed, Vec::new());
+    assert_eq!(event.created, owned_by_alice(table_id));
+
+    drop_table(
+        ctx.clone(),
+        prefix.as_str(),
+        "ns",
+        "created",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    CatalogServer::register_table(
+        ns_params,
+        iceberg_ext::catalog::rest::RegisterTableRequest::builder()
+            .name("registered".to_string())
+            .metadata_location(created.metadata_location.unwrap())
+            .build(),
+        DataAccess::not_specified(),
+        ctx,
+        alice_metadata,
+    )
+    .await
+    .unwrap();
+    let event = next_announcement(&mut events, is_table).await;
+    assert_eq!(event.removed, Vec::new());
+    assert_eq!(event.created, owned_by_alice(table_id));
 }
 
 /// Declaring a privilege commits to the creator being able to hold it. A principal the

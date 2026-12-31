@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sqlx::{PgConnection, PgPool};
 
-use super::begin_with_timeout;
+use crate::dbutils::begin_with_timeout;
 
 /// Seed of the pruning lock key, `hashtextextended(<oid of cache_change_log>::text, SEED)`:
 /// one lock per log table, so Lakekeeper schemas in one database prune independently.

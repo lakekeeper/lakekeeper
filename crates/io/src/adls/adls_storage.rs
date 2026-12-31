@@ -129,7 +129,9 @@ impl AdlsStorage {
 
         let client = self.get_filesystem_client(&adls_location)?;
 
-        let mut list_op = client.list_paths().directory(adls_location.blob_name());
+        let mut list_op = client
+            .list_paths()
+            .directory(adls_location.path().to_string());
 
         // Set maximum results per page if requested.
         // By default, ADLS returns 5000 items per page.
@@ -588,14 +590,6 @@ impl LakekeeperStorage for AdlsStorage {
         path: &str,
     ) -> Result<RemoveEmptyDirectoryOutcome, DeleteError> {
         let path = path.trim_end_matches('/');
-        // URL parsing strips a trailing space, so the request would address a sibling.
-        if path.ends_with(' ') {
-            return Err(InvalidLocationError::new(
-                path.to_string(),
-                "Directory path must not end with a space".to_string(),
-            )
-            .into());
-        }
         let adls_location = AdlsLocation::try_from_str(path, true)?;
         require_key(&adls_location)?;
         let client = self.get_directory_client(&adls_location)?;
@@ -2009,13 +2003,113 @@ mod tests {
         );
     }
 
+    /// The URI of each request an endpoint received.
+    type RequestUris = Arc<std::sync::Mutex<Vec<axum::http::Uri>>>;
+
+    /// Storage of account `account` whose endpoint answers every request with `status` and
+    /// records its URI.
+    async fn uri_recording_storage(status: axum::http::StatusCode) -> (AdlsStorage, RequestUris) {
+        let uris = RequestUris::default();
+        let app = axum::Router::new().fallback({
+            let uris = uris.clone();
+            move |uri: axum::http::Uri| {
+                uris.lock().unwrap().push(uri);
+                std::future::ready(status)
+            }
+        });
+        (storage_serving("account", app).await.0, uris)
+    }
+
+    /// The path of each recorded request, decoded once, as the service decodes it.
+    fn decoded_request_paths(uris: &RequestUris) -> Vec<String> {
+        uris.lock()
+            .unwrap()
+            .iter()
+            .map(|uri| {
+                percent_encoding::percent_decode_str(uri.path())
+                    .decode_utf8()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A path whose last segment ends with a space names another folder than the path
+    /// without the space. A recursive delete of one must not reach the other.
+    #[tokio::test]
+    async fn remove_all_deletes_the_path_with_its_trailing_spaces() {
+        for (path, decoded_request_path) in [
+            ("p/victim ", "/filesystem/p/victim "),
+            ("p/victim  /", "/filesystem/p/victim  "),
+            ("p/a b", "/filesystem/p/a b"),
+        ] {
+            let (storage, uris) = uri_recording_storage(axum::http::StatusCode::OK).await;
+
+            storage
+                .remove_all(&format!(
+                    "abfss://filesystem@account.dfs.core.windows.net/{path}"
+                ))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                decoded_request_paths(&uris),
+                vec![decoded_request_path],
+                "{path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_empty_directory_asks_for_the_path_with_its_trailing_space() {
+        let (storage, uris) = uri_recording_storage(axum::http::StatusCode::OK).await;
+
+        let outcome = storage
+            .remove_empty_directory("abfss://filesystem@account.dfs.core.windows.net/p/victim ")
+            .await
+            .unwrap();
+
+        // The endpoint does not answer as a directory, so only the `HEAD` is sent.
+        assert_eq!(outcome, RemoveEmptyDirectoryOutcome::NotFound);
+        assert_eq!(decoded_request_paths(&uris), vec!["/filesystem/p/victim "]);
+    }
+
+    /// A listing names its directory in a query parameter, which the SDK encodes itself.
+    #[tokio::test]
+    async fn list_asks_for_the_directory_it_was_given() {
+        let (storage, uris) = uri_recording_storage(axum::http::StatusCode::NOT_FOUND).await;
+
+        let pages: Vec<_> = storage
+            .list(
+                "abfss://filesystem@account.dfs.core.windows.net/p/x y%41",
+                None,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert!(pages.iter().all(Result::is_ok), "{pages:?}");
+        let directories: Vec<_> = uris
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|uri| {
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .find(|(name, _)| name == "directory")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect();
+        assert_eq!(directories, vec![Some("p/x y%41/".to_string())]);
+    }
+
     /// Tests against the ADLS account configured via `LAKEKEEPER_TEST__AZURE_*`.
     mod azure_integration_tests {
         use super::*;
         use crate::{adls::AzureClientCredentialsAuth, error::read_error_kind};
 
-        /// Storage of the test account and a fresh path in its test filesystem.
-        async fn storage_and_path() -> (AdlsStorage, String) {
+        /// Storage of the test account and a fresh folder in its test filesystem.
+        async fn storage_and_folder() -> (AdlsStorage, String) {
             let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));
             let account = var("LAKEKEEPER_TEST__AZURE_STORAGE_ACCOUNT_NAME");
             let filesystem = var("LAKEKEEPER_TEST__AZURE_STORAGE_FILESYSTEM");
@@ -2032,11 +2126,141 @@ mod tests {
             }))
             .await
             .unwrap();
-            let path = format!(
-                "abfss://{filesystem}@{account}.dfs.core.windows.net/lakekeeper-io-unit-tests/{}/file",
+            let folder = format!(
+                "abfss://{filesystem}@{account}.dfs.core.windows.net/lakekeeper-io-unit-tests/{}",
                 uuid::Uuid::new_v4()
             );
-            (storage, path)
+            (storage, folder)
+        }
+
+        /// A file whose name ends with spaces is checked, written and read under that name,
+        /// not under the name without them.
+        #[tokio::test]
+        async fn a_file_name_keeps_its_trailing_spaces() {
+            let (storage, folder) = storage_and_folder().await;
+            let plain = format!("{folder}/file");
+            storage
+                .write(&plain, Bytes::from_static(b"no space"))
+                .await
+                .unwrap();
+            let mut observed = Vec::new();
+            for spaces in [" ", "  "] {
+                let path = format!("{plain}{spaces}");
+                let existed = storage.exists(&path).await.unwrap();
+                storage
+                    .write(&path, Bytes::from(format!("{} spaces", spaces.len())))
+                    .await
+                    .unwrap();
+                observed.push((existed, storage.read_single(&path).await.unwrap()));
+            }
+            let plain_content = storage.read_single(&plain).await.unwrap();
+            // Removed before the checks, so a failed check leaves no file behind.
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(
+                observed,
+                vec![
+                    (false, Bytes::from_static(b"1 spaces")),
+                    (false, Bytes::from_static(b"2 spaces")),
+                ]
+            );
+            assert_eq!(plain_content, Bytes::from_static(b"no space"));
+            cleanup.unwrap();
+        }
+
+        /// Deleting a file whose name ends with a space deletes that file, and keeps the file
+        /// of the same name without it.
+        #[tokio::test]
+        async fn delete_of_a_file_with_a_trailing_space_keeps_the_file_without_it() {
+            let (storage, folder) = storage_and_folder().await;
+            let plain = format!("{folder}/file");
+            let spaced = format!("{plain} ");
+            for path in [&plain, &spaced] {
+                storage
+                    .write(path, Bytes::from_static(b"content"))
+                    .await
+                    .unwrap();
+            }
+
+            let deleted = storage.delete(&spaced).await;
+            let remaining = (
+                storage.exists(&plain).await.unwrap(),
+                storage.exists(&spaced).await.unwrap(),
+            );
+            let cleanup = storage.remove_all(&folder).await;
+
+            deleted.unwrap();
+            assert_eq!(remaining, (true, false));
+            cleanup.unwrap();
+        }
+
+        /// `remove_all` of a directory whose name ends with spaces removes that directory,
+        /// and keeps the directory of the same name without them.
+        #[tokio::test]
+        async fn remove_all_of_a_directory_with_trailing_spaces_keeps_the_one_without_them() {
+            let (storage, folder) = storage_and_folder().await;
+            let victim = format!("{folder}/victim/data/file");
+            storage
+                .write(&victim, Bytes::from_static(b"victim"))
+                .await
+                .unwrap();
+            let mut observed = Vec::new();
+            for spaces in [" ", "  "] {
+                let directory = format!("{folder}/victim{spaces}");
+                let inside = format!("{directory}/data/file");
+                storage
+                    .write(&inside, Bytes::from_static(b"inside"))
+                    .await
+                    .unwrap();
+                let removed = storage
+                    .remove_all(&directory)
+                    .await
+                    .map_err(|e| e.to_string());
+                observed.push((
+                    spaces.len(),
+                    removed,
+                    storage.exists(&victim).await.unwrap(),
+                    storage.exists(&inside).await.unwrap(),
+                ));
+            }
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(
+                observed,
+                vec![(1, Ok(()), true, false), (2, Ok(()), true, false)]
+            );
+            cleanup.unwrap();
+        }
+
+        /// A listing finds the files of a directory whose name holds a `%` escape: the
+        /// directory goes into the query as written.
+        #[tokio::test]
+        async fn list_finds_the_files_of_a_directory_with_an_escape_in_its_name() {
+            let (storage, folder) = storage_and_folder().await;
+            let file = format!("{folder}/a%41/file");
+            storage
+                .write(&file, Bytes::from_static(b"content"))
+                .await
+                .unwrap();
+
+            let listed = match storage.list(&format!("{folder}/a%41"), None).await {
+                Ok(pages) => pages
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map(|pages| {
+                        pages
+                            .into_iter()
+                            .flatten()
+                            .map(|info| info.location().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(listed, Ok(vec![file]));
+            cleanup.unwrap();
         }
 
         /// The chunks after the first window are pinned to the window's `ETag`,
@@ -2044,7 +2268,8 @@ mod tests {
         /// return the new bytes.
         #[tokio::test]
         async fn a_chunk_pinned_to_an_overwritten_etag_fails() {
-            let (storage, path) = storage_and_path().await;
+            let (storage, folder) = storage_and_folder().await;
+            let path = format!("{folder}/file");
             let location = AdlsLocation::try_from_str(&path, true).unwrap();
             let client = storage.get_file_client(&location).unwrap();
 

@@ -113,7 +113,8 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
     match delete_profile {
         TabularDeleteProfile::Hard {} => {
-            let location = C::drop_tabular(warehouse_id, view_id, force, t.transaction()).await?;
+            let location =
+                C::drop_tabular(warehouse_id, view_id, force, None, t.transaction()).await?;
 
             if purge_requested {
                 TabularPurgeTask::schedule_task::<C>(
@@ -136,7 +137,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
                 .await?;
                 tracing::debug!(
                     "Queued purge task for dropped view '{}' in warehouse {warehouse_id}.",
-                    event_ctx.resolved().view.view_ident()
+                    event_ctx.resolved().view.requested_ident
                 );
             }
             // authorizer cleanup happens after commit (below)
@@ -174,7 +175,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
             tracing::debug!(
                 "Queued expiration task for dropped view '{}' with id '{view_id}' in warehouse {warehouse_id}.",
-                event_ctx.resolved().view.view_ident()
+                event_ctx.resolved().view.requested_ident
             );
         }
     }

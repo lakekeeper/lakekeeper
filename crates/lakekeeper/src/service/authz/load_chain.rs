@@ -463,7 +463,7 @@ fn first_view_refusal(
         .zip(decisions)
         .find(|(_, decisions)| decisions.is_refused())?;
     Some(
-        AuthZCannotSeeView::new_forbidden(warehouse_id, view.info.tabular_ident.clone())
+        AuthZCannotSeeView::new_forbidden(warehouse_id, view.info.requested_ident.clone())
             .with_delegated_execution(view.principal.is_delegated_execution),
     )
 }
@@ -482,7 +482,10 @@ mod tests {
         config::{MatchedEngines, TrinoEngineConfig, TrustedEngine},
         service::{
             BasicTabularInfo as _, ResolvedWarehouse, TableIdentOrId, UserId,
-            authz::tests::{HidingAuthorizer, RecordedTabularCheck},
+            authz::{
+                DecisionConsistency,
+                tests::{HidingAuthorizer, RecordedTabularCheck},
+            },
             events::{
                 AuthorizationFailureReason, AuthorizationFailureSource as _, context::EntityType,
             },
@@ -573,14 +576,14 @@ mod tests {
                 namespaces,
                 views,
                 end,
-                self.target.tabular_ident().clone(),
+                self.target.requested_tabular_ident().clone(),
             )
             .into()
         }
 
         /// The chain's target as missing.
         fn missing_target(&self) -> LoadChainEnd {
-            let target = self.target.tabular_ident().clone();
+            let target = self.target.requested_tabular_ident().clone();
             LoadChainEnd::MissingTarget(MissingObject::new(self.warehouse_id, target, None))
         }
 
@@ -638,6 +641,7 @@ mod tests {
                 action: (*action).to_string(),
                 user: owner.map(user),
                 is_delegated_execution: owner.is_some(),
+                consistency: DecisionConsistency::Eventual,
             })
             .collect()
     }
@@ -654,7 +658,7 @@ mod tests {
         assert_eq!(ViewOrTableInfo::from(table.tabular().clone()), chain.target);
         assert_eq!(
             table.requested(),
-            &TableIdentOrId::from(chain.target.tabular_ident().clone())
+            &TableIdentOrId::from(chain.target.requested_tabular_ident().clone())
         );
         assert_eq!(table.warehouse().warehouse_id, chain.warehouse_id);
         assert_eq!(
@@ -848,7 +852,7 @@ mod tests {
         let missing = AwaitingAuthorization::<LoadChain>::missing_parent(
             EntityType::Warehouse,
             chain.warehouse_id,
-            chain.target.tabular_ident().clone(),
+            chain.target.requested_tabular_ident().clone(),
         );
 
         let error = load_table(&HidingAuthorizer::new(), missing)
@@ -883,7 +887,7 @@ mod tests {
             stack,
             vec![format!(
                 "Load chain target {} is of an unexpected kind",
-                chain.target.tabular_ident()
+                chain.target.requested_tabular_ident()
             )]
         );
         assert_eq!(authz.tabular_checks(), Vec::<Vec<_>>::new());
@@ -982,6 +986,7 @@ mod tests {
                 action: action.to_string(),
                 user: None,
                 is_delegated_execution: true,
+                consistency: DecisionConsistency::Eventual,
             })
             .to_vec();
         assert_eq!(

@@ -2257,9 +2257,16 @@ mod tests {
         set_tabular_protected(warehouse_id, table_tab_id, true, tx.transaction())
             .await
             .expect("set_tabular_protected on table must succeed post-restore");
-        drop_tabular(warehouse_id, table_tab_id, true, None, tx.transaction())
-            .await
-            .expect("drop_tabular on table must succeed post-restore");
+        drop_tabular(
+            warehouse_id,
+            table_tab_id,
+            true,
+            None,
+            None,
+            tx.transaction(),
+        )
+        .await
+        .expect("drop_tabular on table must succeed post-restore");
         tx.commit().await.unwrap();
 
         // --- View C / U / D ---
@@ -2293,9 +2300,16 @@ mod tests {
         set_tabular_protected(warehouse_id, view_tab_id, true, tx.transaction())
             .await
             .expect("set_tabular_protected on view must succeed post-restore");
-        drop_tabular(warehouse_id, view_tab_id, true, None, tx.transaction())
-            .await
-            .expect("drop_tabular on view must succeed post-restore");
+        drop_tabular(
+            warehouse_id,
+            view_tab_id,
+            true,
+            None,
+            None,
+            tx.transaction(),
+        )
+        .await
+        .expect("drop_tabular on view must succeed post-restore");
         tx.commit().await.unwrap();
     }
 }

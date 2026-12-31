@@ -68,7 +68,7 @@ It is off by default. When on, an `email` key appears next to the user it belong
 
 The email comes from the caller's token when the token is that user's and carries an email claim (`email`, or `upn` or `preferred_username` when they hold an address). Otherwise it comes from the user's record in the catalog, through the [user cache](./configuration.md#caching), so a user named on every request costs one database read per cache lifetime.
 
-On `admission_decided` records, which are written while the request is still being admitted, the actor's email comes from the token only.
+On `admission_decided` records, which are written while the request is still being admitted, and on `storage_credentials_vended` records, the actor's email comes from the token only.
 
 The email is best-effort. It is absent, never `null`, when it is not known: the user has no record or no email, was deleted, or the lookup failed. A lookup never fails or delays a request or a record. On the records written when a user is deleted, for that user's revoked grants, the email is absent: the deletion has already removed it.
 
@@ -264,17 +264,17 @@ The header is recorded as sent, not parsed into a client name. Values are free-f
 **What counts as a denial.** A request can be refused by the authorizer, or by a rule outside the authorizer. Both are recorded the same way when the refusal is a *decision about this action on this resource*:
 
 - **Refusals by rule are denials.** For example: a catalog-managed (`system`) or provider-managed role that cannot be changed, a reserved tag definition, or a warehouse whose spec is locked. These are recorded as `decision: "denied"` with `failure_reason: action_forbidden`, like a missing permission. Some of these can never be allowed for anyone; `action_forbidden` still applies, because it means "not permitted", not "missing grant". The role and tag-definition rules are checked together with the authorizer, so the request gets one record. The warehouse spec lock can only be checked later, so the request gets an `"allowed"` record followed by a `"denied"` one. The same holds for a view commit that changes the version of a view with a protected owner property, such as `trino.run-as-owner`, and does not come from the owning trusted engine: an `"allowed"` `commit` record, then a `"denied"` one with error type `ProtectedViewVersionChange` (see [Property Protection](./view-security.md#property-protection)). A bootstrap that loses to a concurrent bootstrap gets an `"allowed"` `bootstrap` record, then a `"denied"` one with error type `ConcurrentBootstrap`. A call that [skips the soft-deletion window](./concepts.md#skipping-soft-deletion) of a warehouse, such as a drop with `force`, gets an `"allowed"` record for its own action, then a record of its own for `modify_soft_deletion` on the warehouse. That record is `"denied"` if the caller may not change the soft-deletion settings of the warehouse. Both records have the same `request_id`.
-- **A vague answer keeps a precise record.** So that a caller cannot learn whether something exists, some refusals answer "not found". The record keeps what happened: `resource_not_found` for an object that does not exist, `cannot_see_resource` for one the caller may not see, and `action_forbidden` for an action the caller may not take on an object it may see. A request for an object whose warehouse or namespace does not exist answers "not found" for the object it names, such as "table not found". Its record names that object, and `failure_entity_type` names what is missing, such as `"warehouse"`. A grant or tag request for an object in a warehouse of another project answers the same way, and its record carries `cannot_see_resource`. So do a register, a list of the namespaces below a parent, an undrop, and a task schedule or task list for a table, view or generic table, in a warehouse the caller may not use. A request that names a task answers "task not found" when the task's warehouse, or its table, view or generic table, is missing or the caller may not see it; `failure_entity_type` names the entity that failed when the record does not name it. A rename that its destination namespace refuses is recorded on the renamed table, view or generic table, with `failure_entity_type: "namespace"`. The record's `error` is the answer the caller got.
-- **Write failures are not denials.** A duplicate name, a tag definition still in use, a backend error: these happen *after* authorization succeeded. The `"allowed"` record stays, and no second authorization record is written. The missing operation record for the change shows that it did not happen.
+- **A vague answer keeps a precise record.** So that a caller cannot learn whether something exists, some refusals answer "not found". The record keeps what happened: `resource_not_found` for an object that does not exist, `cannot_see_resource` for one the caller may not see, and `action_forbidden` for an action the caller may not take on an object it may see. A request for an object whose warehouse or namespace does not exist answers "not found" for the object it names, such as "table not found". Its record names that object, and `failure_entity_type` names what is missing, such as `"warehouse"`. A grant or tag request for an object in a warehouse of another project answers the same way, and its record carries `cannot_see_resource`. So do a register, a list of the namespaces below a parent, an undrop, and a task schedule or task list for a table, view or generic table, in a warehouse the caller may not use. A register by a caller who may not see the new table also answers "table not found", after the table is registered. After its `"allowed"` records, it gets a `"denied"` `get_metadata` record on the table with `cannot_see_resource`. The table stays. A request that names a task answers "task not found" when the task's warehouse, or its table, view or generic table, is missing or the caller may not see it; `failure_entity_type` names the entity that failed when the record does not name it. When a rename of a table, view or generic table is answered with the refusal of its destination namespace, the record is on the renamed object, with `failure_entity_type: "namespace"`. The record's `error` is the answer the caller got.
+- **Write failures are not denials.** A duplicate name, a tag definition still in use, a failed database or storage write: these happen *after* authorization succeeded. The `"allowed"` record stays, and no second authorization record is written. The missing operation record for the change shows that it did not happen.
 
-`decision` alone does not separate refusals from outages. Every failed authorization is marked `"denied"`, including when no verdict was reached; for example, an outage of the catalog or authorizer during the check gives `decision: "denied"` with a `5xx` code. To select real refusals, also filter on the reason:
+`decision` alone does not separate refusals from outages. Every failed authorization is marked `"denied"`, including when no verdict was reached; for example, an outage of the catalog or authorizer during the check gives `decision: "denied"` with a `5xx` code. If the catalog or authorizer cannot be reached after a create or a register has committed the new table, the request gets a `"denied"` `get_metadata` record on the table after its `"allowed"` records. The table stays. To select real refusals, also filter on the reason:
 
 ```jq
 select(.decision == "denied" and .failure_reason as $r
        | $r == "action_forbidden" or $r == "resource_not_found" or $r == "cannot_see_resource")
 ```
 
-The same set is selected by `authorizations[].allowed == false`. Because one request can produce both an `"allowed"` and a `"denied"` record (see the warehouse spec lock, the view version change and the soft-deletion window above), count denials per request, not per record.
+The same set is selected by `authorizations[].allowed == false`. Because one request can produce both an `"allowed"` and a `"denied"` record (see the warehouse spec lock, the view version change, the soft-deletion window and the register of a table the caller may not see above), count denials per request, not per record.
 
 **Actor Types** {#actor-types}
 
@@ -392,7 +392,9 @@ When a field appears:
 | `requested_provider_id` | String | The role provider the client named                   |
 | `requested_source_id`   | String | The source identifier the client named               |
 
-New fields may be added in any minor version. The values are what the client *asked for*: a `table_id` here is the id requested, not necessarily the one created.
+New fields may be added in any minor version. The values describe the request: a `table_id` here is the id the client asked for, not necessarily the one created.
+
+The actions of a move (`move`, `accept_moved_namespace` and `accept_moved_tabular`) carry their namespace paths in `source` and `destination` as stored, whatever upper and lower case the request used. This holds in the entries of a batch check, and in the record of a move once its `move` action is checked, whether that check allows it, refuses it or fails. A new name at the end of a namespace move's `destination` stays as the request gave it. A record keeps the request's spelling when the request ends before its `move` action is checked, for example a replay, a move of an object that does not exist, a move into a namespace that does not exist, or a rename of a table, view or generic table that is refused `rename` or creation at the destination. A batch check entry also keeps the request's spelling when the batch check fails, when its warehouse does not exist, or when its path names a namespace that does not exist or that the caller may not see. When you search for a path, ignore upper and lower case.
 
 **Grant changes (`action_name = "apply_grants"`):**
 
@@ -741,7 +743,7 @@ Replay records appear only in the audit log. Like grant records, they are never 
 
 #### Operational Audit Events
 
-Written for things the system does for a user that involve no authorization decision: role resolution through LDAP or other providers, the grants actually written, and admission decisions. Use them to see *what the system did for a user*, not *whether the user was allowed to do something*. `record_type` is `"operation"`. Several carry user identities (PII); each section below says which.
+Written for things the system does for a user that involve no authorization decision: role resolution through LDAP or other providers, the grants actually written, admission decisions, and storage credentials handed out. Use them to see *what the system did for a user*, not *whether the user was allowed to do something*. `record_type` is `"operation"`. Several carry user identities (PII); each section below says which.
 
 **Structure:**
 
@@ -750,7 +752,7 @@ Written for things the system does for a user that involve no authorization deci
 | `event_source` | String | Always `"audit"`                                   |
 | `audit_format` | String | Version of the record's shape, `MAJOR.MINOR`       |
 | `record_type`  | String | Always `"operation"` for this shape                |
-| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.2"}` for grant and `admission_decided` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
+| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.2"}` for grant, `admission_decided` and `storage_credentials_vended` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
 | `event_id`     | String | This record's id, unique to it. Every copy of the line carries the same `event_id`, so you can use it to remove duplicates. It is a UUIDv7, so ids sort roughly by time. |
 | `request_id`   | String | The request the operation belongs to, as on authorization records. Absent when no request caused the operation, such as a background role sync |
 | `time`         | String | When the operation happened, in UTC, as on authorization records |
@@ -761,7 +763,7 @@ Written for things the system does for a user that involve no authorization deci
 
 **Outcomes are not allow/deny.** They describe the result of a system operation. There is no `decision` field.
 
-**Which actor shapes appear.** `admission_decided`, `grant_created` and `grant_revoked` use the request's actor, so any of the four shapes can appear. On grant records, the `assumed_role` of an assumed-role caller is the role that holds the grant. On `admission_decided`, which is written before the `x-assume-role` check, `assumed_role` is the role the request *asked* to assume, not yet authorized. For a caller acting as a role, the acting identity is in `assumed_role`; `principal` alone does not show it. Operations that name a user directly, not taken from the request, always use `principal`.
+**Which actor shapes appear.** `admission_decided`, `grant_created`, `grant_revoked` and `storage_credentials_vended` use the request's actor, so any of the four shapes can appear. On grant records, the `assumed_role` of an assumed-role caller is the role that holds the grant. On `admission_decided`, which is written before the `x-assume-role` check, `assumed_role` is the role the request *asked* to assume, not yet authorized. For a caller acting as a role, the acting identity is in `assumed_role`; `principal` alone does not show it. Operations that name a user directly, not taken from the request, always use `principal`.
 
 **Grant changes (`operation = "grant_created"` / `"grant_revoked"`):**
 
@@ -788,7 +790,7 @@ Revoked grants are deleted with no history, so a `grant_revoked` record is the o
 
 So a `grant_created` with no matching `grant_revoked` does **not** mean the grant is still held. For current access, call `GET .../grants`. Use these records for attribution and change history, not to rebuild the current state.
 
-**Delivery is best-effort.** Records are written after the commit. If a listener fails, or the process stops between commit and dispatch, the record is lost; the failure is logged and not retried. The grant itself still stands. Expect that a record can be missing, and do not treat these records as the authoritative list of changes.
+**Delivery is best-effort.** Records are written after the commit. If a listener fails, or the process stops between commit and dispatch, the record is lost and is not retried. The grant itself still stands. Expect that a record can be missing, and do not treat these records as the authoritative list of changes.
 
 **Admission rejections (`operation = "admission_decided"`):**
 
@@ -823,6 +825,87 @@ Written by the external-enforce gate when the control plane refuses one role but
 There is one record per answer from the control plane, not per request. The gate caches each answer, and requests served from the cache write no record. `cache_ttl_secs` tells you how long later requests may have used that answer. For the per-request rate, use the `lakekeeper_admission_enforce_decisions_total` metric.
 
 `actor` has the same shape here as in `admission_decided`, including the assumed role, so the two records can be joined on it.
+
+**Vended storage credentials (`operation = "storage_credentials_vended"`):**
+
+Written when a response hands out temporary storage credentials for a table or a generic table: when a client loads a table or a generic table, loads their credentials, or creates or registers a table. A retry of a create or a register that the server answers with credentials writes one too. The record is off by default. To turn it on, set:
+
+```bash
+LAKEKEEPER__AUDIT__TRACING__RECORD_VENDED_CREDENTIALS=true
+```
+
+Lakekeeper 0.16.0 and later write this record. There is one record for each response with credentials. Loading a table is the most frequent request, so this can be many records.
+
+`outcome` is always `success`. The record means that credentials were prepared for a response. It does not mean that the client received them or used them. Lakekeeper does not see what a client reads or writes with the credentials; only the storage provider's own logs show that.
+
+A response without credentials writes no record. This includes client-managed access, a load, a create or a register for which the authorizer does not allow reading the table's data, a request that fails, and a response that offers only remote signing. With remote signing, each signed request writes its own `read_data` or `write_data` authorization record.
+
+For a load through [views](./view-security.md#chained-views), the storage permissions are those of the user that the table is checked as. If the view that references the table directly is a DEFINER view, that is the view's owner. The record's `actor` still names the caller.
+
+| Context field | Description |
+|---------------|-------------|
+| `warehouse_id` | The warehouse of the table |
+| `resource_type` | `table` or `generic-table`, as on grant records |
+| `resource_id` | The id of the table |
+| `namespace`, `name` | The table as the request named it. `namespace` is written as on authorization records (`"sales"`) |
+| `location` | The location the credentials cover: the table's location |
+| `storage_permissions` | The storage permissions that Lakekeeper decided on and vended the credentials for, below `location`: `read`, `read_write` or `read_write_delete` |
+| `credential_type` | The kind of credential: `s3_sts` (AWS STS, or the STS of an S3-compatible store such as MinIO or STACKIT), `r2_temporary_credentials` (Cloudflare R2), `aliyun_sts` (Alibaba Cloud STS), `adls_service_sas` (an ADLS SAS signed with the storage account's shared key), `adls_user_delegation_sas` (an ADLS SAS signed with a key delegated to an Entra ID identity), `onelake_user_delegation_sas` (a SAS for Microsoft Fabric OneLake) or `gcs_downscoped_token` (a GCS access token downscoped by Google STS) |
+| `credential_id` | The temporary access key ID, for `s3_sts` and `aliyun_sts` only. It is an identifier, not a secret |
+| `expires_at` | When the credentials expire, in the format of `time`. Absent when the expiry is not known |
+| `from_cache` | `true` when the response reuses credentials that another request fetched. `false` when this request fetched them, or when the credential cache is off |
+| `endpoint` | The request that handed out the credentials: `load_table`, `load_table_credentials`, `create_table`, `register_table`, `load_generic_table` or `load_generic_table_credentials`. A retry names the request it retries |
+
+The record never holds a secret: no secret key, no session token, no SAS token and no OAuth token.
+
+**Delivery is best-effort.** Lakekeeper writes the record when it puts the credentials into the response: after it has fetched the credentials and, for a create or a register, after the table is committed. A request that stops before this point, for example because the client disconnected, writes no record. If writing the record fails, or the process stops before the record is written, the record is lost and is not retried. The response still goes out.
+
+**Callers can share credentials.** Lakekeeper caches vended credentials. Callers with the same storage permissions on the same table get the same credentials while they are in the cache. So a storage request made with these credentials can come from any caller whose record has the same `credential_id`. `from_cache` shows which responses reused cached credentials.
+
+**Matching with AWS CloudTrail.** For `s3_sts` on AWS, `credential_id` is the `userIdentity.accessKeyId` that CloudTrail records for every request made with these credentials. CloudTrail records data events, such as object reads, only when you turn them on. The STS `AssumeRole` event that created the credentials also carries the key ID.
+
+<details>
+<summary>Storage credentials vended for a table load</summary>
+
+```json
+{
+  "timestamp": "2026-03-05T09:12:34.000000Z",
+  "level": "INFO",
+  "message": "Storage credentials vended",
+  "target": "lakekeeper::audit",
+  "event_source": "audit",
+  "audit_format": "1.2",
+  "record_type": "operation",
+  "emitters": {
+    "lakekeeper": "1.2"
+  },
+  "event_id": "019cbd45-2fd0-7b3e-9a51-0c6f3f1d2e44",
+  "request_id": "019cbd45-2fc8-7d21-8f3a-5b9e2c7a1d60",
+  "time": "2026-03-05T09:12:34.000000Z",
+  "operation": "storage_credentials_vended",
+  "actor": {
+    "actor_type": "principal",
+    "principal": "oidc~alice"
+  },
+  "outcome": "success",
+  "context": {
+    "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+    "resource_type": "table",
+    "resource_id": "019684ff-0000-7000-8000-000000000002",
+    "namespace": "sales",
+    "name": "orders",
+    "location": "s3://bucket/sales/orders",
+    "storage_permissions": "read",
+    "credential_type": "s3_sts",
+    "credential_id": "ASIAQ3EGTRSDEXAMPLE7",
+    "expires_at": "2026-03-05T10:12:34.000000Z",
+    "from_cache": false,
+    "endpoint": "load_table"
+  }
+}
+```
+
+</details>
 
 **LDAP role resolution (`operation = "ldap_resolve_roles"`):**
 

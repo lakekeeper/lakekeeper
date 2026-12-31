@@ -19,7 +19,7 @@ All committers need to sign the CLA in GitHub before a PR can be merged.
 
 - All commits to `main` go through a PR.
 - CI must pass, including lints.
-- PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+- PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). Put `!` in a title when, and only when, the change is breaking as the pull request template defines it. A change to the Rust API alone is not breaking.
 - Commits are squashed at merge (handled by GitHub automatically).
 - Keep PRs small and orthogonal.
 

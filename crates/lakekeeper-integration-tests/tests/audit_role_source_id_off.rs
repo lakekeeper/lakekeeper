@@ -21,62 +21,21 @@ use lakekeeper::{
             role::{CreateRoleRequest, Service as _},
         },
     },
-    audit::omit_role_source_id_in_tests,
+    audit::{capture::CapturedLogs, omit_role_source_id_in_tests},
     service::{
         UserId,
         authz::{AllowAllAuthorizer, CatalogServerAction},
         events::{CatalogStoreReader, backends::audit::AuditEventListener},
     },
 };
-use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
+use lakekeeper_integration_tests::{
+    SetupTestCatalog,
+    audit_log::{committed_schema, wait_for_records},
+    memory_io_profile,
+};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::Value;
 use sqlx::PgPool;
-
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl CapturedLogs {
-    fn records(&self) -> Vec<Value> {
-        let bytes = self.0.lock().expect("log buffer poisoned").clone();
-        String::from_utf8(bytes)
-            .expect("log output is utf-8")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|record| record["event_source"] == "audit")
-            .map(lakekeeper::audit::validate::contract_fields)
-            .collect()
-    }
-}
-
-/// The published schema, which every record must satisfy without source ids too.
-fn committed_schema() -> Value {
-    serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/docs/audit/schema.json"),
-        )
-        .expect("the committed audit schema; generate it with `just update-audit-schema`"),
-    )
-    .expect("the committed schema is JSON")
-}
 
 /// A role named by its id and provider, without its source id.
 fn assert_without_source_id(
@@ -94,12 +53,7 @@ fn assert_without_source_id(
 #[lakekeeper_storage_postgres::db_test]
 async fn roles_are_named_without_their_source_id(pool: PgPool) {
     omit_role_source_id_in_tests();
-    let logs = CapturedLogs::default();
-    let _guard = tracing::subscriber::set_default(
-        lakekeeper::audit::log_format(false)
-            .with_writer(logs.clone())
-            .finish(),
-    );
+    let logs = CapturedLogs::install();
     let (ctx, warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
@@ -170,17 +124,11 @@ async fn roles_are_named_without_their_source_id(pool: PgPool) {
     .unwrap();
 
     // create_role, the check, apply_grants, and the grant_created record.
-    let records = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let records = logs.records();
-            if records.len() >= 4 {
-                return records;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("fewer than 4 audit records: {:#?}", logs.records()));
+    let records = wait_for_records(4, || logs.audit_records()).await;
+    assert!(
+        records.len() >= 4,
+        "fewer than 4 audit records: {records:#?}"
+    );
     let schema = committed_schema();
     for (index, record) in records.iter().enumerate() {
         lakekeeper::audit::validate::assert_valid_record(

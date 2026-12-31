@@ -20,6 +20,7 @@ use crate::{
             APIEventContext,
             context::{AuthzChecked, Resolved},
         },
+        storage::StorageSettingsPatch,
         tasks::TaskQueueName,
     },
 };
@@ -73,10 +74,18 @@ pub struct UpdateWarehouseFormatVersionPolicyEvent {
     pub request_metadata: ArcRequestMetadata,
 }
 
-/// Event emitted when warehouse storage configuration is updated
+/// Event emitted when the storage profile of a warehouse is replaced
 #[derive(Clone, Debug)]
 pub struct UpdateWarehouseStorageEvent {
     pub request: Arc<UpdateWarehouseStorageRequest>,
+    pub updated_warehouse: ArcResolvedWarehouse,
+    pub request_metadata: ArcRequestMetadata,
+}
+
+/// Event emitted when the storage settings of a warehouse change and its credential is kept
+#[derive(Clone, Debug)]
+pub struct UpdateWarehouseStorageSettingsEvent {
+    pub request: Arc<StorageSettingsPatch>,
     pub updated_warehouse: ArcResolvedWarehouse,
     pub request_metadata: ArcRequestMetadata,
 }
@@ -121,6 +130,23 @@ impl
         let dispatcher = self.dispatcher;
         tokio::spawn(async move {
             let () = dispatcher.warehouse_storage_updated(event).await;
+        });
+    }
+
+    /// Emit warehouse storage settings updated event
+    pub(crate) fn emit_warehouse_storage_settings_updated(
+        self,
+        request: Arc<StorageSettingsPatch>,
+        updated_warehouse: ArcResolvedWarehouse,
+    ) {
+        let event = UpdateWarehouseStorageSettingsEvent {
+            request,
+            updated_warehouse,
+            request_metadata: self.request_metadata,
+        };
+        let dispatcher = self.dispatcher;
+        tokio::spawn(async move {
+            let () = dispatcher.warehouse_storage_settings_updated(event).await;
         });
     }
 }

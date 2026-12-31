@@ -754,6 +754,8 @@ pub enum ManagementAction {
     RevokeSubtreeGrants,
     /// Bootstrap the server: the caller becomes its first administrator.
     Bootstrap,
+    /// Schedule an evaluation of the health of every table of a warehouse where table health is on.
+    ScheduleTableHealthEvaluations,
 }
 
 /// The actions the authentication layer checks.
@@ -808,6 +810,18 @@ impl APIEventActions for WarehouseActionSearchTabulars {
         vec![
             ActionDescriptor::builder()
                 .action_name(ManagementAction::SearchTabulars.as_wire())
+                .build(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WarehouseActionScheduleTableHealthEvaluations {}
+impl APIEventActions for WarehouseActionScheduleTableHealthEvaluations {
+    fn event_actions(&self) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::builder()
+                .action_name(ManagementAction::ScheduleTableHealthEvaluations.as_wire())
                 .build(),
         ]
     }
@@ -1298,14 +1312,6 @@ where
         &self.action
     }
 
-    pub fn override_action(&mut self, action: A) {
-        self.action = Arc::new(action);
-    }
-
-    pub fn override_action_arc(&mut self, action: Arc<A>) {
-        self.action = action;
-    }
-
     #[must_use]
     pub fn user_provided_entity(&self) -> &P {
         &self.user_provided_entity
@@ -1404,6 +1410,34 @@ where
 
 pub type CheckedAPIEventContext<P, R, A, T> = (APIEventContext<P, R, A, AuthzChecked>, T);
 
+/// The result of an authorization, with the action it was decided on. A handler records it
+/// in place of the action the event context was built with when it decides on another action,
+/// such as a move whose destination is spelled as stored, or a register whose action needs the
+/// metadata file.
+///
+/// Record it with [`APIEventContext::record_decided_authorization`].
+#[must_use]
+#[derive(Debug)]
+pub struct DecidedAuthorization<A, T, E> {
+    action: A,
+    result: Result<T, E>,
+}
+
+impl<A, T, E> DecidedAuthorization<A, T, E> {
+    /// `result`, decided on `action`.
+    pub fn new(action: A, result: Result<T, E>) -> Self {
+        Self { action, result }
+    }
+
+    /// The same authorization, with `f` applied to an allowed result.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> DecidedAuthorization<A, U, E> {
+        DecidedAuthorization {
+            action: self.action,
+            result: self.result.map(f),
+        }
+    }
+}
+
 impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     APIEventContext<P, R, A, AuthzUnchecked>
 {
@@ -1447,6 +1481,26 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
             }
             Err(e) => Err(self.emit_authz_failure_event(e)),
         }
+    }
+
+    /// Records `decided` as [`Self::record_authorization_result`] records a result, under the
+    /// action it was decided on. The returned context holds that action. An `Err` is recorded
+    /// under the action the context was built with.
+    pub fn record_decided_authorization<T, E>(
+        mut self,
+        decided: Result<DecidedAuthorization<A, T, E>, E>,
+    ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        let result = match decided {
+            Ok(DecidedAuthorization { action, result }) => {
+                self.action = Arc::new(action);
+                result
+            }
+            Err(error) => Err(error),
+        };
+        self.record_authorization_result(result)
     }
 
     /// Record that this request was answered from an idempotency record rather
@@ -1627,6 +1681,6 @@ pub(crate) fn synthesise_authorizations(
 /// The per-entry `allowed` value when synthesising a default `authorizations[]` list for a
 /// failed event: `false` for a definitive denial, and `None` where the system never reached a
 /// verdict, so a backend failure is not recorded as an explicit deny.
-fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
+pub(crate) fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
     reason.is_definitive().then_some(false)
 }

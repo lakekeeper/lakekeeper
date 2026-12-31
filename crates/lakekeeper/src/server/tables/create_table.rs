@@ -1,130 +1,52 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use iceberg::spec::{
-    FormatVersion, SortOrder, TableMetadata, TableMetadataBuilder, TableProperties,
-    UnboundPartitionSpec,
+use iceberg::{
+    NamespaceIdent,
+    spec::{
+        FormatVersion, SortOrder, TableMetadata, TableMetadataBuilder, TableProperties,
+        UnboundPartitionSpec,
+    },
 };
-use lakekeeper_io::{LakekeeperStorage as _, Location, StorageBackend};
+use lakekeeper_io::Location;
 use uuid::Uuid;
 
 use super::{
-    super::{io::write_file, require_warehouse_id},
-    etag::{StorageAccess, TableETag, TableResponseShape},
-    load_response_config, validate_table_properties,
+    super::{maybe_get_secret, require_warehouse_id},
+    created_table_response::{CreatedTable, CreatingRoute, created_table_result},
+    validate_table_properties,
 };
 use crate::{
     WarehouseId,
     api::{
         endpoints::EndpointFlat,
         iceberg::v1::{
-            ApiContext, CreateTableRequest, ErrorModel, IcebergErrorResponse, LoadTableResult,
-            NamespaceParameters, Result, TableIdent, TableParameters,
-            tables::{DataAccessMode, SnapshotsQuery},
+            ApiContext, CreateTableRequest, ErrorModel, LoadTableResult, NamespaceParameters,
+            Result, TableIdent, TableParameters, tables::DataAccessMode,
         },
     },
-    request_metadata::RequestMetadata,
+    request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
-        compression_codec::CompressionCodec,
-        namespace::require_namespace_by_name,
-        tables::validate_table_or_view_ident_creation,
-        tabular::{claim_idempotency_key, determine_tabular_location, file_io_if_empty},
+        compression_codec::CompressionCodec, namespace::require_namespace_by_name,
+        tables::validate_table_or_view_ident_creation, tabular::determine_tabular_location,
     },
     service::{
-        AllowedFormatVersions, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogIdempotencyOps,
-        CatalogStore, CatalogTableOps, State, TableCreation, TableId, TabularId, TabularListFlags,
-        Transaction,
-        authz::{
-            Authorizer, CatalogNamespaceAction, GrantResource, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
-        },
+        AllowedFormatVersions, CachePolicy, CatalogIdempotencyOps, CatalogStore, InsertedTable,
+        NamespaceHierarchy, NewTable, ResolvedWarehouse, State, TableFiles, TableId, TabularId,
+        TabularListFlags,
+        authz::{Authorizer, CatalogNamespaceAction},
         contract_verification::ContractVerification,
-        events::{APIEventContext, context::ResolvedNamespace},
+        events::{
+            APIEventContext,
+            context::{AuthzChecked, Resolved, ResolvedNamespace, UserProvidedNamespace},
+        },
         idempotency::{IdempotencyInfo, IdempotencyKey},
         requested_objects::NamespaceDecisionScope,
         secrets::SecretStore,
-        storage::{StoragePermissions, credential_revalidate_after_ms},
-        tasks::table_health_queue,
     },
 };
 
-/// Guard to ensure cleanup of resources if table creation fails
-struct TableCreationGuard<A: Authorizer> {
-    authorizer: A,
-    warehouse_id: WarehouseId,
-    table_id: TableId,
-    metadata_location: Option<(StorageBackend, Location)>,
-    authorizer_created: bool,
-}
-
-impl<A: Authorizer> TableCreationGuard<A> {
-    fn new(authorizer: A, warehouse_id: WarehouseId, table_id: TableId) -> Self {
-        Self {
-            authorizer,
-            warehouse_id,
-            table_id,
-            metadata_location: None,
-            authorizer_created: false,
-        }
-    }
-
-    fn mark_metadata_written(&mut self, io: StorageBackend, location: Location) {
-        self.metadata_location = Some((io, location));
-    }
-
-    fn mark_authorizer_created(&mut self) {
-        self.authorizer_created = true;
-    }
-
-    fn success(&mut self) {
-        self.metadata_location = None;
-        self.authorizer_created = false;
-    }
-
-    fn table_id(&self) -> TableId {
-        self.table_id
-    }
-
-    fn warehouse_id(&self) -> WarehouseId {
-        self.warehouse_id
-    }
-
-    /// Remove what was prepared before `error`. Keeps it if the commit may have been applied.
-    async fn cleanup(&mut self, error: &IcebergErrorResponse) {
-        if error.error.r#type == COMMIT_STATE_UNKNOWN_ERROR_TYPE {
-            tracing::warn!(
-                metadata_location = ?self.metadata_location.as_ref().map(|(_, l)| l.as_str()),
-                "Creation of table {} in warehouse {} may have been committed, skipping cleanup",
-                self.table_id,
-                self.warehouse_id
-            );
-            return;
-        }
-
-        if self.authorizer_created
-            && let Err(e) = self
-                .authorizer
-                .delete_table(self.warehouse_id, self.table_id)
-                .await
-        {
-            tracing::warn!(
-                "Failed to cleanup authorizer table {} in warehouse {} after failed transaction: {e}",
-                self.table_id,
-                self.warehouse_id
-            );
-        }
-
-        if let Some((io, metadata_location)) = self.metadata_location.take()
-            && let Err(e) = io.delete(metadata_location.as_str()).await
-        {
-            tracing::warn!(
-                "Failed to cleanup metadata file at {metadata_location} after failed transaction: {e}",
-            );
-        }
-    }
-}
-
-/// Load a table from the catalog
+/// Parses the warehouse id, answers a replay of the idempotency key, or creates the table.
 pub(super) async fn create_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: NamespaceParameters,
     request: CreateTableRequest,
@@ -166,56 +88,38 @@ pub(super) async fn create_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
                 data_access.into(),
                 state,
                 request_metadata,
-                "createTable",
+                CreatingRoute::CreateTable,
                 list_flags,
             )
             .await;
         }
     }
 
-    // ------------------- AUTHZ + BUSINESS LOGIC -------------------
-    let authorizer = state.v1_state.authz.clone();
-    let table_id = TableId::from(Uuid::now_v7());
-
-    let mut guard = TableCreationGuard::new(authorizer.clone(), warehouse_id, table_id);
-
-    match create_table_inner(
+    create_table_inner(
         parameters,
         request,
         data_access,
         state,
         request_metadata,
+        warehouse_id,
         idempotency_key.as_ref(),
-        &mut guard,
     )
     .await
-    {
-        Ok(result) => {
-            guard.success();
-            Ok(result)
-        }
-        Err(e) => {
-            guard.cleanup(&e).await;
-            Err(e)
-        }
-    }
 }
 
 /// Inner function that performs the actual table creation logic
-#[allow(clippy::too_many_lines)]
 async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: NamespaceParameters,
     request: CreateTableRequest,
     data_access: impl Into<DataAccessMode> + Send,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
+    warehouse_id: WarehouseId,
     idempotency_key: Option<&IdempotencyKey>,
-    guard: &mut TableCreationGuard<A>,
 ) -> Result<LoadTableResult> {
     let data_access = data_access.into();
     let provided_ns = parameters.namespace.clone();
     // ------------------- VALIDATIONS -------------------
-    let warehouse_id = guard.warehouse_id();
     let table = TableIdent::new(provided_ns.clone(), request.name.clone());
 
     validate_table_or_view_ident_creation(&table)?;
@@ -225,11 +129,116 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     }
 
     // ------------------- AUTHZ -------------------
-    let authorizer = state.v1_state.authz.clone();
+    let table_id = TableId::from(Uuid::now_v7());
+    let request_metadata = Arc::new(request_metadata);
+    let (event_ctx, namespace) = authorize_create_table(
+        &state.v1_state,
+        &request_metadata,
+        warehouse_id,
+        &provided_ns,
+        &request,
+        table_id,
+    )
+    .await?;
+    let warehouse = namespace.warehouse();
 
+    // ------------------- BUSINESS LOGIC -------------------
+    let (table_location, metadata_location, table_metadata) =
+        new_table_metadata(&request, table_id, &table, namespace.namespace(), warehouse)?;
+
+    state
+        .v1_state
+        .contract_verifiers
+        .check_create_table(&request, &table_metadata)
+        .await?
+        .into_result()?;
+
+    let storage_secret =
+        maybe_get_secret(warehouse.storage_secret_id, &state.v1_state.secrets).await?;
+    let storage_secret_ref = storage_secret.as_deref();
+    let file_io = warehouse
+        .storage_profile
+        .file_io(storage_secret_ref)
+        .await?;
+
+    let idempotency = idempotency_key.map(|key| {
+        IdempotencyInfo::builder()
+            .key(*key)
+            .endpoint(EndpointFlat::CatalogV1CreateTable)
+            .http_status(StatusCode::OK)
+            .build()
+    });
+    let table_info = InsertedTable::<C>::insert(
+        state.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(warehouse)
+            .namespace_id(namespace.namespace().namespace_id())
+            .table_ident(&table)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &file_io,
+                metadata_location: metadata_location.as_ref(),
+            })
+            .idempotency(idempotency)
+            .build(),
+    )
+    .await?
+    .commit(
+        &state.v1_state.authz,
+        event_ctx.dispatcher(),
+        &request_metadata,
+    )
+    .await?;
+
+    let table_metadata = Arc::new(table_metadata);
+    // Sent before the response is built: the table is created even if building it fails.
+    event_ctx.emit_table_created_async(
+        table_metadata.clone(),
+        metadata_location.map(Arc::new),
+        data_access,
+        table.name,
+        Arc::new(CreateTableRequest {
+            location: Some(table_location.to_string()),
+            ..request
+        }),
+    );
+
+    created_table_result(
+        CreatedTable::builder()
+            .route(CreatingRoute::CreateTable)
+            .state(&state.v1_state)
+            .request_metadata(&request_metadata)
+            .namespace(&namespace)
+            .table(table_info)
+            .table_metadata(table_metadata)
+            .data_access(data_access)
+            .storage_secret(storage_secret_ref)
+            .build(),
+    )
+    .await
+}
+
+/// Requires `CreateTable` on the namespace `namespace` for the table `table_id` that `request`
+/// creates, and records the decision.
+async fn authorize_create_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &ArcRequestMetadata,
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceIdent,
+    request: &CreateTableRequest,
+    table_id: TableId,
+) -> Result<(
+    APIEventContext<
+        UserProvidedNamespace,
+        Resolved<ResolvedNamespace>,
+        CatalogNamespaceAction,
+        AuthzChecked,
+    >,
+    NamespaceDecisionScope,
+)> {
     let action = CatalogNamespaceAction::CreateTable {
         name: Some(request.name.clone()),
-        table_id: Some(guard.table_id()),
+        table_id: Some(table_id),
         properties: Arc::new(
             request
                 .properties
@@ -239,46 +248,46 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
                 .collect(),
         ),
     };
-
-    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_namespace(
-        Arc::clone(&request_metadata),
-        state.v1_state.events.clone(),
+        Arc::clone(request_metadata),
+        state.events.clone(),
         warehouse_id,
-        provided_ns.clone(),
+        namespace.clone(),
         action.clone(),
     );
-
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_authorization_result(
+    let (event_ctx, scope) = event_ctx.record_authorization_result(
         require_namespace_by_name(
-            &state.v1_state,
-            &request_metadata,
+            state,
+            request_metadata,
             CachePolicy::Use,
             warehouse_id,
-            &provided_ns,
-            action.clone(),
+            namespace,
+            action,
         )
-        .await
-        .map(NamespaceDecisionScope::into_parts),
+        .await,
     )?;
-
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
-        warehouse,
-        namespace: ns_hierarchy.namespace.clone(),
+        warehouse: Arc::clone(scope.warehouse()),
+        namespace: scope.namespace().namespace.clone(),
     });
-    let warehouse = &event_ctx.resolved().warehouse;
+    Ok((event_ctx, scope))
+}
 
-    // ------------------- BUSINESS LOGIC -------------------
-    let table_id = guard.table_id();
-    let tabular_id = TabularId::Table(table_id);
-
+/// The location, the metadata location and the metadata of the table that `request` creates
+/// with the id `table_id` in `namespace`. The metadata location is `None` for a staged table.
+fn new_table_metadata(
+    request: &CreateTableRequest,
+    table_id: TableId,
+    table: &TableIdent,
+    namespace: &NamespaceHierarchy,
+    warehouse: &ResolvedWarehouse,
+) -> Result<(Location, Option<Location>, TableMetadata)> {
     let storage_profile = &warehouse.storage_profile;
-
     let table_location = determine_tabular_location(
-        &ns_hierarchy,
+        namespace,
         request.location.clone(),
-        tabular_id,
-        &table,
+        TabularId::Table(table_id),
+        table,
         storage_profile,
     )?;
 
@@ -304,181 +313,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         &warehouse.allowed_format_versions,
         warehouse.default_format_version,
     )?;
-
-    state
-        .v1_state
-        .contract_verifiers
-        .check_create_table(&request, &table_metadata)
-        .await?
-        .into_result()?;
-
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-    let (table_info, staged_table_id) = C::create_table(
-        TableCreation {
-            warehouse_id: warehouse.warehouse_id,
-            namespace_id: ns_hierarchy.namespace_id(),
-            table_ident: &table,
-            table_metadata: &table_metadata,
-            metadata_location: metadata_location.as_ref(),
-        },
-        t.transaction(),
-    )
-    .await?;
-    let table_metadata = Arc::new(table_metadata);
-
-    // We don't commit the transaction yet, first we need to write the metadata file.
-    let storage_secret = if let Some(secret_id) = warehouse.storage_secret_id {
-        let secret_state = state.v1_state.secrets;
-        Some(
-            secret_state
-                .require_storage_secret_by_id(secret_id)
-                .await?
-                .secret,
-        )
-    } else {
-        None
-    };
-    let storage_secret_ref = storage_secret.as_deref();
-
-    let file_io = file_io_if_empty(warehouse, storage_secret_ref, &table_location).await?;
-
-    if let Some(metadata_location) = &metadata_location {
-        let compression_codec = CompressionCodec::try_from_metadata(&table_metadata)?;
-        // Marked before the write: a write that fails after the storage kept the object would
-        // otherwise leave a file that fails the client's retry with "Unexpected files".
-        guard.mark_metadata_written(file_io.clone(), metadata_location.clone());
-        write_file(
-            &file_io,
-            metadata_location,
-            &table_metadata,
-            compression_codec,
-        )
-        .await?;
-    }
-
-    // This requires the storage secret
-    // because the table config might contain vended-credentials based
-    // on the `data_access` parameter.
-    // Bound once and reused for the ETag shape below, so the tag can never
-    // describe a different access scope than the config it accompanies.
-    let storage_permissions = StoragePermissions::ReadWriteDelete;
-    let config = storage_profile
-        .generate_table_config(
-            data_access,
-            storage_secret_ref,
-            &table_location,
-            storage_permissions,
-            &request_metadata,
-            &table_info,
-        )
-        .await?;
-
-    let credentials_revalidate_after_ms = config
-        .credentials_expiration_ms
-        .map(credential_revalidate_after_ms);
-    let storage_credentials = config.storage_credentials(&table_location);
-    // Full (empty) snapshot list, tagged with the delegation and permission
-    // scope the config above was generated for.
-    let shape = TableResponseShape::new(
-        SnapshotsQuery::All,
-        StorageAccess::Config {
-            delegation: data_access,
-            permissions: storage_permissions,
-            warehouse_version: warehouse.version,
-        },
-    );
-
-    let load_table_result = LoadTableResult {
-        metadata_location: metadata_location.as_ref().map(ToString::to_string),
-        metadata: table_metadata.clone(),
-        remote_signing_config: config.remote_signing.clone(),
-        config: Some(load_response_config(Some(config.config))),
-        storage_credentials,
-        labels: None,
-        etag: metadata_location.as_ref().map(|loc| {
-            TableETag::new(
-                warehouse_id,
-                loc.as_str(),
-                shape,
-                credentials_revalidate_after_ms,
-            )
-            .into_etag()
-        }),
-    };
-
-    // Create table in authorizer
-    authorizer
-        .create_table(
-            &request_metadata,
-            warehouse_id,
-            table_id,
-            ns_hierarchy.namespace_id(),
-        )
-        .await?;
-
-    guard.mark_authorizer_created();
-
-    // Grants the table is born with, in the transaction that creates it: they reference
-    // a table no other transaction can see yet.
-    let bootstrap_grants = write_bootstrap_grants::<C, A>(
-        &authorizer,
-        &request_metadata,
-        &GrantResource::Table {
-            warehouse_id,
-            table_id,
-        },
-        t.transaction(),
-    )
-    .await?;
-
-    table_health_queue::schedule_new_table::<C>(
-        &warehouse.project_id,
-        &table_info,
-        &table_metadata,
-        &mut t,
-    )
-    .await?;
-
-    // Insert idempotency key in the same transaction, then commit.
-    let idempotency = idempotency_key.map(|key| {
-        IdempotencyInfo::builder()
-            .key(*key)
-            .endpoint(EndpointFlat::CatalogV1CreateTable)
-            .http_status(StatusCode::OK)
-            .build()
-    });
-    claim_idempotency_key::<C>(t, warehouse_id, idempotency.as_ref())
-        .await?
-        .commit()
-        .await?;
-
-    // Held across the create event below, which consumes the context.
-    let grant_dispatcher = event_ctx.dispatcher().clone();
-    let grant_request_metadata = event_ctx.request_metadata_arc();
-
-    // If a staged table was overwritten, delete it from authorizer
-    if let Some(staged_table_id) = staged_table_id {
-        authorizer
-            .delete_table(warehouse_id, staged_table_id.0)
-            .await
-            .ok();
-    }
-
-    // Emit success event using the event context
-    event_ctx.emit_table_created_async(
-        table_metadata.clone(),
-        metadata_location.map(Arc::new),
-        data_access,
-        table.name,
-        Arc::new(CreateTableRequest {
-            location: Some(table_location.to_string()),
-            ..request
-        }),
-    );
-
-    emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
-
-    Ok(load_table_result)
+    Ok((table_location, metadata_location, table_metadata))
 }
 
 pub fn create_table_request_into_table_metadata(

@@ -13,10 +13,12 @@ use crate::{
         check::UserOrRole as AuthzUserOrRole,
         grant::{ApplyGrants, ApplyGrantsRequest, RevokeSubtreeGrants, RevokeSubtreeGrantsRequest},
     },
-    audit::validate::contract_fields,
+    audit::{capture::CapturedLogs, validate::contract_fields},
     request_metadata::{RequestMetadata, RequestMetadataTestBuilder, UserAgent},
     server::views::{
-        owner_property::{ProtectedPropertyModification, ProtectedViewVersionChange},
+        owner_property::{
+            PropertyOrigin, ProtectedPropertyModification, ProtectedViewVersionChange,
+        },
         security_mode::{RefusedIdentity, SecurityModeChangeForbidden, SecurityModeSwitch},
     },
     service::{
@@ -39,36 +41,16 @@ use crate::{
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
                 FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_WAREHOUSE_ID, HandlerContextKey,
                 UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations,
+                UserProvidedView, synthesise_authorizations, synthesised_allowed_for_failure,
             },
         },
         idempotency::IdempotencyKey,
+        storage::{
+            StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint, VendSource,
+            VendedCredential, VendedCredentialType,
+        },
     },
 };
-
-/// Collects rendered log lines so a test can assert on the JSON a consumer
-/// actually receives.
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 /// The listener as the binary installs it with emails off.
 static LISTENER: LazyLock<AuditEventListener> = LazyLock::new(AuditEventListener::new);
@@ -89,20 +71,11 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let logs = CapturedLogs::default();
-    // The binary's log format, without file and line numbers, which would leak into a
-    // captured record.
-    let subscriber = crate::audit::log_format(false)
-        .with_writer(logs.clone())
-        .finish();
+    let logs = CapturedLogs::install();
+    futures::executor::block_on(emit()).expect("emitting an audit event must not fail");
 
-    tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(emit()).expect("emitting an audit event must not fail");
-    });
-
-    let bytes = logs.0.lock().expect("log buffer poisoned").clone();
-    let text = String::from_utf8(bytes).expect("log output must be utf-8");
-    text.lines()
+    logs.text()
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("log line must be valid json"))
         .collect()
@@ -573,6 +546,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_register_view",
     "authz_failed_register_view_owner_property",
     "authz_failed_cannot_see_registered_table",
+    "authz_failed_backend_error_on_created_table",
     "authz_failed_namespace_in_missing_warehouse",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
@@ -588,6 +562,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_bootstrap",
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
+    "authz_succeeded_update_storage_settings",
+    "authz_succeeded_schedule_table_health_evaluations",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -597,6 +573,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "idempotent_replay",
     "admission_forbidden",
     "admission_unavailable",
+    "storage_credentials_vended_s3_sts",
+    "storage_credentials_vended_r2",
 ];
 
 fn read_fixture(name: &str) -> serde_json::Value {
@@ -972,6 +950,51 @@ fn fixture_authz_succeeded_update_storage() {
     assert_matches_fixture("authz_succeeded_update_storage", &contract_fields(record));
 }
 
+/// A storage settings change, which keeps the credential and returns the warehouse. Built from
+/// the handler's own entity and action list.
+#[test]
+fn fixture_authz_succeeded_update_storage_settings() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::api::management::v1::warehouse::update_storage_settings_actions()
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_update_storage_settings",
+        &contract_fields(record),
+    );
+}
+
+/// An evaluation of the table health of a warehouse, as the handler builds it.
+#[test]
+fn fixture_authz_succeeded_schedule_table_health_evaluations() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::service::events::context::WarehouseActionScheduleTableHealthEvaluations {}
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_schedule_table_health_evaluations",
+        &contract_fields(record),
+    );
+}
+
 /// A request that asked for nothing: a commit that changed nothing, and a drop that forced
 /// nothing.
 ///
@@ -1168,8 +1191,9 @@ fn fixture_authz_failed_with_context() {
     assert_matches_fixture("authz_failed_context", &contract_fields(record));
 }
 
-/// A refused rename of a table into another namespace: recorded as `move` with the
-/// destination namespace, built as the rename handler builds it.
+/// A rename of a table into another namespace whose `move` is refused. The record names
+/// `move` with the destination namespace's stored path; the fixture builds that action by
+/// hand, as the move checks build it.
 #[test]
 fn fixture_authz_failed_tabular_move() {
     let uuid = |s: &str| s.parse::<uuid::Uuid>().expect("fixed test uuid");
@@ -1177,13 +1201,10 @@ fn fixture_authz_failed_tabular_move() {
         namespace: NamespaceIdent::new("sales".to_string()),
         name: "orders".to_string(),
     };
-    let destination_namespace = NamespaceIdent::new("archive".to_string());
-    let action = crate::server::tabular::rename_or_move(
-        crate::server::tabular::tabular_move_destination(&source.namespace, &destination_namespace)
-            .as_ref(),
-        CatalogTableAction::Rename,
-        |destination| CatalogTableAction::Move { destination },
-    );
+    let stored_destination = Arc::new(vec!["archive".to_string()]);
+    let action = CatalogTableAction::Move {
+        destination: stored_destination,
+    };
     let entities = Arc::new(
         UserProvidedTable {
             warehouse_id: crate::service::WarehouseId::new(uuid(FIXTURE_WAREHOUSE_ID)),
@@ -1238,13 +1259,13 @@ fn refusal_record_for(
 ) -> serde_json::Value {
     let entities = Arc::new(entities);
     let actions = Arc::new(actions);
+    let failure_reason = refusal.to_failure_reason();
     let authorizations = Arc::new(synthesise_authorizations(
         &entities,
         &actions,
         for_principal,
-        Some(false),
+        synthesised_allowed_for_failure(&failure_reason),
     ));
-    let failure_reason = refusal.to_failure_reason();
     let failure_entity_type = refusal.failure_entity_type();
     let error = crate::service::events::AuthorizationError {
         error_id: FIXTURE_ERROR_ID.to_string(),
@@ -1309,6 +1330,7 @@ fn fixture_authz_failed_create_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1335,6 +1357,7 @@ fn fixture_authz_failed_view_commit_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1445,7 +1468,7 @@ fn fixture_authz_failed_register_view() {
 }
 
 /// A view register refused after authorization because the registered file holds an engine
-/// owner property and the client is not a trusted engine. The namespace is the entity, and
+/// owner property, refused for every client. The namespace is the entity, and
 /// `create_view` carries the view id and the properties from the file.
 #[test]
 fn fixture_authz_failed_register_view_owner_property() {
@@ -1476,6 +1499,7 @@ fn fixture_authz_failed_register_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::RegisteredFile,
         },
     );
 
@@ -1510,6 +1534,43 @@ fn fixture_authz_failed_cannot_see_registered_table() {
 
     assert_matches_fixture(
         "authz_failed_cannot_see_registered_table",
+        &contract_fields(record),
+    );
+}
+
+/// A create or register whose decision on the table it created fails because the authorizer is
+/// unavailable: recorded on the table by name, as `get_metadata`. A failure is no verdict, so
+/// its `authorizations` entry carries no `allowed`.
+#[test]
+fn fixture_authz_failed_backend_error_on_created_table() {
+    let warehouse_id = crate::service::WarehouseId::new(
+        FIXTURE_WAREHOUSE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let table = TableIdent::new(
+        NamespaceIdent::new("sales".to_string()),
+        "orders".to_string(),
+    );
+    let unavailable = crate::service::authz::AuthorizationBackendUnavailable::new(
+        std::io::Error::other("authorizer unreachable"),
+    );
+    let record = refusal_record(
+        UserProvidedTable {
+            warehouse_id,
+            table: table.into(),
+        }
+        .event_entities(),
+        CatalogTableAction::GetMetadata.event_actions(),
+        crate::service::authz::AuthZError::from(
+            crate::service::authz::RequireTableActionError::from(
+                crate::service::authz::IsAllowedActionError::from(unavailable),
+            ),
+        ),
+    );
+
+    assert_matches_fixture(
+        "authz_failed_backend_error_on_created_table",
         &contract_fields(record),
     );
 }
@@ -2241,6 +2302,183 @@ fn fixture_admission_unavailable() {
         .with_error_id(FIXTURE_ERROR_ID.parse().expect("fixed test uuid"))
     });
     assert_matches_fixture("admission_unavailable", &record);
+}
+
+const FIXTURE_TEMPORARY_KEY_ID: &str = "ASIAFIXTURETEMPKEY";
+const FIXTURE_SECRET_ACCESS_KEY: &str = "fixture-secret-access-key";
+const FIXTURE_SESSION_TOKEN: &str = "fixture-session-token";
+const FIXTURE_CREDENTIALS_EXPIRE_AT_MS: i64 = 1_767_229_200_000;
+
+/// The table `sales.orders` of the fixture warehouse, as the request named it.
+fn fixture_vend_table() -> crate::service::TableInfo {
+    let ident = TableIdent::new(
+        NamespaceIdent::new("sales".to_string()),
+        "orders".to_string(),
+    );
+    crate::service::TableInfo {
+        warehouse_id: crate::service::WarehouseId::new(
+            FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+        ),
+        namespace_id: crate::service::NamespaceId::new(
+            FIXTURE_NAMESPACE_ID.parse().expect("fixed test uuid"),
+        ),
+        namespace_version: 0.into(),
+        warehouse_version: 0.into(),
+        requested_ident: ident.clone(),
+        canonical_ident: ident,
+        tabular_id: crate::service::TableId::new(
+            FIXTURE_TABLE_ID.parse().expect("fixed test uuid"),
+        ),
+        location: "s3://bucket/sales/orders"
+            .parse()
+            .expect("valid fixture location"),
+        metadata_location: None,
+        protected: false,
+        properties: std::collections::HashMap::new(),
+        updated_at: None,
+    }
+}
+
+/// A response's table config with an S3-family credential, as the S3 backend builds it: it
+/// reports the temporary access key ID for a credential type that has one of its own.
+fn fixture_vended_config(credential_type: VendedCredentialType, from_cache: bool) -> TableConfig {
+    use iceberg_ext::configs::table::{TableProperties, creds, s3};
+
+    let mut repeated_in_config = TableProperties::default();
+    repeated_in_config.insert(&s3::AccessKeyId(FIXTURE_TEMPORARY_KEY_ID.to_string()));
+    repeated_in_config.insert(&s3::SecretAccessKey(FIXTURE_SECRET_ACCESS_KEY.to_string()));
+    repeated_in_config.insert(&s3::SessionToken(FIXTURE_SESSION_TOKEN.to_string()));
+    let mut creds = repeated_in_config.clone();
+    creds.insert(&creds::ExpirationTimeMs(FIXTURE_CREDENTIALS_EXPIRE_AT_MS));
+    TableConfig::with_vended_credential(VendedCredential::new(
+        creds,
+        repeated_in_config,
+        Some(FIXTURE_CREDENTIALS_EXPIRE_AT_MS),
+        VendSource::new(
+            credential_type,
+            Some(FIXTURE_TEMPORARY_KEY_ID.to_string()),
+            from_cache,
+        ),
+    ))
+}
+
+/// Release `table_config` for `endpoint` as `generate_table_config` hands it out while
+/// [`parts::vend_records_enabled`] holds, and return every record that reaches the log.
+fn release_vended_config(
+    table_config: TableConfig,
+    storage_permissions: StoragePermissions,
+    endpoint: VendEndpoint,
+    dispatcher: &EventDispatcher,
+) -> Vec<serde_json::Value> {
+    let table = fixture_vend_table();
+    let handoff = TableConfigHandoff::with_vend_record(
+        table_config,
+        &table.location,
+        storage_permissions,
+        &fixture_metadata(),
+        &table,
+    );
+    emit_and_capture(|| async {
+        handoff.release(endpoint, dispatcher);
+        Ok(())
+    })
+}
+
+fn emit_vend_record(
+    table_config: TableConfig,
+    storage_permissions: StoragePermissions,
+    endpoint: VendEndpoint,
+) -> serde_json::Value {
+    let dispatcher = EventDispatcher::new(vec![Arc::new(AuditEventListener::new())]);
+    let mut records =
+        release_vended_config(table_config, storage_permissions, endpoint, &dispatcher);
+    assert_eq!(records.len(), 1, "expected one vend record: {records:#?}");
+    contract_fields(records.pop().expect("length asserted above"))
+}
+
+/// An STS credential, freshly fetched: the record names its temporary access key ID.
+#[test]
+fn fixture_storage_credentials_vended_s3_sts() {
+    let record = emit_vend_record(
+        fixture_vended_config(VendedCredentialType::S3Sts, false),
+        StoragePermissions::ReadWriteDelete,
+        VendEndpoint::LoadTable,
+    );
+    assert_matches_fixture("storage_credentials_vended_s3_sts", &record);
+}
+
+/// An R2 credential from the cache: the record names no key ID, since R2's temporary key ID
+/// is the parent key's. Pins that `credential_id` is optional.
+#[test]
+fn fixture_storage_credentials_vended_r2() {
+    let record = emit_vend_record(
+        fixture_vended_config(VendedCredentialType::R2TemporaryCredentials, true),
+        StoragePermissions::Read,
+        VendEndpoint::CreateTable,
+    );
+    assert_matches_fixture("storage_credentials_vended_r2", &record);
+}
+
+/// The record reaches a listener other than the audit listener with every field of its
+/// context, linked to its request.
+#[test]
+fn a_vend_record_reaches_every_listener_with_every_field() {
+    let capture = Arc::new(CapturingListener::default());
+    let dispatcher = EventDispatcher::new(vec![capture.clone()]);
+    release_vended_config(
+        fixture_vended_config(VendedCredentialType::AliyunSts, true),
+        StoragePermissions::ReadWrite,
+        VendEndpoint::LoadGenericTableCredentials,
+        &dispatcher,
+    );
+
+    let operations = capture.operations.lock().expect("capture poisoned");
+    let [event] = operations.as_slice() else {
+        panic!("expected exactly one operation record, got {operations:?}");
+    };
+    assert_eq!(event.record.operation, "storage_credentials_vended");
+    assert_eq!(event.record.outcome, "success");
+    assert_eq!(event.record.message, "Storage credentials vended");
+    assert_eq!(
+        event.record.request_id.as_ref().map(ToString::to_string),
+        Some(FIXTURE_REQUEST_ID.to_string())
+    );
+    assert_eq!(
+        serde_json::to_value(&event.record.context).expect("a context serializes"),
+        serde_json::json!({
+            "warehouse_id": FIXTURE_WAREHOUSE_ID,
+            "resource_type": "table",
+            "resource_id": FIXTURE_TABLE_ID,
+            "namespace": "sales",
+            "name": "orders",
+            "location": "s3://bucket/sales/orders",
+            "storage_permissions": "read_write",
+            "credential_type": "aliyun_sts",
+            "credential_id": FIXTURE_TEMPORARY_KEY_ID,
+            "expires_at": "2026-01-01T01:00:00.000000Z",
+            "from_cache": true,
+            "endpoint": "load_generic_table_credentials",
+        })
+    );
+}
+
+/// The record names the temporary access key ID, an identifier, and none of the secrets
+/// the response carries.
+#[test]
+fn a_vend_record_holds_no_secret() {
+    let record = emit_vend_record(
+        fixture_vended_config(VendedCredentialType::S3Sts, false),
+        StoragePermissions::ReadWriteDelete,
+        VendEndpoint::LoadTable,
+    )
+    .to_string();
+    assert!(record.contains(FIXTURE_TEMPORARY_KEY_ID), "{record}");
+    for secret in [FIXTURE_SECRET_ACCESS_KEY, FIXTURE_SESSION_TOKEN] {
+        assert!(
+            !record.contains(secret),
+            "the record holds `{secret}`: {record}"
+        );
+    }
 }
 
 /// The envelope fields are outside the format contract, so no fixture records

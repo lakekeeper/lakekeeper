@@ -18,8 +18,8 @@ use lakekeeper::{
             ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
             AddRoleAssignmentsError, AuthorizationBackendUnavailable, AuthorizationDecision,
             Authorizer, AuthzBackendErrorOrBadRequest, CannotInspectPermissions,
-            CatalogProjectAction, CatalogUserAction, GrantAuthorityCheck, GrantTarget,
-            IsAllowedActionError, ListProjectsResponse, ListRoleAssignmentsError,
+            CatalogProjectAction, CatalogUserAction, DecisionConsistency, GrantAuthorityCheck,
+            GrantTarget, IsAllowedActionError, ListProjectsResponse, ListRoleAssignmentsError,
             ListRoleAssignmentsResultPage, MalformedRoleAssignment, ManagesGrants,
             ManagesRoleAssignments, NamespaceParent, PrivilegeDescriptor, ResourceType,
             RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
@@ -85,6 +85,15 @@ impl OpenFGAAuthorizer {
     #[must_use]
     pub fn client(&self) -> &BasicOpenFgaClient {
         &self.client
+    }
+
+    /// The higher-consistency client if `principal` must see the request's own writes, else the
+    /// default client.
+    fn client_for(&self, principal: &ActingPrincipal) -> &BasicOpenFgaClient {
+        match principal.consistency() {
+            DecisionConsistency::Eventual => &self.client,
+            DecisionConsistency::ReadYourWrites => &self.client_higher_consistency,
+        }
     }
 }
 
@@ -268,7 +277,7 @@ impl Authorizer for OpenFGAAuthorizer {
             };
 
             let batch_results = self
-                .check_actions_with_permission_guard(metadata.actor(), batch_items, guard_tuples)
+                .check_actions_with_permission_guard(&self.client, batch_items, guard_tuples)
                 .await?;
 
             for (batch_idx, result) in batch_results.iter().enumerate() {
@@ -323,7 +332,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await
     }
 
@@ -370,8 +379,9 @@ impl Authorizer for OpenFGAAuthorizer {
                 |u| u.api_user_or_role().to_openfga(),
             );
 
-            let batch_results = self
-                .batch_check(vec![
+            let batch_results = Self::batch_check(
+                &self.client,
+                vec![
                     CheckRequestTupleKey {
                         user: actor_openfga.clone(),
                         relation: ServerRelation::CanListUsers.to_string(),
@@ -397,8 +407,9 @@ impl Authorizer for OpenFGAAuthorizer {
                         relation: ServerRelation::CanListUsers.to_string(),
                         object: server_id.clone(),
                     },
-                ])
-                .await?;
+                ],
+            )
+            .await?;
 
             // `batch_results[0]` is the *actor's* permission to know about users —
             // it gates whether the caller may inspect another principal's access.
@@ -464,7 +475,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await
     }
 
@@ -507,7 +518,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await
     }
 
@@ -551,7 +562,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await
     }
 
@@ -597,7 +608,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(&self.client, items, guard_tuples)
             .await
     }
 
@@ -648,7 +659,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(self.client_for(principal), items, guard_tuples)
             .await
     }
 
@@ -697,7 +708,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(self.client_for(principal), items, guard_tuples)
             .await
     }
 
@@ -750,7 +761,7 @@ impl Authorizer for OpenFGAAuthorizer {
             vec![]
         };
 
-        self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+        self.check_actions_with_permission_guard(self.client_for(principal), items, guard_tuples)
             .await
     }
 
@@ -1481,12 +1492,14 @@ impl OpenFGAAuthorizer {
     /// Helper method to check actions with permission guards when inspecting another user's permissions.
     /// This pattern is used across multiple resource types (server, project, warehouse, etc.).
     ///
+    /// `client` is the OpenFGA client to ask; its consistency preference decides how fresh the
+    /// answers are.
     /// The `items` parameter should contain the pre-built check requests for the actions.
     /// The `guard_tuples` parameter should contain permission checks to verify the actor
     /// has the right to inspect another user's permissions. If empty, no permission checks are performed.
     pub(crate) async fn check_actions_with_permission_guard(
         &self,
-        _actor: &Actor,
+        client: &BasicOpenFgaClient,
         mut items: Vec<CheckRequestTupleKey>,
         guard_tuples: Vec<CheckRequestTupleKey>,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -1500,7 +1513,7 @@ impl OpenFGAAuthorizer {
         // Append the permission guard checks
         items.extend(guard_tuples);
 
-        let mut results = self.batch_check(items).await?;
+        let mut results = Self::batch_check(client, items).await?;
         for (result, refused) in results.iter_mut().zip(refused) {
             *result &= !refused;
         }
@@ -1522,9 +1535,9 @@ impl OpenFGAAuthorizer {
             .map(AuthorizationDecision::from)
             .collect())
     }
-    /// A convenience wrapper around `batch_check`.
+    /// A convenience wrapper around `batch_check` of `client`.
     async fn batch_check(
-        &self,
+        client: &BasicOpenFgaClient,
         tuple_keys: Vec<impl Into<CheckRequestTupleKey>>,
     ) -> Result<Vec<bool>, OpenFGABackendUnavailable> {
         // Using index into tuple_keys as correlation_id.
@@ -1542,7 +1555,7 @@ impl OpenFGAAuthorizer {
 
         let chunks: Vec<_> = items.chunks(AUTH_CONFIG.max_batch_check_size).collect();
         let chunked_raw_results =
-            try_join_all(chunks.iter().map(|&c| self.client.batch_check(c.to_vec()))).await?;
+            try_join_all(chunks.iter().map(|&c| client.batch_check(c.to_vec()))).await?;
 
         let mut results = vec![false; num_tuples];
         let mut idxs_seen = vec![false; num_tuples];
@@ -1830,6 +1843,45 @@ fn suffixes_for_user(user: &FgaType) -> Vec<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod decision_consistency {
+        use lakekeeper::{
+            service::{
+                ServerId,
+                authz::{ActingPrincipal, DecisionConsistency},
+            },
+            tokio,
+        };
+        use openfga_client::client::{
+            BasicOpenFgaClient, BasicOpenFgaServiceClient, ConsistencyPreference,
+        };
+
+        use super::super::OpenFGAAuthorizer;
+
+        /// Checks which client `client_for` picks for each consistency.
+        #[tokio::test]
+        async fn test_seeing_the_requests_own_writes_uses_the_higher_consistency_client() {
+            // The client connects on first use, and this test sends nothing.
+            let endpoint = url::Url::parse("http://127.0.0.1:1").unwrap();
+            let client = BasicOpenFgaServiceClient::new_unauthenticated(endpoint).unwrap();
+            let client = BasicOpenFgaClient::new(client, "store", "model")
+                .set_consistency(ConsistencyPreference::MinimizeLatency);
+            let authorizer = OpenFGAAuthorizer::new(client, ServerId::new_random());
+            let consistency_for = |consistency| {
+                let principal = ActingPrincipal::caller().with_consistency(consistency);
+                authorizer.client_for(&principal).consistency()
+            };
+
+            assert_eq!(
+                consistency_for(DecisionConsistency::Eventual),
+                ConsistencyPreference::MinimizeLatency
+            );
+            assert_eq!(
+                consistency_for(DecisionConsistency::ReadYourWrites),
+                ConsistencyPreference::HigherConsistency
+            );
+        }
+    }
+
     // Name is important for test profile
     pub(crate) mod openfga_integration_tests {
         use http::StatusCode;

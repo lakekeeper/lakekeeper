@@ -23,7 +23,23 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub struct SetTaskQueueConfigRequest {
     pub queue_config: QueueConfig,
+    #[cfg_attr(feature = "open-api", schema(minimum = 1))]
     pub max_seconds_since_last_heartbeat: Option<i64>,
+}
+
+/// Structural validation, independent of the queue and the authorizer.
+pub(crate) fn validate_request_shape(request: &SetTaskQueueConfigRequest) -> Result<()> {
+    if let Some(seconds) = request.max_seconds_since_last_heartbeat
+        && seconds < 1
+    {
+        return Err(ErrorModel::bad_request(
+            format!("`max-seconds-since-last-heartbeat` must be at least 1, got {seconds}"),
+            "InvalidMaxSecondsSinceLastHeartbeat",
+            None,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -159,9 +175,8 @@ pub struct ScheduleTaskRequest {
     /// `400` from the pre-check.
     pub entity: WarehouseTaskEntityId,
     /// When the task should run. Omit (or pass `null`) to run on the next
-    /// worker poll. RFC 3339 / ISO 8601 format. Must be within roughly one
-    /// year of now; further-out values return
-    /// `400 ScheduledForTooFarInFuture`.
+    /// worker poll. RFC 3339 / ISO 8601 format. Fails with
+    /// `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future.
     #[serde(default)]
     #[cfg_attr(feature = "open-api", schema(example = "2026-12-31T23:59:59Z"))]
     pub scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
@@ -177,7 +192,7 @@ pub struct ScheduleTaskRequest {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct ScheduleTaskResponse {
-    /// The id of the newly scheduled task.
+    /// The id of the scheduled task.
     #[cfg_attr(feature = "open-api", schema(value_type = uuid::Uuid))]
     pub task_id: TaskId,
 }
@@ -285,7 +300,7 @@ pub(crate) async fn schedule_task<C: CatalogStore, A: Authorizer, S: SecretStore
     )
     .await?;
 
-    let payload = validate_and_default_payload(task_queues, queue_name, request.payload).await?;
+    let payload = payload_to_store(task_queues, queue_name, request.payload).await?;
     let task_input = build_task_input(
         project_id.clone(),
         warehouse_id,
@@ -384,20 +399,22 @@ async fn run_eligibility_check<C: CatalogStore>(
     Ok(())
 }
 
-/// Structurally validate the user-supplied payload against the queue's
-/// `TaskData` type (registered at queue-registration time). Returns the
-/// payload to forward into `TaskInput`, defaulting to `{}` when omitted —
-/// queues with an empty `TaskData` accept this, queues with required
-/// fields reject it. Fails with `400 InvalidTaskPayload` on a structural
-/// mismatch so a bad shape never reaches the worker.
-async fn validate_and_default_payload(
+/// Read the user-supplied payload as the queue's `TaskData` type
+/// (registered at queue-registration time), defaulting to `{}` when
+/// omitted — queues with an empty `TaskData` accept this, queues with
+/// required fields reject it. Returns the payload to forward into
+/// `TaskInput`, which that type decides (`TaskData::into_stored_payload`).
+/// Fails with `400 InvalidTaskPayload` on a structural mismatch so a bad
+/// shape never reaches the worker, and with `500` if the payload to store
+/// cannot be serialized.
+async fn payload_to_store(
     task_queues: &crate::service::tasks::RegisteredTaskQueues,
     queue_name: &TaskQueueName,
     payload: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
     let payload = payload.unwrap_or_else(|| serde_json::json!({}));
-    let validator = task_queues
-        .payload_validator_fn(queue_name)
+    let schedule_payload = task_queues
+        .schedule_payload_fn(queue_name)
         .await
         .ok_or_else(|| {
             ErrorModel::internal(
@@ -406,18 +423,7 @@ async fn validate_and_default_payload(
                 None,
             )
         })?;
-    validator(payload.clone()).map_err(|e| {
-        ErrorModel::bad_request(
-            format!(
-                "Payload does not match queue '{queue_name}' schema. \
-                 The schedulable queues today take no payload; omit the field \
-                 unless the queue documents a specific shape. Underlying error: {e}"
-            ),
-            "InvalidTaskPayload",
-            Some(Box::new(e)),
-        )
-    })?;
-    Ok(payload)
+    Ok(schedule_payload(payload)?)
 }
 
 fn build_task_input(

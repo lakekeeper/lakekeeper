@@ -200,6 +200,11 @@ pub trait CatalogTableOps
 where
     Self: CatalogStore,
 {
+    /// Creates a table, replacing a staged table of the same name. Returns the created table,
+    /// with the properties of its metadata, and the id of the staged table it replaced.
+    ///
+    /// Writes the catalog rows only: [`InsertedTable`](crate::service::InsertedTable) creates a
+    /// table with its authorizer record, bootstrap grants and health check.
     async fn create_table<'a>(
         table_creation: TableCreation<'_>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,

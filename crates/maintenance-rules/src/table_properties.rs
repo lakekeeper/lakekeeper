@@ -6,6 +6,7 @@ use iceberg::spec::TableProperties;
 
 use crate::{
     MAX_TARGET_FILE_SIZE_BYTES, MIN_TARGET_FILE_SIZE_BYTES,
+    expire_snapshots::LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY,
     rewrite_manifests::table_target_size_bytes,
 };
 
@@ -18,8 +19,9 @@ pub struct PropertyWarning {
     pub effect: &'static str,
 }
 
-/// Every Iceberg table property that maintenance reads and whose value isn't used as written, in
-/// a fixed order. A value is checked whether or not maintenance runs on the table.
+/// Every table property that sets a size, a retention value or the number of snapshots that
+/// makes an expiry due, and whose value isn't used as written, in a fixed order. A value is
+/// checked whether or not maintenance runs on the table.
 #[must_use]
 pub fn property_warnings<S: BuildHasher>(
     properties: &HashMap<String, String, S>,
@@ -32,7 +34,7 @@ pub fn property_warnings<S: BuildHasher>(
         warnings.push(PropertyWarning {
             key: manifest_target,
             value: value.clone(),
-            effect: "not a positive whole number, so the default of 8388608 bytes is used",
+            effect: "not a positive whole number; the warehouse default is used",
         });
     }
     table_target_file_size(properties, &mut warnings);
@@ -61,6 +63,7 @@ pub fn property_warnings<S: BuildHasher>(
             effect: "below 1, so snapshot expiry refuses this table",
         });
     }
+    table_min_snapshots_to_expire(properties, &mut warnings);
     warnings
 }
 
@@ -73,7 +76,10 @@ pub fn table_target_file_size<S: BuildHasher>(
     let key = TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES;
     let value = properties.get(key)?;
     let (target, effect) = match value.parse::<u64>() {
-        Ok(0) | Err(_) => (None, "not a positive integer; the default is used"),
+        Ok(0) | Err(_) => (
+            None,
+            "not a positive integer; the warehouse default is used",
+        ),
         Ok(target) if target < MIN_TARGET_FILE_SIZE_BYTES => (
             Some(MIN_TARGET_FILE_SIZE_BYTES),
             "below 32 MiB; 32 MiB is used",
@@ -90,6 +96,20 @@ pub fn table_target_file_size<S: BuildHasher>(
         effect,
     });
     target
+}
+
+/// The table's `lakekeeper.history.expire.min-snapshots-to-expire`. `None` when absent or not a
+/// whole number; the latter adds a warning.
+pub fn table_min_snapshots_to_expire<S: BuildHasher>(
+    properties: &HashMap<String, String, S>,
+    warnings: &mut Vec<PropertyWarning>,
+) -> Option<u32> {
+    whole_number(
+        properties,
+        LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY,
+        "not a whole number from 0 to 4294967295; the warehouse default is used",
+        warnings,
+    )
 }
 
 /// The whole-number property `key`, parsed as Java's Iceberg parses it. A value that doesn't
@@ -151,7 +171,6 @@ pub fn is_truthy(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rewrite_manifests::DEFAULT_TARGET_MANIFEST_SIZE_BYTES;
 
     fn warnings(key: &str, value: &str) -> Vec<PropertyWarning> {
         property_warnings(&HashMap::from([(key.to_string(), value.to_string())]))
@@ -192,14 +211,13 @@ mod tests {
             vec![PropertyWarning {
                 key: TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES,
                 value: "8MB".to_string(),
-                effect: "not a positive whole number, so the default of 8388608 bytes is used",
+                effect: "not a positive whole number; the warehouse default is used",
             }]
         );
-        assert_eq!(DEFAULT_TARGET_MANIFEST_SIZE_BYTES, 8_388_608);
         let file_size = TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES;
         assert_eq!(
             effects(file_size, "0"),
-            ["not a positive integer; the default is used"]
+            ["not a positive integer; the warehouse default is used"]
         );
         assert_eq!(effects(file_size, "1024"), ["below 32 MiB; 32 MiB is used"]);
         assert_eq!(
@@ -222,6 +240,42 @@ mod tests {
     }
 
     #[test]
+    fn min_snapshots_to_expire_is_a_whole_number_from_zero() {
+        let parse = |value: &str| {
+            let mut warnings = Vec::new();
+            let properties = HashMap::from([(
+                "lakekeeper.history.expire.min-snapshots-to-expire".to_string(),
+                value.to_string(),
+            )]);
+            let parsed = table_min_snapshots_to_expire(&properties, &mut warnings);
+            (parsed, warnings)
+        };
+        assert_eq!(parse("0"), (Some(0), vec![]));
+        assert_eq!(parse("7"), (Some(7), vec![]));
+        for value in ["-1", "x"] {
+            assert_eq!(
+                parse(value),
+                (
+                    None,
+                    vec![PropertyWarning {
+                        key: "lakekeeper.history.expire.min-snapshots-to-expire",
+                        value: value.to_string(),
+                        effect: "not a whole number from 0 to 4294967295; the warehouse default \
+                                 is used",
+                    }]
+                ),
+                "{value}"
+            );
+        }
+        let mut warnings = Vec::new();
+        assert_eq!(
+            table_min_snapshots_to_expire(&HashMap::new(), &mut warnings),
+            None
+        );
+        assert_eq!(warnings, vec![]);
+    }
+
+    #[test]
     fn every_value_not_used_as_written_warns_in_a_fixed_order() {
         let properties = HashMap::from([
             (
@@ -230,6 +284,10 @@ mod tests {
             ),
             (
                 TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.to_string(),
+                "x".to_string(),
+            ),
+            (
+                LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY.to_string(),
                 "x".to_string(),
             ),
         ]);
@@ -244,6 +302,7 @@ mod tests {
             [
                 TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES,
                 TableProperties::PROPERTY_MAX_REF_AGE_MS,
+                LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY,
             ]
         );
     }

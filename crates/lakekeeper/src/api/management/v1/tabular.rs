@@ -113,7 +113,7 @@ where
             .zip(authz_decisions)
             .filter_map(|(t, allowed)| {
                 if allowed {
-                    let table_ident = t.tabular.tabular_ident().clone();
+                    let table_ident = t.tabular.requested_tabular_ident().clone();
                     Some(SearchTabular {
                         namespace_name: table_ident.namespace.to_vec(),
                         tabular_name: table_ident.name.clone(),

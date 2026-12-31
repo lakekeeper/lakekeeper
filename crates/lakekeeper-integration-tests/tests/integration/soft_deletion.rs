@@ -810,7 +810,7 @@ async fn test_cancel_soft_deletion_task_emits_the_undrop(pool: PgPool) {
         event
             .responses
             .iter()
-            .map(|r| (r.tabular_id(), r.tabular_ident().clone()))
+            .map(|r| (r.tabular_id(), r.requested_tabular_ident().clone()))
             .collect::<Vec<_>>(),
         vec![(
             TabularId::Table(table_id),
@@ -1324,7 +1324,9 @@ async fn a_table_registered_under_a_dropped_tables_id_shows_only_its_own_tasks(p
     let own_tasks = scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME).await;
     assert_eq!(own_tasks.len(), 1);
     let own_task = own_tasks[0];
+    // Without the `table_health` task that registering the table schedules.
     let table_tasks = ListTasksRequest {
+        queue_name: Some(vec![EXPIRATION_QUEUE_NAME.clone(), IDLE_QUEUE_NAME.clone()]),
         entities: Some(vec![WarehouseTaskEntityFilter::Table { table_id }]),
         ..Default::default()
     };

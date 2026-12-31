@@ -50,10 +50,10 @@ use crate::{
         health::HealthExt,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -648,12 +648,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<RenamedWarehouse, CatalogRenameWarehouseError>;
 
-    /// Return a list of all warehouse in a project
+    /// Return the warehouses of a project whose status is in `status_filter`.
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        // If None, return only active warehouses
-        // If Some, return only warehouses with any of the statuses in the set
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError>;
 
@@ -694,8 +692,11 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<ResolvedWarehouse, SetWarehouseStatusError>;
 
+    /// Replace the storage profile and secret of a warehouse if its version equals
+    /// `expected_version`, and fail with `WarehouseConcurrentUpdate` otherwise.
     async fn update_storage_profile_impl<'a>(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -731,9 +732,10 @@ where
     ) -> std::result::Result<(), EnsureWarehouseSpecMutableError>;
 
     // ---------------- Namespace Management ----------------
-    // Should only return namespaces if the warehouse is active.
+    /// Return namespaces only if the status of the warehouse is in `warehouse_status`.
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError>;
@@ -745,7 +747,8 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceWithParent, CatalogCreateNamespaceError>;
 
-    // Return the specified namespaces and all parents
+    /// Return the specified namespaces and all parents. A namespace comes back once for each
+    /// requested spelling that finds it, carrying that spelling as its requested ident.
     async fn get_namespaces_by_ident_impl<'a, 'b, SOT>(
         warehouse_id: WarehouseId,
         namespaces: &[&NamespaceIdent],
@@ -867,8 +870,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<u64, CatalogBackendError>;
 
+    /// Return tabulars only if the status of the warehouse is in `warehouse_status`.
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>, // Filter by namespace
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -891,7 +896,7 @@ where
 
     /// Dropped tabulars keep their names, so with `include_deleted` several tabulars can match
     /// one identifier. The map then holds the live tabular, or the most recently dropped one if
-    /// no live tabular matches.
+    /// no live tabular matches. Each tabular carries the stored names in `canonical_ident`.
     async fn get_tabular_infos_by_ident_impl(
         warehouse_id: WarehouseId,
         tabulars: &[TabularIdentBorrowed<'_>],
@@ -949,17 +954,25 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<ViewOrTableInfo, MarkTabularAsDeletedError>;
 
-    /// Drops staged and non-staged tables and views, in active and inactive warehouses.
+    /// Drops staged and non-staged tables and views, in active and inactive warehouses. With
+    /// `expected_name`, drops the tabular only if it still has that namespace and name, and
+    /// fails with [`ConcurrentUpdateError`] if it does not.
     ///
     /// Returns the table location
     async fn drop_tabular_impl<'a>(
         warehouse_id: WarehouseId,
         tabular_id: TabularId,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError>;
 
     // ---------------- Table Management ----------------
+    /// Creates a table, replacing a staged table of the same name. Returns the created table,
+    /// with the properties of its metadata, and the id of the staged table it replaced.
+    ///
+    /// Writes the catalog rows only: [`InsertedTable`](crate::service::InsertedTable) creates a
+    /// table with its authorizer record, bootstrap grants and health check.
     async fn create_table_impl<'a>(
         table_creation: TableCreation<'_>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -1022,6 +1035,14 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<crate::service::table_health::HealthCommitState>;
 
+    /// See [`CatalogTableHealthOps::table_maintained_since`].
+    async fn table_maintained_since_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        evaluated_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>>;
+
     /// See [`CatalogTableHealthOps::delete_table_health`].
     async fn delete_table_health_impl<'a>(
         warehouse_id: WarehouseId,
@@ -1029,32 +1050,18 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
-    /// See [`CatalogTableHealthOps::list_tables_needing_measurement`].
-    async fn list_tables_needing_measurement_impl<'a>(
+    /// See [`CatalogTableHealthOps::list_tables_to_evaluate`].
+    async fn list_tables_to_evaluate_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
         after: Option<TableId>,
         limit: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::TableNeedingMeasurement>>;
+    ) -> Result<Vec<crate::service::table_health::TableToEvaluate>>;
 
-    /// See [`CatalogTableHealthOps::set_health_enumerated`].
-    async fn set_health_enumerated_impl<'a>(
+    /// See [`CatalogTableHealthOps::move_health_evaluations_earlier`].
+    async fn move_health_evaluations_earlier_impl<'a>(
         warehouse_id: WarehouseId,
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<()>;
-
-    /// See [`CatalogTableHealthOps::list_warehouses_to_enumerate`].
-    async fn list_warehouses_to_enumerate_impl<'a>(
-        version: i32,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::WarehouseToEnumerate>>;
-
-    /// See [`CatalogTableHealthOps::move_health_measurements_earlier`].
-    async fn move_health_measurements_earlier_impl<'a>(
-        warehouse_id: WarehouseId,
-        measurements: &[crate::service::table_health::EarlierMeasurement],
+        evaluations: &[crate::service::table_health::EarlierEvaluation],
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
@@ -1102,7 +1109,6 @@ where
     async fn list_generic_tables_impl<'a>(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        namespace_ident: &iceberg::NamespaceIdent,
         page_size: Option<i64>,
         page_token: Option<&str>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -1736,6 +1742,11 @@ where
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError>;
 
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError>;
+
     async fn resolve_tasks_impl(
         scope: TaskResolveScope,
         task_ids: &[TaskId],
@@ -1868,13 +1879,14 @@ where
     ) -> Result<()>;
 
     /// Reschedule tasks to run at a specific time by setting `scheduled_for` to the provided timestamp.
-    /// If no `scheduled_for` is `None`, the tasks will be scheduled to run immediately.
-    /// Only affects tasks in the `Scheduled` or `Stopping` state.
+    /// If `scheduled_for` is `None`, the tasks run now.
+    /// Only affects tasks in the `Scheduled` or `Stopping` state. Returns each moved task by id,
+    /// with its queue name as stored and the time it was scheduled for before the move.
     async fn run_tasks_at_impl(
         task_ids: &[TaskId],
         scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()>;
+    ) -> Result<HashMap<TaskId, MovedTask>>;
 
     async fn set_task_queue_config_impl(
         project_id: ArcProjectId,

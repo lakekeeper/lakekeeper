@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use chrono::{DateTime, SubsecRound as _, Utc};
 use lakekeeper::{
@@ -6,20 +8,19 @@ use lakekeeper::{
         ErrorModel, Result,
         iceberg::v1::{PaginatedMapping, PaginationQuery},
         management::v1::table_health::{
-            GetTableHealthResponse, GetTableHealthTotalsResponse, TableHealthFinding,
-            TableHealthFindingSeverity, TableHealthMeasurementVersionCount,
-            TableHealthNotMeasurableReason, TableHealthOrderBy, TableHealthSoftDeletedTotals,
+            GetTableHealthResponse, GetTableHealthTotalsResponse,
+            TableHealthEvaluationVersionCount, TableHealthFailureReason, TableHealthFinding,
+            TableHealthFindingSeverity, TableHealthOrderBy, TableHealthSoftDeletedTotals,
             TableHealthStatus, TableHealthSummary,
         },
     },
     service::{
         InvalidPaginationToken, TableId,
         table_health::{
-            self, EarlierMeasurement, HealthCommitState, HealthSwitch, MeasureOutcome, NextRun,
-            Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
-            WarehouseToEnumerate,
+            self, EarlierEvaluation, EvaluationOutcome, HealthCommitState, HealthSwitch, NextRun,
+            Severity, TableHealthWrite, TableHealthWriteOutcome, TableToEvaluate,
         },
-        tasks::table_health_queue,
+        tasks::{TaskId, table_health_queue},
     },
 };
 use serde::Deserialize;
@@ -31,15 +32,15 @@ use crate::{dbutils::DBErrorHandler as _, tabular::table::lock_table_metadata_lo
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "health_status", rename_all = "kebab-case")]
 enum DbHealthStatus {
-    Measured,
-    NotMeasurable,
+    Evaluated,
+    EvaluationFailed,
 }
 
 impl From<DbHealthStatus> for TableHealthStatus {
     fn from(status: DbHealthStatus) -> Self {
         match status {
-            DbHealthStatus::Measured => TableHealthStatus::Measured,
-            DbHealthStatus::NotMeasurable => TableHealthStatus::NotMeasurable,
+            DbHealthStatus::Evaluated => TableHealthStatus::Evaluated,
+            DbHealthStatus::EvaluationFailed => TableHealthStatus::EvaluationFailed,
         }
     }
 }
@@ -54,11 +55,11 @@ fn db_severity(severity: Option<Severity>) -> i16 {
     }
 }
 
-/// The severity of a stored `max_severity`. The table's check allows 0 to 3 only. A not-measurable
-/// row has no findings and so no severity: its stored `warning` only ranks it.
+/// The severity of a stored `max_severity`. The table's check allows 0 to 3 only. A row whose
+/// evaluation failed has no findings and so no severity: its stored `warning` only ranks it.
 fn severity_from_db(status: DbHealthStatus, severity: i16) -> Option<TableHealthFindingSeverity> {
     match severity {
-        _ if status == DbHealthStatus::NotMeasurable => None,
+        _ if status == DbHealthStatus::EvaluationFailed => None,
         1 => Some(TableHealthFindingSeverity::Info),
         2 => Some(TableHealthFindingSeverity::Warning),
         3.. => Some(TableHealthFindingSeverity::Critical),
@@ -103,17 +104,15 @@ pub(crate) async fn write_table_health(
         HealthSwitch::OffForWarehouse => return Ok(TableHealthWriteOutcome::Skipped),
     }
     // Rounded to what Postgres stores, so the returned time equals the stored one.
-    let measured_at = Utc::now().trunc_subsecs(6);
+    let evaluated_at = Utc::now().trunc_subsecs(6);
     let next_run = NextRun {
-        not_before: measured_at + write.next_run_delay,
+        not_before: evaluated_at + write.next_run_delay,
         location_changed: current_location != write.metadata_location,
     };
     if next_run.location_changed
         && matches!(
             write.outcome,
-            MeasureOutcome::NotMeasurable(
-                table_health::NotMeasurableReason::MetadataMissing { .. }
-            )
+            EvaluationOutcome::Failed(table_health::FailureReason::MetadataMissing { .. })
         )
     {
         return Ok(TableHealthWriteOutcome::Raced(next_run));
@@ -121,22 +120,22 @@ pub(crate) async fn write_table_health(
 
     let sizes = write.sizes();
     let status = if sizes.is_some() {
-        DbHealthStatus::Measured
+        DbHealthStatus::Evaluated
     } else {
-        DbHealthStatus::NotMeasurable
+        DbHealthStatus::EvaluationFailed
     };
     let finding_count = i32::try_from(write.findings().len()).unwrap_or(i32::MAX);
     let written = sqlx::query_scalar!(
         r#"
-        INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, status,
-                                          measured_at, next_not_before, max_severity,
+        INSERT INTO health_iceberg_table (warehouse_id, table_id, evaluation_version, status,
+                                          evaluated_at, next_not_before, max_severity,
                                           finding_count, result, live_data_bytes,
                                           live_delete_bytes, live_metadata_bytes)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (warehouse_id, table_id) DO UPDATE SET
-            measurement_version = excluded.measurement_version,
+            evaluation_version  = excluded.evaluation_version,
             status              = excluded.status,
-            measured_at         = excluded.measured_at,
+            evaluated_at        = excluded.evaluated_at,
             next_not_before     = excluded.next_not_before,
             max_severity        = excluded.max_severity,
             finding_count       = excluded.finding_count,
@@ -144,14 +143,14 @@ pub(crate) async fn write_table_health(
             live_data_bytes     = excluded.live_data_bytes,
             live_delete_bytes   = excluded.live_delete_bytes,
             live_metadata_bytes = excluded.live_metadata_bytes
-        WHERE health_iceberg_table.measurement_version <= excluded.measurement_version
+        WHERE health_iceberg_table.evaluation_version <= excluded.evaluation_version
         RETURNING true AS "written!"
         "#,
         *write.warehouse_id,
         *write.table_id,
-        write.measurement_version,
+        write.evaluation_version,
         status as _,
-        measured_at,
+        evaluated_at,
         next_run.not_before,
         db_severity(write.max_severity()),
         finding_count,
@@ -181,6 +180,19 @@ pub(crate) async fn health_not_before(
     let rows = sqlx::query!(
         r#"
         SELECT s.enabled AS "warehouse_enabled!",
+               -- The task lists' rule for an id taken by a later table: a task created before
+               -- the table that holds the id belongs to an earlier table.
+               ARRAY(SELECT t.task_id
+                     FROM task t
+                     JOIN tabular tb
+                          ON tb.warehouse_id = t.warehouse_id AND tb.tabular_id = t.entity_id
+                     WHERE t.warehouse_id = $1
+                       AND t.queue_name = $3
+                       AND t.entity_type = 'table'
+                       AND t.entity_id = ANY($2::uuid[])
+                       AND t.status = 'scheduled'
+                       AND t.created_at < tb.created_at
+                     ORDER BY t.task_id) AS "earlier_holder_tasks!",
                h.table_id AS "table_id?",
                h.next_not_before AS "next_not_before?"
         FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
@@ -199,11 +211,56 @@ pub(crate) async fn health_not_before(
 
     Ok(HealthCommitState {
         warehouse_enabled: rows.first().is_some_and(|row| row.warehouse_enabled),
+        earlier_holder_tasks: rows.first().map_or_else(Vec::new, |row| {
+            row.earlier_holder_tasks
+                .iter()
+                .copied()
+                .map(TaskId::from)
+                .collect()
+        }),
         next_not_before: rows
             .into_iter()
             .filter_map(|row| Some((TableId::from(row.table_id?), row.next_not_before?)))
             .collect(),
     })
+}
+
+/// Reads only snapshot ids and operations: the caller holds a lock that commits wait for.
+pub(crate) async fn table_maintained_since(
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    evaluated_snapshots: &HashSet<i64>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Option<DateTime<Utc>>> {
+    let evaluated_snapshots = evaluated_snapshots.iter().copied().collect::<Vec<_>>();
+    let last_updated_ms = sqlx::query_scalar!(
+        r#"
+        SELECT t.last_updated_ms
+        FROM "table" t
+        WHERE t.warehouse_id = $1
+          AND t.table_id = $2
+          AND (EXISTS (SELECT 1
+                       FROM unnest($3::bigint[]) AS evaluated(snapshot_id)
+                       WHERE NOT EXISTS (SELECT 1
+                                         FROM table_snapshot s
+                                         WHERE s.warehouse_id = $1
+                                           AND s.table_id = $2
+                                           AND s.snapshot_id = evaluated.snapshot_id))
+               OR EXISTS (SELECT 1
+                          FROM table_snapshot s
+                          WHERE s.warehouse_id = $1
+                            AND s.table_id = $2
+                            AND s.summary ->> 'operation' = 'replace'
+                            AND s.snapshot_id <> ALL ($3::bigint[])))
+        "#,
+        *warehouse_id,
+        *table_id,
+        &evaluated_snapshots,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error reading the changes since an evaluation".to_string()))?;
+    Ok(last_updated_ms.and_then(DateTime::from_timestamp_millis))
 }
 
 pub(crate) async fn delete_table_health(
@@ -223,13 +280,16 @@ pub(crate) async fn delete_table_health(
     Ok(())
 }
 
-pub(crate) async fn list_tables_needing_measurement(
+pub(crate) async fn list_tables_to_evaluate(
     warehouse_id: WarehouseId,
-    version: i32,
     after: Option<TableId>,
     limit: i64,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Vec<TableNeedingMeasurement>> {
+) -> Result<Vec<TableToEvaluate>> {
+    // The first page starts at the nil UUID, the smallest id, so it needs no `IS NULL` branch.
+    let Some(from) = after.map_or(Some(0), |id| id.as_u128().checked_add(1)) else {
+        return Ok(Vec::new());
+    };
     let rows = sqlx::query!(
         r#"
         SELECT t.tabular_id AS table_id,
@@ -237,32 +297,27 @@ pub(crate) async fn list_tables_needing_measurement(
                t.name,
                p.value AS "health_property?"
         FROM tabular t
-        LEFT JOIN health_iceberg_table h
-               ON h.warehouse_id = t.warehouse_id AND h.table_id = t.tabular_id
         LEFT JOIN table_properties p
-               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $4
+               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $3
         WHERE t.warehouse_id = $1
           AND t.typ = 'table'
           AND t.metadata_location IS NOT NULL
-          AND (h.table_id IS NULL OR h.measurement_version < $2)
-          AND t.tabular_id > $3
+          AND t.tabular_id >= $2
         ORDER BY t.tabular_id
-        LIMIT $5
+        LIMIT $4
         "#,
         *warehouse_id,
-        version,
-        // The nil UUID sorts before every table id, so the first page needs no `IS NULL` branch.
-        after.map_or(Uuid::nil(), |id| *id),
+        Uuid::from_u128(from),
         table_health::PROPERTY_HEALTH_ENABLED,
         limit,
     )
     .fetch_all(&mut **transaction)
     .await
-    .map_err(|e| e.into_error_model("Error listing tables to measure".to_string()))?;
+    .map_err(|e| e.into_error_model("Error listing tables to evaluate".to_string()))?;
 
     Ok(rows
         .into_iter()
-        .map(|row| TableNeedingMeasurement {
+        .map(|row| TableToEvaluate {
             table_id: TableId::from(row.table_id),
             name: row.namespace.into_iter().chain([row.name]).collect(),
             health_property: row.health_property,
@@ -270,91 +325,38 @@ pub(crate) async fn list_tables_needing_measurement(
         .collect())
 }
 
-pub(crate) async fn set_health_enumerated(
-    warehouse_id: WarehouseId,
-    version: i32,
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<()> {
-    sqlx::query!(
-        r#"
-        INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at)
-        VALUES ($1, $2, now())
-        ON CONFLICT (warehouse_id) DO UPDATE SET
-            enumerated_version = greatest(health_warehouse.enumerated_version,
-                                          excluded.enumerated_version),
-            enumerated_at = excluded.enumerated_at
-        "#,
-        *warehouse_id,
-        version,
-    )
-    .execute(&mut **transaction)
-    .await
-    .map_err(|e| e.into_error_model("Error recording a table health enumeration".to_string()))?;
-    Ok(())
-}
-
-pub(crate) async fn list_warehouses_to_enumerate(
-    version: i32,
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Vec<WarehouseToEnumerate>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT w.project_id AS "project_id!",
-               w.warehouse_id AS "warehouse_id!",
-               coalesce(c.config -> 'enable-table-health' = 'true'::jsonb, false)
-                   AS "warehouse_enabled!",
-               array(SELECT DISTINCT p.value FROM table_properties p
-                     WHERE p.warehouse_id = w.warehouse_id AND p.key = $3)
-                   AS "health_properties!"
-        FROM warehouse w
-        LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id
-        LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2
-        WHERE h.warehouse_id IS NULL OR h.enumerated_version < $1
-        "#,
-        version,
-        table_health_queue::QUEUE_NAME.as_str(),
-        table_health::PROPERTY_HEALTH_ENABLED,
-    )
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|e| e.into_error_model("Error listing warehouses to enumerate".to_string()))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| WarehouseToEnumerate {
-            project_id: std::sync::Arc::new(lakekeeper::ProjectId::from_db_unchecked(
-                row.project_id,
-            )),
-            warehouse_id: row.warehouse_id.into(),
-            warehouse_enabled: row.warehouse_enabled,
-            health_properties: row.health_properties,
-        })
-        .collect())
-}
-
 /// A task that was never picked has attempt 0; a waiting retry has a higher one.
-pub(crate) async fn move_health_measurements_earlier(
+pub(crate) async fn move_health_evaluations_earlier(
     warehouse_id: WarehouseId,
-    measurements: &[EarlierMeasurement],
+    evaluations: &[EarlierEvaluation],
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<()> {
-    if measurements.is_empty() {
+    if evaluations.is_empty() {
         return Ok(());
     }
-    let table_ids = measurements.iter().map(|m| *m.table_id).collect::<Vec<_>>();
-    let dues = measurements.iter().map(|m| m.due).collect::<Vec<_>>();
-    let retries = measurements.iter().map(|m| m.retry).collect::<Vec<_>>();
+    let table_ids = evaluations
+        .iter()
+        .map(|evaluation| *evaluation.table_id)
+        .collect::<Vec<_>>();
+    let dues = evaluations
+        .iter()
+        .map(|evaluation| evaluation.due)
+        .collect::<Vec<_>>();
+    let retries = evaluations
+        .iter()
+        .map(|evaluation| evaluation.retry)
+        .collect::<Vec<_>>();
     sqlx::query!(
         r#"
-        UPDATE task t SET scheduled_for = m.due
-        FROM unnest($2::uuid[], $3::timestamptz[], $4::bool[]) AS m(table_id, due, retry)
+        UPDATE task t SET scheduled_for = earlier.due
+        FROM unnest($2::uuid[], $3::timestamptz[], $4::bool[]) AS earlier(table_id, due, retry)
         WHERE t.warehouse_id = $1
           AND t.queue_name = $5
           AND t.entity_type = 'table'
-          AND t.entity_id = m.table_id
+          AND t.entity_id = earlier.table_id
           AND t.status = 'scheduled'
-          AND t.scheduled_for > m.due
-          AND (t.attempt = 0 OR m.retry)
+          AND t.scheduled_for > earlier.due
+          AND (t.attempt = 0 OR earlier.retry)
         "#,
         *warehouse_id,
         &table_ids,
@@ -364,7 +366,7 @@ pub(crate) async fn move_health_measurements_earlier(
     )
     .execute(&mut **transaction)
     .await
-    .map_err(|e| e.into_error_model("Error moving table health measurements".to_string()))?;
+    .map_err(|e| e.into_error_model("Error moving table health evaluations".to_string()))?;
     Ok(())
 }
 
@@ -421,9 +423,9 @@ struct RankingRow {
     live_data_bytes: Option<i64>,
     live_delete_bytes: Option<i64>,
     live_metadata_bytes: Option<i64>,
-    not_measurable: Option<Json<TableHealthNotMeasurableReason>>,
-    measured_at: DateTime<Utc>,
-    measurement_version: i32,
+    failure_reason: Option<Json<TableHealthFailureReason>>,
+    evaluated_at: DateTime<Utc>,
+    evaluation_version: i32,
     rank_bytes: i64,
 }
 
@@ -458,10 +460,11 @@ fn rank_by_severity(
                        h.live_data_bytes,
                        h.live_delete_bytes,
                        h.live_metadata_bytes,
-                       CASE WHEN h.status = 'not-measurable' THEN h.result -> 'not-measurable' END
-                           AS "not_measurable: Json<TableHealthNotMeasurableReason>",
-                       h.measured_at,
-                       h.measurement_version,
+                       CASE WHEN h.status = 'evaluation-failed'
+                           THEN h.result -> 'failure-reason' END
+                           AS "failure_reason: Json<TableHealthFailureReason>",
+                       h.evaluated_at,
+                       h.evaluation_version,
                        coalesce(h.live_data_bytes, -1) AS "rank_bytes!"
                 FROM health_iceberg_table h
                 JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id
@@ -524,14 +527,14 @@ pub(crate) async fn list_table_health(
                 namespace: row.namespace,
                 name: row.name,
                 status: row.status.into(),
-                not_measurable_reason: row.not_measurable.map(|Json(reason)| reason),
+                failure_reason: row.failure_reason.map(|Json(reason)| reason),
                 max_severity: severity_from_db(row.status, row.max_severity),
                 finding_count: row.finding_count,
                 live_data_bytes: row.live_data_bytes,
                 live_delete_bytes: row.live_delete_bytes,
                 live_metadata_bytes: row.live_metadata_bytes,
-                measured_at: row.measured_at,
-                measurement_version: row.measurement_version,
+                evaluated_at: row.evaluated_at,
+                evaluation_version: row.evaluation_version,
             },
             token.encode(),
         );
@@ -543,12 +546,12 @@ pub(crate) async fn list_table_health(
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct StoredResult {
-    not_measurable: Option<TableHealthNotMeasurableReason>,
+    failure_reason: Option<TableHealthFailureReason>,
     #[serde(default)]
     findings: Vec<TableHealthFinding>,
     metadata_location: Option<String>,
     snapshot_id: Option<i64>,
-    scan_duration_ms: Option<i64>,
+    run_duration_ms: Option<i64>,
     manifests_read: Option<i64>,
 }
 
@@ -567,8 +570,8 @@ pub(crate) async fn get_table_health(
                h.live_data_bytes,
                h.live_delete_bytes,
                h.live_metadata_bytes,
-               h.measured_at,
-               h.measurement_version,
+               h.evaluated_at,
+               h.evaluation_version,
                h.next_not_before,
                h.result AS "result: Json<StoredResult>"
         FROM health_iceberg_table h
@@ -589,16 +592,16 @@ pub(crate) async fn get_table_health(
             namespace: row.namespace,
             name: row.name,
             status: row.status.into(),
-            not_measurable_reason: result.not_measurable,
+            failure_reason: result.failure_reason,
             max_severity: severity_from_db(row.status, row.max_severity),
             finding_count: row.finding_count,
             live_data_bytes: row.live_data_bytes,
             live_delete_bytes: row.live_delete_bytes,
             live_metadata_bytes: row.live_metadata_bytes,
-            measured_at: Some(row.measured_at),
-            measurement_version: Some(row.measurement_version),
+            evaluated_at: Some(row.evaluated_at),
+            evaluation_version: Some(row.evaluation_version),
             findings: result.findings,
-            scan_duration_ms: result.scan_duration_ms,
+            run_duration_ms: result.run_duration_ms,
             metadata_location: result.metadata_location,
             snapshot_id: result.snapshot_id,
             manifests_read: result.manifests_read,
@@ -618,7 +621,7 @@ pub(crate) async fn get_warehouse_health_totals(
         WITH t AS (
             SELECT tb.deleted_at IS NOT NULL AS deleted,
                    h.status,
-                   h.measurement_version,
+                   h.evaluation_version,
                    h.live_data_bytes,
                    h.live_delete_bytes,
                    h.live_metadata_bytes
@@ -627,27 +630,31 @@ pub(crate) async fn get_warehouse_health_totals(
                    ON h.warehouse_id = tb.warehouse_id AND h.table_id = tb.tabular_id
             WHERE tb.warehouse_id = $1 AND tb.typ = 'table'
         )
+        -- A sum of bigints is a numeric: stop it at the largest bigint.
         SELECT count(*) AS "tables!",
-               count(*) FILTER (WHERE status = 'measured') AS "tables_measured!",
-               count(*) FILTER (WHERE status = 'not-measurable') AS "tables_not_measurable!",
-               coalesce(sum(live_data_bytes), 0)::bigint AS "live_data_bytes!",
-               coalesce(sum(live_delete_bytes), 0)::bigint AS "live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes), 0)::bigint AS "live_metadata_bytes!",
+               count(*) FILTER (WHERE status = 'evaluated') AS "tables_evaluated!",
+               count(*) FILTER (WHERE status = 'evaluation-failed') AS "tables_with_failed_evaluation!",
+               least(coalesce(sum(live_data_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_data_bytes!",
+               least(coalesce(sum(live_delete_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_delete_bytes!",
+               least(coalesce(sum(live_metadata_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_metadata_bytes!",
                count(*) FILTER (WHERE deleted) AS "soft_deleted_tables!",
-               coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_data_bytes!",
-               coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_metadata_bytes!",
                (SELECT coalesce(jsonb_agg(jsonb_build_object(
-                           'version', v.measurement_version,
-                           'tables', v.tables) ORDER BY v.measurement_version), '[]'::jsonb)
-                FROM (SELECT measurement_version, count(*) AS tables
+                           'version', v.evaluation_version,
+                           'tables', v.tables) ORDER BY v.evaluation_version), '[]'::jsonb)
+                FROM (SELECT evaluation_version, count(*) AS tables
                       FROM health_iceberg_table
                       WHERE warehouse_id = $1
-                      GROUP BY measurement_version) v
-               ) AS "versions!: Json<Vec<TableHealthMeasurementVersionCount>>",
+                      GROUP BY evaluation_version) v
+               ) AS "versions!: Json<Vec<TableHealthEvaluationVersionCount>>",
                coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
                          FROM task_config
                          WHERE warehouse_id = $1 AND queue_name = $2), false) AS "enabled!"
@@ -662,9 +669,9 @@ pub(crate) async fn get_warehouse_health_totals(
 
     Ok(GetTableHealthTotalsResponse {
         tables: row.tables,
-        tables_measured: row.tables_measured,
-        tables_not_measurable: row.tables_not_measurable,
-        tables_without_value: row.tables - row.tables_measured,
+        tables_evaluated: row.tables_evaluated,
+        tables_with_failed_evaluation: row.tables_with_failed_evaluation,
+        tables_without_value: row.tables - row.tables_evaluated,
         live_data_bytes: row.live_data_bytes,
         live_delete_bytes: row.live_delete_bytes,
         live_metadata_bytes: row.live_metadata_bytes,
@@ -674,7 +681,7 @@ pub(crate) async fn get_warehouse_health_totals(
             live_delete_bytes: row.soft_deleted_live_delete_bytes,
             live_metadata_bytes: row.soft_deleted_live_metadata_bytes,
         },
-        measurement_versions: row.versions.0,
+        evaluation_versions: row.versions.0,
         enabled: row.enabled,
     })
 }
@@ -690,16 +697,17 @@ mod tests {
         api::{
             iceberg::{types::PageToken, v1::PaginationQuery},
             management::v1::table_health::{
-                GetTableHealthResponse, TableHealthFinding, TableHealthFindingSeverity,
-                TableHealthNotMeasurableReason as ApiReason, TableHealthOrderBy, TableHealthStatus,
-                TableHealthSummary,
+                GetTableHealthResponse, TableHealthFailureReason as ApiReason, TableHealthFinding,
+                TableHealthFindingSeverity, TableHealthOrderBy, TableHealthSeverityBasis,
+                TableHealthStatus, TableHealthSummary,
             },
         },
         service::{
             TableId, TabularId,
             table_health::{
-                Finding, FindingKind, MeasureOutcome, Measurement, NextRun, NotMeasurableReason,
-                Severity, Sizes, TableHealthWrite, TableHealthWriteOutcome,
+                Evaluation, EvaluationOutcome, FailureReason, Finding, FindingDetails, NextRun,
+                Severity, SeverityBasis, SeverityMetric, Sizes, TableHealthWrite,
+                TableHealthWriteOutcome, finding_details::EqualityDeletesEvidence,
             },
         },
     };
@@ -708,8 +716,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        RankToken, StoredResult, get_table_health, list_table_health, rank_by_severity,
-        write_table_health,
+        RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
+        list_tables_to_evaluate, rank_by_severity, table_maintained_since, write_table_health,
     };
     use crate::{
         CatalogState,
@@ -720,6 +728,10 @@ mod tests {
         warehouse::test::initialize_warehouse,
     };
 
+    fn json_object(value: Value) -> serde_json::Map<String, Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
     struct Row {
         status: &'static str,
         max_severity: i16,
@@ -728,21 +740,21 @@ mod tests {
         result: Value,
     }
 
-    fn measured() -> Row {
+    fn evaluated() -> Row {
         Row {
-            status: "measured",
+            status: "evaluated",
             max_severity: 2,
             sizes: Some((100, 0, 10)),
-            result: json!({"not-measurable": null, "findings": []}),
+            result: json!({"failure-reason": null, "findings": []}),
         }
     }
 
-    fn not_measurable() -> Row {
+    fn evaluation_failed() -> Row {
         Row {
-            status: "not-measurable",
+            status: "evaluation-failed",
             max_severity: 2,
             sizes: None,
-            result: json!({"not-measurable": {"reason": "encrypted"}, "findings": []}),
+            result: json!({"failure-reason": {"reason": "encrypted"}, "findings": []}),
         }
     }
 
@@ -753,8 +765,8 @@ mod tests {
         row: Row,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, \
-             status, measured_at, next_not_before, max_severity, finding_count, result, \
+            "INSERT INTO health_iceberg_table (warehouse_id, table_id, evaluation_version, \
+             status, evaluated_at, next_not_before, max_severity, finding_count, result, \
              live_data_bytes, live_delete_bytes, live_metadata_bytes) \
              VALUES ($1, $2, 1, $3::health_status, now(), now(), $4, 0, $5, $6, $7, $8)",
         )
@@ -800,9 +812,9 @@ mod tests {
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
         let table = initialize_table(warehouse_id, state.clone(), false, None, None, None).await;
         set_warehouse_switch(pool, warehouse_id, true).await;
-        // The location the writes in these tests measured.
+        // The location the writes in these tests evaluated.
         sqlx::query("UPDATE tabular SET metadata_location = $1 WHERE tabular_id = $2")
-            .bind(MEASURED_LOCATION)
+            .bind(EVALUATED_LOCATION)
             .bind(*table.table_id)
             .execute(pool)
             .await
@@ -826,12 +838,88 @@ mod tests {
         .unwrap();
     }
 
+    /// A change since the evaluated snapshots is maintenance if it replaced files or removed an
+    /// evaluated snapshot. An inactive warehouse doesn't change the answer.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replace_or_a_removed_snapshot_since_the_evaluation_is_maintenance(
+        pool: sqlx::PgPool,
+    ) {
+        let (_, warehouse_id, table) = setup(&pool).await;
+        sqlx::query("UPDATE warehouse SET status = 'inactive' WHERE warehouse_id = $1")
+            .bind(*warehouse_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let last_updated_ms: i64 =
+            sqlx::query_scalar(r#"SELECT last_updated_ms FROM "table" WHERE table_id = $1"#)
+                .bind(*table.table_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let updated_at = DateTime::from_timestamp_millis(last_updated_ms);
+        assert!(updated_at.is_some());
+
+        for (evaluated, current, expected) in [
+            (vec![], vec![], None),
+            (vec![1, 2], vec![(1, "append"), (2, "append")], None),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "append")],
+                None,
+            ),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "replace")],
+                updated_at,
+            ),
+            (vec![1, 2], vec![(2, "append"), (3, "append")], updated_at),
+            // A replace that was evaluated is not new.
+            (vec![1, 2], vec![(1, "append"), (2, "replace")], None),
+            (vec![], vec![(1, "replace")], updated_at),
+            (vec![1], vec![], updated_at),
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM table_snapshot WHERE table_id = $1")
+                .bind(*table.table_id)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            for (snapshot_id, operation) in &current {
+                sqlx::query(
+                    "INSERT INTO table_snapshot (warehouse_id, table_id, snapshot_id, \
+                     sequence_number, manifest_list, summary, timestamp_ms) \
+                     VALUES ($1, $2, $3, $3, '', jsonb_build_object('operation', $4::text), 0)",
+                )
+                .bind(*warehouse_id)
+                .bind(*table.table_id)
+                .bind(i64::from(*snapshot_id))
+                .bind(operation)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            }
+            let evaluated_snapshots = evaluated.iter().copied().collect();
+            assert_eq!(
+                table_maintained_since(
+                    warehouse_id,
+                    table.table_id,
+                    &evaluated_snapshots,
+                    &mut transaction,
+                )
+                .await
+                .unwrap(),
+                expected,
+                "evaluated {evaluated:?}, now {current:?}"
+            );
+        }
+    }
+
     /// Health off for the table: the warehouse switch keeps the stored row, the table property
     /// false deletes it. The property true wins over the warehouse switch.
     #[lakekeeper_storage_postgres::db_test]
     async fn a_table_where_health_is_off_stores_nothing(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
-        let health = health_write(warehouse_id, table.table_id, 1, measured_with_finding());
+        let health = health_write(warehouse_id, table.table_id, 1, evaluated_with_finding());
         written(write(&pool, &health).await);
         let stored_before = stored(&pool, table.table_id).await;
 
@@ -872,15 +960,15 @@ mod tests {
 
         let with_size = |sizes| Row {
             sizes,
-            ..measured()
+            ..evaluated()
         };
         let unknown_severity = Row {
             max_severity: 4,
-            ..measured()
+            ..evaluated()
         };
         let oversized_result = Row {
             result: json!({"findings": [], "padding": "x".repeat(1_048_576)}),
-            ..measured()
+            ..evaluated()
         };
 
         for (row, constraint) in [
@@ -892,7 +980,7 @@ mod tests {
             (
                 Row {
                     sizes: Some((0, 0, 10)),
-                    ..not_measurable()
+                    ..evaluation_failed()
                 },
                 "health_iceberg_table_sizes_check",
             ),
@@ -914,7 +1002,7 @@ mod tests {
         let (state, warehouse_id, table) = setup(&pool).await;
         let other = initialize_table(warehouse_id, state, false, None, None, None).await;
         for id in [*table.table_id, *other.table_id] {
-            insert(&pool, warehouse_id, id, measured()).await.unwrap();
+            insert(&pool, warehouse_id, id, evaluated()).await.unwrap();
         }
         let tabular_id = TabularId::Table(table.table_id);
 
@@ -926,45 +1014,125 @@ mod tests {
         assert_eq!(row_count(&pool, *table.table_id).await, 1);
 
         let mut transaction = pool.begin().await.unwrap();
-        drop_tabular(warehouse_id, tabular_id, false, None, &mut transaction)
-            .await
-            .unwrap();
+        drop_tabular(
+            warehouse_id,
+            tabular_id,
+            false,
+            None,
+            None,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(row_count(&pool, *table.table_id).await, 0);
         assert_eq!(row_count(&pool, *other.table_id).await, 1);
     }
 
-    const MEASURED_LOCATION: &str = "s3://bucket/t/metadata/00001.metadata.json";
+    /// Sums past the largest bigint stop there.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_totals_saturate_at_the_largest_bigint(pool: sqlx::PgPool) {
+        let (state, warehouse_id, table) = setup(&pool).await;
+        let other = initialize_table(warehouse_id, state, false, None, None, None).await;
+        for id in [*table.table_id, *other.table_id] {
+            let row = Row {
+                sizes: Some((i64::MAX, 1, 2)),
+                ..evaluated()
+            };
+            insert(&pool, warehouse_id, id, row).await.unwrap();
+        }
+
+        let totals = get_warehouse_health_totals(warehouse_id, &pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                totals.tables,
+                totals.tables_evaluated,
+                totals.live_data_bytes,
+                totals.live_delete_bytes,
+                totals.live_metadata_bytes
+            ),
+            (2, 2, i64::MAX, 2, 4)
+        );
+    }
+
+    /// The pages of tables to evaluate start at the nil UUID and end after the largest one.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_tables_to_evaluate_include_the_smallest_and_largest_ids(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        for id in [Uuid::nil(), Uuid::max()] {
+            initialize_table(
+                warehouse_id,
+                state.clone(),
+                false,
+                None,
+                Some(TableId::from(id)),
+                None,
+            )
+            .await;
+        }
+        let page = |after: Option<Uuid>| {
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                list_tables_to_evaluate(warehouse_id, after.map(TableId::from), 1, &mut transaction)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|table| *table.table_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(page(None).await, vec![Uuid::nil()]);
+        assert_eq!(page(Some(Uuid::nil())).await, vec![Uuid::max()]);
+        assert_eq!(page(Some(Uuid::max())).await, Vec::<Uuid>::new());
+    }
+
+    const EVALUATED_LOCATION: &str = "s3://bucket/t/metadata/00001.metadata.json";
 
     fn health_write(
         warehouse_id: WarehouseId,
         table_id: TableId,
         version: i32,
-        outcome: MeasureOutcome,
+        outcome: EvaluationOutcome,
     ) -> TableHealthWrite {
         TableHealthWrite {
             warehouse_id,
             table_id,
-            measurement_version: version,
+            evaluation_version: version,
             next_run_delay: chrono::TimeDelta::hours(1),
             outcome,
-            metadata_location: Location::from_str(MEASURED_LOCATION).unwrap(),
-            scan_duration: Duration::from_millis(4100),
+            metadata_location: Location::from_str(EVALUATED_LOCATION).unwrap(),
+            run_duration: Duration::from_millis(4100),
         }
     }
 
-    fn measured_with_finding() -> MeasureOutcome {
-        MeasureOutcome::Measured(Measurement {
+    fn evaluated_with_finding() -> EvaluationOutcome {
+        EvaluationOutcome::Evaluated(Evaluation {
             sizes: Sizes {
                 live_data_bytes: 100,
                 live_delete_bytes: 20,
                 live_metadata_bytes: 3,
             },
             findings: vec![Finding {
-                kind: FindingKind::ManifestLengthMismatch,
+                details: FindingDetails::EqualityDeletes {
+                    evidence: EqualityDeletesEvidence {
+                        count: 150,
+                        records: Some(1500),
+                        bytes: 20,
+                    },
+                },
                 severity: Severity::Warning,
-                evidence: json!({"count": 1}),
-                thresholds: json!({}),
+                severity_basis: Some(SeverityBasis {
+                    metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
+                    value: 120,
+                    warning: 100,
+                    critical: 1_000,
+                }),
             }],
             snapshot_id: Some(7),
             manifests_read: 2,
@@ -987,7 +1155,7 @@ mod tests {
         next_run
     }
 
-    /// The stored row: version, status, measured at, next not before, max severity, finding
+    /// The stored row: version, status, evaluated at, next not before, max severity, finding
     /// count, live data, delete and metadata bytes, result.
     type StoredRow = (
         i32,
@@ -1004,7 +1172,7 @@ mod tests {
 
     async fn stored(pool: &sqlx::PgPool, table_id: TableId) -> StoredRow {
         sqlx::query_as(
-            "SELECT measurement_version, status::text, measured_at, next_not_before, \
+            "SELECT evaluation_version, status::text, evaluated_at, next_not_before, \
              max_severity, finding_count, live_data_bytes, live_delete_bytes, \
              live_metadata_bytes, result \
              FROM health_iceberg_table WHERE table_id = $1",
@@ -1016,12 +1184,12 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn a_measured_table_is_stored(pool: sqlx::PgPool) {
+    async fn an_evaluated_table_is_stored(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
 
         let outcome = write(
             &pool,
-            &health_write(warehouse_id, table.table_id, 1, measured_with_finding()),
+            &health_write(warehouse_id, table.table_id, 1, evaluated_with_finding()),
         )
         .await;
 
@@ -1030,7 +1198,7 @@ mod tests {
             stored(&pool, table.table_id).await,
             (
                 1,
-                "measured".to_string(),
+                "evaluated".to_string(),
                 next_run.not_before - chrono::TimeDelta::hours(1),
                 next_run.not_before,
                 2,
@@ -1039,29 +1207,35 @@ mod tests {
                 Some(20),
                 Some(3),
                 json!({
-                    "not-measurable": null,
+                    "failure-reason": null,
                     "findings": [{
-                        "kind": "manifest-length-mismatch",
+                        "kind": "equality-deletes",
                         "severity": "warning",
-                        "evidence": {"count": 1},
-                        "thresholds": {}
+                        "severity-basis": {
+                            "metric": "max-equality-delete-files-per-partition",
+                            "value": 120,
+                            "warning": 100,
+                            "critical": 1000
+                        },
+                        "evidence": {"count": 150, "records": 1500, "bytes": 20}
                     }],
                     "metadata-location": "s3://bucket/t/metadata/00001.metadata.json",
                     "snapshot-id": 7,
-                    "scan-duration-ms": 4100,
+                    "run-duration-ms": 4100,
                     "manifests-read": 2
                 }),
             )
         );
     }
 
-    /// A table that can't be measured has no sizes, and ranks as a warning.
+    /// A failed evaluation replaces the stored result: the table has no sizes, and ranks as a
+    /// warning.
     #[lakekeeper_storage_postgres::db_test]
-    async fn a_not_measurable_table_replaces_its_measurement(pool: sqlx::PgPool) {
+    async fn a_failed_evaluation_replaces_the_stored_result(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
         write(
             &pool,
-            &health_write(warehouse_id, table.table_id, 1, measured_with_finding()),
+            &health_write(warehouse_id, table.table_id, 1, evaluated_with_finding()),
         )
         .await;
 
@@ -1071,7 +1245,7 @@ mod tests {
                 warehouse_id,
                 table.table_id,
                 1,
-                MeasureOutcome::NotMeasurable(NotMeasurableReason::MissingFileSize {
+                EvaluationOutcome::Failed(FailureReason::MissingFileSize {
                     path: "s3://bucket/t/data/a.parquet".to_string(),
                 }),
             ),
@@ -1090,31 +1264,31 @@ mod tests {
                 delete,
                 metadata
             ),
-            ("not-measurable", 2, 0, None, None, None)
+            ("evaluation-failed", 2, 0, None, None, None)
         );
         assert_eq!(
             result,
             json!({
-                "not-measurable": {
+                "failure-reason": {
                     "reason": "missing-file-size",
                     "path": "s3://bucket/t/data/a.parquet"
                 },
                 "findings": [],
                 "metadata-location": "s3://bucket/t/metadata/00001.metadata.json",
                 "snapshot-id": null,
-                "scan-duration-ms": 4100,
+                "run-duration-ms": 4100,
                 "manifests-read": null
             })
         );
     }
 
-    /// An older measurement version keeps a newer row, findings included. The same or a newer
+    /// An older evaluation version keeps a newer row, findings included. The same or a newer
     /// version replaces it.
     #[lakekeeper_storage_postgres::db_test]
     async fn an_older_version_keeps_a_newer_row(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
         let no_findings = || {
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes::default(),
                 findings: vec![],
                 snapshot_id: None,
@@ -1123,7 +1297,7 @@ mod tests {
         };
         write(
             &pool,
-            &health_write(warehouse_id, table.table_id, 2, measured_with_finding()),
+            &health_write(warehouse_id, table.table_id, 2, evaluated_with_finding()),
         )
         .await;
         let newer = stored(&pool, table.table_id).await;
@@ -1163,7 +1337,7 @@ mod tests {
     #[lakekeeper_storage_postgres::db_test]
     async fn a_changed_or_dropped_table(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
-        let mut older = health_write(warehouse_id, table.table_id, 1, measured_with_finding());
+        let mut older = health_write(warehouse_id, table.table_id, 1, evaluated_with_finding());
         older.metadata_location =
             Location::from_str("s3://bucket/t/metadata/00000.metadata.json").unwrap();
 
@@ -1176,7 +1350,7 @@ mod tests {
         ));
         let stored_before = stored(&pool, table.table_id).await;
 
-        older.outcome = MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataMissing {
+        older.outcome = EvaluationOutcome::Failed(FailureReason::MetadataMissing {
             path: "s3://bucket/t/metadata/00000.metadata.json".to_string(),
         });
         assert!(matches!(
@@ -1191,6 +1365,7 @@ mod tests {
             TabularId::Table(table.table_id),
             false,
             None,
+            None,
             &mut transaction,
         )
         .await
@@ -1199,7 +1374,7 @@ mod tests {
         assert_eq!(
             write(
                 &pool,
-                &health_write(warehouse_id, table.table_id, 1, measured_with_finding())
+                &health_write(warehouse_id, table.table_id, 1, evaluated_with_finding())
             )
             .await,
             TableHealthWriteOutcome::TableGone
@@ -1237,22 +1412,22 @@ mod tests {
         }
     }
 
-    fn measured_row(max_severity: i16, live_data_bytes: i64) -> Row {
+    fn evaluated_row(max_severity: i16, live_data_bytes: i64) -> Row {
         Row {
             max_severity,
             sizes: Some((live_data_bytes, 1_000_000, 1_000_000)),
-            ..measured()
+            ..evaluated()
         }
     }
 
-    /// Highest severity first, then most live data bytes; a table that can't be measured ranks
+    /// Highest severity first, then most live data bytes; a table whose evaluation failed ranks
     /// as a warning without bytes. The other sizes don't count. Every row comes once over pages
     /// of two. Soft-deleted tables only with `include_soft_deleted`.
     #[lakekeeper_storage_postgres::db_test]
     async fn the_ranking_pages_through_every_table_in_order(pool: sqlx::PgPool) {
         let (state, warehouse_id, healthy) = setup(&pool).await;
         let table = || initialize_table(warehouse_id, state.clone(), false, None, None, None);
-        let (small_warning, not_measurable_table, large_warning, deleted) =
+        let (small_warning, failed_table, large_warning, deleted) =
             (table().await, table().await, table().await, table().await);
         let other_project = lakekeeper::ProjectId::from(Uuid::now_v7());
         let other_warehouse =
@@ -1262,12 +1437,12 @@ mod tests {
         let elsewhere =
             initialize_table(other_warehouse, state.clone(), false, None, None, None).await;
         for (warehouse, table, row) in [
-            (warehouse_id, &healthy, measured_row(0, 100)),
-            (warehouse_id, &small_warning, measured_row(2, 50)),
-            (warehouse_id, &not_measurable_table, not_measurable()),
-            (warehouse_id, &large_warning, measured_row(2, 500)),
-            (warehouse_id, &deleted, measured_row(0, 1000)),
-            (other_warehouse, &elsewhere, measured_row(3, 1)),
+            (warehouse_id, &healthy, evaluated_row(0, 100)),
+            (warehouse_id, &small_warning, evaluated_row(2, 50)),
+            (warehouse_id, &failed_table, evaluation_failed()),
+            (warehouse_id, &large_warning, evaluated_row(2, 500)),
+            (warehouse_id, &deleted, evaluated_row(0, 1000)),
+            (other_warehouse, &elsewhere, evaluated_row(3, 1)),
         ] {
             insert(&pool, warehouse, *table.table_id, row)
                 .await
@@ -1289,19 +1464,14 @@ mod tests {
             |tables: &[&InitializedTable]| tables.iter().map(|t| t.table_id).collect::<Vec<_>>();
         assert_eq!(
             ranking(&pool, warehouse_id, false).await,
-            ids(&[
-                &large_warning,
-                &small_warning,
-                &not_measurable_table,
-                &healthy
-            ])
+            ids(&[&large_warning, &small_warning, &failed_table, &healthy])
         );
         assert_eq!(
             ranking(&pool, warehouse_id, true).await,
             ids(&[
                 &large_warning,
                 &small_warning,
-                &not_measurable_table,
+                &failed_table,
                 &deleted,
                 &healthy
             ])
@@ -1315,11 +1485,11 @@ mod tests {
         let next_run = written(
             write(
                 &pool,
-                &health_write(warehouse_id, table.table_id, 1, measured_with_finding()),
+                &health_write(warehouse_id, table.table_id, 1, evaluated_with_finding()),
             )
             .await,
         );
-        insert(&pool, warehouse_id, *other.table_id, not_measurable())
+        insert(&pool, warehouse_id, *other.table_id, evaluation_failed())
             .await
             .unwrap();
 
@@ -1344,22 +1514,22 @@ mod tests {
                     table_id: table.table_id,
                     namespace: table.namespace.clone().inner(),
                     name: table.table_ident.name.clone(),
-                    status: TableHealthStatus::Measured,
-                    not_measurable_reason: None,
+                    status: TableHealthStatus::Evaluated,
+                    failure_reason: None,
                     max_severity: Some(TableHealthFindingSeverity::Warning),
                     finding_count: 1,
                     live_data_bytes: Some(100),
                     live_delete_bytes: Some(20),
                     live_metadata_bytes: Some(3),
-                    measured_at: next_run.not_before - chrono::TimeDelta::hours(1),
-                    measurement_version: 1,
+                    evaluated_at: next_run.not_before - chrono::TimeDelta::hours(1),
+                    evaluation_version: 1,
                 },
                 TableHealthSummary {
                     table_id: other.table_id,
                     namespace: other.namespace.clone().inner(),
                     name: other.table_ident.name.clone(),
-                    status: TableHealthStatus::NotMeasurable,
-                    not_measurable_reason: Some(
+                    status: TableHealthStatus::EvaluationFailed,
+                    failure_reason: Some(
                         serde_json::from_value(json!({"reason": "encrypted"})).unwrap()
                     ),
                     max_severity: None,
@@ -1367,8 +1537,8 @@ mod tests {
                     live_data_bytes: None,
                     live_delete_bytes: None,
                     live_metadata_bytes: None,
-                    measured_at: rows[1].measured_at,
-                    measurement_version: 1,
+                    evaluated_at: rows[1].evaluated_at,
+                    evaluation_version: 1,
                 },
             ]
         );
@@ -1378,7 +1548,7 @@ mod tests {
     #[lakekeeper_storage_postgres::db_test]
     async fn a_page_token_of_another_order_is_rejected(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
-        insert(&pool, warehouse_id, *table.table_id, measured())
+        insert(&pool, warehouse_id, *table.table_id, evaluated())
             .await
             .unwrap();
         let other_order =
@@ -1466,7 +1636,7 @@ mod tests {
         let next_run = written(
             write(
                 &pool,
-                &health_write(warehouse_id, table.table_id, 1, measured_with_finding()),
+                &health_write(warehouse_id, table.table_id, 1, evaluated_with_finding()),
             )
             .await,
         );
@@ -1479,22 +1649,28 @@ mod tests {
                 table_id: table.table_id,
                 namespace: table.namespace.clone().inner(),
                 name: table.table_ident.name.clone(),
-                status: TableHealthStatus::Measured,
-                not_measurable_reason: None,
+                status: TableHealthStatus::Evaluated,
+                failure_reason: None,
                 max_severity: Some(TableHealthFindingSeverity::Warning),
                 finding_count: 1,
                 live_data_bytes: Some(100),
                 live_delete_bytes: Some(20),
                 live_metadata_bytes: Some(3),
-                measured_at: Some(next_run.not_before - chrono::TimeDelta::hours(1)),
-                measurement_version: Some(1),
+                evaluated_at: Some(next_run.not_before - chrono::TimeDelta::hours(1)),
+                evaluation_version: Some(1),
                 findings: vec![TableHealthFinding {
-                    kind: "manifest-length-mismatch".to_string(),
+                    kind: "equality-deletes".to_string(),
                     severity: TableHealthFindingSeverity::Warning,
-                    evidence: json!({"count": 1}),
-                    thresholds: json!({}),
+                    severity_basis: Some(TableHealthSeverityBasis {
+                        metric: "max-equality-delete-files-per-partition".to_string(),
+                        value: 120,
+                        warning: 100,
+                        critical: 1_000,
+                    }),
+                    evidence: json_object(json!({"count": 150, "records": 1500, "bytes": 20})),
+                    thresholds: json_object(json!({})),
                 }],
-                scan_duration_ms: Some(4100),
+                run_duration_ms: Some(4100),
                 metadata_location: Some("s3://bucket/t/metadata/00001.metadata.json".to_string()),
                 snapshot_id: Some(7),
                 manifests_read: Some(2),
@@ -1514,11 +1690,11 @@ mod tests {
             warehouse_id,
             *table.table_id,
             Row {
-                status: "measured",
+                status: "evaluated",
                 max_severity: 3,
                 sizes: Some((7, 0, 1)),
                 result: json!({
-                    "not-measurable": null,
+                    "failure-reason": null,
                     "findings": [{
                         "kind": "future-finding",
                         "severity": "critical",
@@ -1554,14 +1730,16 @@ mod tests {
                     TableHealthFinding {
                         kind: "future-finding".to_string(),
                         severity: TableHealthFindingSeverity::Critical,
-                        evidence: json!({"x": 1}),
-                        thresholds: json!({"y": 2}),
+                        severity_basis: None,
+                        evidence: json_object(json!({"x": 1})),
+                        thresholds: json_object(json!({"y": 2})),
                     },
                     TableHealthFinding {
                         kind: "future-finding".to_string(),
                         severity: TableHealthFindingSeverity::Unknown,
-                        evidence: json!({}),
-                        thresholds: json!({}),
+                        severity_basis: None,
+                        evidence: json_object(json!({})),
+                        thresholds: json_object(json!({})),
                     }
                 ],
                 Some(TableHealthFindingSeverity::Critical),
@@ -1581,10 +1759,10 @@ mod tests {
             *table.table_id,
             Row {
                 result: json!({
-                    "not-measurable": {"reason": "future-reason", "path": "s3://b/f", "x": 1},
+                    "failure-reason": {"reason": "future-reason", "path": "s3://b/f", "x": 1},
                     "findings": []
                 }),
-                ..not_measurable()
+                ..evaluation_failed()
             },
         )
         .await
@@ -1612,7 +1790,7 @@ mod tests {
         .unwrap();
         let reasons = page
             .into_iter()
-            .map(|(_, row)| row.not_measurable_reason)
+            .map(|(_, row)| row.failure_reason)
             .collect::<Vec<_>>();
         assert_eq!(reasons, vec![expected.clone()]);
 
@@ -1620,16 +1798,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(detail.not_measurable_reason, expected);
+        assert_eq!(detail.failure_reason, expected);
     }
 
     /// Rows outlive the code that wrote them: every past layout of `result` is still read. Add a
     /// sample for each new layout.
     #[test]
     fn past_result_layouts_are_read() {
-        // Measurement version 1.
-        let measured = json!({
-            "not-measurable": null,
+        // Evaluation version 1.
+        let evaluated = json!({
+            "failure-reason": null,
             "findings": [{
                 "kind": "manifest-length-mismatch",
                 "severity": "warning",
@@ -1641,40 +1819,41 @@ mod tests {
             }],
             "metadata-location": "s3://b/00001.metadata.json",
             "snapshot-id": 123,
-            "scan-duration-ms": 4100,
+            "run-duration-ms": 4100,
             "manifests-read": 12,
         });
-        let not_measurable = json!({
-            "not-measurable": { "reason": "missing-file-size", "path": "s3://b/f.parquet" },
+        let failed = json!({
+            "failure-reason": { "reason": "missing-file-size", "path": "s3://b/f.parquet" },
             "findings": [],
             "metadata-location": "s3://b/00002.metadata.json",
             "snapshot-id": null,
-            "scan-duration-ms": 20,
+            "run-duration-ms": 20,
             "manifests-read": null,
         });
         assert_eq!(
-            serde_json::from_value::<StoredResult>(measured).unwrap(),
+            serde_json::from_value::<StoredResult>(evaluated).unwrap(),
             StoredResult {
-                not_measurable: None,
+                failure_reason: None,
                 findings: vec![TableHealthFinding {
                     kind: "manifest-length-mismatch".to_string(),
                     severity: TableHealthFindingSeverity::Warning,
-                    evidence: json!({
+                    severity_basis: None,
+                    evidence: json_object(json!({
                         "count": 1,
                         "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
-                    }),
-                    thresholds: json!({}),
+                    })),
+                    thresholds: json_object(json!({})),
                 }],
                 metadata_location: Some("s3://b/00001.metadata.json".to_string()),
                 snapshot_id: Some(123),
-                scan_duration_ms: Some(4100),
+                run_duration_ms: Some(4100),
                 manifests_read: Some(12),
             }
         );
         assert_eq!(
-            serde_json::from_value::<StoredResult>(not_measurable).unwrap(),
+            serde_json::from_value::<StoredResult>(failed).unwrap(),
             StoredResult {
-                not_measurable: Some(
+                failure_reason: Some(
                     serde_json::from_value(
                         json!({"reason": "missing-file-size", "path": "s3://b/f.parquet"}),
                     )
@@ -1683,9 +1862,45 @@ mod tests {
                 findings: vec![],
                 metadata_location: Some("s3://b/00002.metadata.json".to_string()),
                 snapshot_id: None,
-                scan_duration_ms: Some(20),
+                run_duration_ms: Some(20),
                 manifests_read: None,
             }
+        );
+        // Evaluation version 2.
+        let with_severity_basis = json!({
+            "failure-reason": null,
+            "findings": [{
+                "kind": "equality-deletes",
+                "severity": "critical",
+                "severity-basis": {
+                    "metric": "max-equality-delete-files-per-partition",
+                    "value": 1200,
+                    "warning": 100,
+                    "critical": 1000,
+                },
+                "evidence": { "count": 1200, "records": 5000, "bytes": 90000 },
+            }],
+            "metadata-location": "s3://b/00003.metadata.json",
+            "snapshot-id": 124,
+            "run-duration-ms": 4100,
+            "manifests-read": 12,
+        });
+        assert_eq!(
+            serde_json::from_value::<StoredResult>(with_severity_basis)
+                .unwrap()
+                .findings,
+            vec![TableHealthFinding {
+                kind: "equality-deletes".to_string(),
+                severity: TableHealthFindingSeverity::Critical,
+                severity_basis: Some(TableHealthSeverityBasis {
+                    metric: "max-equality-delete-files-per-partition".to_string(),
+                    value: 1200,
+                    warning: 100,
+                    critical: 1000,
+                }),
+                evidence: json_object(json!({ "count": 1200, "records": 5000, "bytes": 90000 })),
+                thresholds: json_object(json!({})),
+            }]
         );
     }
 }

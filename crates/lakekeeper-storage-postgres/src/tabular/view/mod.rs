@@ -681,7 +681,7 @@ pub mod tests {
         api::{iceberg::v1::PaginationQuery, management::v1::DeleteKind},
         service::{
             ArcProjectId, CommitViewError, CreateViewError, DropTabularError, LoadViewError,
-            TabularId, TabularIdentBorrowed, TabularListFlags, ViewId,
+            TabularId, TabularIdentBorrowed, TabularListFlags, ViewId, WarehouseStatus,
             tasks::{
                 ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
                 tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -876,6 +876,7 @@ pub mod tests {
 
         let views = super::super::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -887,7 +888,7 @@ pub mod tests {
         assert_eq!(views.len(), 1);
         let (list_view_uuid, view) = views.into_iter().next().unwrap();
         assert_eq!(list_view_uuid, TabularId::View(view_uuid));
-        assert_eq!(view.tabular_ident().name, "myview");
+        assert_eq!(view.requested_tabular_ident().name, "myview");
 
         // New name and uuid should succeed
         let mut tx = pool.begin().await.unwrap();
@@ -953,6 +954,7 @@ pub mod tests {
             ViewId::from(created_meta.uuid()).into(),
             false,
             None,
+            None,
             &mut tx,
         )
         .await
@@ -980,6 +982,7 @@ pub mod tests {
             warehouse_id,
             ViewId::from(created_meta.uuid()).into(),
             false,
+            None,
             Some(&metadata_location),
             &mut tx,
         )
@@ -1006,6 +1009,7 @@ pub mod tests {
             warehouse_id,
             ViewId::from(created_meta.uuid()).into(),
             false,
+            None,
             Some(&Location::parse_value("s3://not-the/old-location").unwrap()),
             &mut tx,
         )
@@ -1062,6 +1066,7 @@ pub mod tests {
             ViewId::from(created_meta.uuid()).into(),
             false,
             None,
+            None,
             &mut tx,
         )
         .await
@@ -1117,6 +1122,7 @@ pub mod tests {
             warehouse_id,
             ViewId::new_random().into(),
             false,
+            None,
             None,
             &mut tx,
         )

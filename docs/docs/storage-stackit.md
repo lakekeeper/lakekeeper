@@ -169,6 +169,8 @@ aws s3api put-bucket-cors \
 
 `bucket`, `key-prefix`, `region` and the resolved endpoint are immutable on `update-storage-profile`: each storage service and endpoint is a distinct storage tenant, so changing them would point the warehouse at other data. `storage-service` and `endpoint` can be exchanged for each other as long as they resolve to the same endpoint, e.g. replacing `"endpoint": "https://dataplatform.storage.eu01.onstackit.cloud"` with `"storage-service": "data-platform"`. All other fields can be updated.
 
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).
+
 ## Troubleshooting
 
 When STS rejects a request for vended credentials, Lakekeeper explains the answers STACKIT is known to give. The error's `type` names the cause and its `message` says what to change:

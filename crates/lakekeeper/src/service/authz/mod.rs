@@ -30,7 +30,7 @@ use crate::{
 };
 
 mod access_check;
-pub use access_check::ActingPrincipal;
+pub use access_check::{ActingPrincipal, DecisionConsistency};
 mod batch_check;
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
@@ -45,6 +45,7 @@ mod grant;
 pub use grant::*;
 mod hiding_rules;
 pub use hiding_rules::ReadsGrants;
+pub(crate) use hiding_rules::decided_together;
 mod instance_admin;
 mod introspection;
 pub(crate) use introspection::allowed_actions;
@@ -1118,9 +1119,11 @@ pub enum CatalogWarehouseAction {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
-    /// Change or validate the warehouse's storage profile, or validate the storage the warehouse
-    /// currently runs with. Changing or validating a profile also requires
-    /// `update_storage_credential`, because a profile change replaces or clears the credential.
+    /// Change the warehouse's storage profile, or validate the storage the warehouse uses. A
+    /// change either sets settings of the profile and keeps the credential, or replaces the whole
+    /// profile. Replacing the profile, or validating a replacement, also requires
+    /// `update_storage_credential`, because replacing the profile replaces or clears the
+    /// credential.
     UpdateStorage,
     /// Replace or clear the warehouse's storage credential, or validate a replacement, leaving
     /// the storage profile as it is.
@@ -1830,6 +1833,11 @@ impl CatalogTableAction {
         &TABLE_ACTION_VARIANTS
     }
 
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
+    }
+
     /// Whether this is a commit that only changes the table's data; see
     /// [`TableUpdateKind::changes_only_data`]. A commit request without updates is one: it
     /// changes neither data nor structure. A commit check that names no update kinds asks
@@ -2102,6 +2110,11 @@ impl CatalogViewAction {
     pub fn variants() -> &'static [CatalogViewAction; 14] {
         &VIEW_ACTION_VARIANTS
     }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
+    }
 }
 impl EventAction for CatalogViewAction {
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -2223,6 +2236,11 @@ impl CatalogGenericTableAction {
     #[must_use]
     pub fn variants() -> &'static [CatalogGenericTableAction; 13] {
         &GENERIC_TABLE_ACTION_VARIANTS
+    }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
     }
 }
 impl EventAction for CatalogGenericTableAction {
@@ -2916,6 +2934,11 @@ where
     /// For a principal other than the caller, the authorizer returns
     /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
     /// unless [`ActingPrincipal::is_delegated_execution`] is set.
+    ///
+    /// [`ActingPrincipal::consistency`] says which writes the decisions must see. For
+    /// [`DecisionConsistency::ReadYourWrites`], an authorizer whose reads can lag behind its
+    /// writes decides from data that includes what this request wrote to it through its hooks,
+    /// such as [`Self::create_table`].
     ///
     /// # Errors
     /// `CannotInspectPermissions` as above, or an error of the authorizer.
@@ -4698,6 +4721,8 @@ pub mod tests {
         api_role_providers: ApiRoleProviders,
         /// Error type the `create_role` hook fails with, as a 409. `None` lets it pass.
         create_role_rejection: Option<&'static str>,
+        /// Error type the `create_table` hook fails with, as a 409. `None` lets it pass.
+        create_table_rejection: Option<&'static str>,
         /// Report an empty grant store of its own from [`Authorizer::grants`], as
         /// OpenFGA does. `false` keeps grants in the catalog.
         own_grant_store: bool,
@@ -4721,6 +4746,18 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// The table property that denies every check on a table that has it. See
+        /// [`Self::deny_when_table_property`].
+        deny_when_table_property: Arc<RwLock<Option<String>>>,
+        /// Every `create_table` and `delete_table` hook call. See [`Self::table_hooks`].
+        table_hooks: Arc<std::sync::Mutex<Vec<TableHook>>>,
+    }
+
+    /// A call of the `create_table` or `delete_table` hook, as the authorizer received it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TableHook {
+        Created(TableId),
+        Deleted(TableId),
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4734,6 +4771,8 @@ pub mod tests {
         pub user: Option<UserOrRole>,
         /// Whether the check runs in a DEFINER owner's delegated context.
         pub is_delegated_execution: bool,
+        /// Which writes to the authorizer the check must see.
+        pub consistency: DecisionConsistency,
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -4797,6 +4836,7 @@ pub mod tests {
                 managed_role_providers: HashSet::new(),
                 api_role_providers: ApiRoleProviders::AnyUnmanaged,
                 create_role_rejection: None,
+                create_table_rejection: None,
                 own_grant_store: false,
                 unsupported_project_listing: false,
                 check_hook: None,
@@ -4805,7 +4845,26 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                deny_when_table_property: Arc::default(),
+                table_hooks: Arc::default(),
             }
+        }
+
+        /// The `create_table` and `delete_table` hook calls, in call order.
+        ///
+        /// # Panics
+        /// Panics if the internal `Mutex` is poisoned.
+        #[must_use]
+        pub fn table_hooks(&self) -> Vec<TableHook> {
+            self.table_hooks.lock().unwrap().clone()
+        }
+
+        /// Denies every table check on a table whose properties hold `key`.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn deny_when_table_property(&self, key: &str) {
+            *self.deny_when_table_property.write().unwrap() = Some(key.to_string());
         }
 
         /// Fail every table batch with a backend error (503); view and generic-table
@@ -4902,6 +4961,13 @@ pub mod tests {
         #[must_use]
         pub fn with_create_role_rejection(mut self, error_type: &'static str) -> Self {
             self.create_role_rejection = Some(error_type);
+            self
+        }
+
+        /// Make the `create_table` hook fail with a 409 of type `error_type`.
+        #[must_use]
+        pub fn with_create_table_rejection(mut self, error_type: &'static str) -> Self {
+            self.create_table_rejection = Some(error_type);
             self
         }
 
@@ -5480,6 +5546,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;
@@ -5500,6 +5567,7 @@ pub mod tests {
             // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
             let subject = principal.user().or(actor_identity.as_ref());
+            let denying_property = self.deny_when_table_property.read().unwrap().clone();
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5508,6 +5576,9 @@ pub mod tests {
                         || (matches!(table_action, CatalogTableAction::Commit { .. })
                             && !table_action.is_data_commit()
                             && self.action_is_blocked(Self::STRUCTURAL_COMMIT))
+                        || denying_property
+                            .as_ref()
+                            .is_some_and(|key| action.info.properties().contains_key(key))
                     {
                         return false;
                     }
@@ -5558,6 +5629,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;
@@ -5625,6 +5697,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;
@@ -5759,13 +5832,29 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _warehouse_id: WarehouseId,
-            _table_id: TableId,
+            table_id: TableId,
             _parent: NamespaceId,
         ) -> Result<()> {
-            Ok(())
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Created(table_id));
+            match self.create_table_rejection {
+                Some(error_type) => Err(iceberg_ext::catalog::rest::ErrorModel::conflict(
+                    "Rejected by the test authorizer",
+                    error_type,
+                    None,
+                )
+                .into()),
+                None => Ok(()),
+            }
         }
 
-        async fn delete_table(&self, _warehouse_id: WarehouseId, _table_id: TableId) -> Result<()> {
+        async fn delete_table(&self, _warehouse_id: WarehouseId, table_id: TableId) -> Result<()> {
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Deleted(table_id));
             Ok(())
         }
 
@@ -5862,7 +5951,7 @@ pub mod tests {
         namespace: &NamespaceHierarchy,
         tabular: &T,
     ) -> TabularDecisionScope<T, I> {
-        let requested = tabular.tabular_ident().clone().into();
+        let requested = tabular.requested_tabular_ident().clone().into();
         TabularDecisionScope::new(
             Arc::new(warehouse.clone()),
             namespace.clone(),

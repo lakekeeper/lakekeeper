@@ -18,10 +18,10 @@ use crate::{
     WarehouseId,
     service::{
         ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogNamespaceOps, CatalogStore,
-        CatalogTabularOps, NamespaceId, NamespaceIdent, NamespaceWithParent, SecretStore, State,
-        TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularIdentOrId,
-        TabularIdentOwned, TabularListFlags, TagTarget, ViewOrTableInfo, authz::Authorizer,
-        events::context::EntityType,
+        CatalogTabularOps, FoundNamespaces, NamespaceId, NamespaceIdent, NamespaceWithParent,
+        SecretStore, State, TableIdent, TableInfo, TabularId, TabularIdentBorrowed,
+        TabularIdentOrId, TabularIdentOwned, TabularListFlags, TagTarget, ViewOrTableInfo,
+        authz::Authorizer, events::context::EntityType,
     },
 };
 
@@ -298,7 +298,7 @@ where
     else {
         return Ok(missing_warehouse(warehouse_id, tabulars.to_vec()));
     };
-    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let (warehouse, namespaces) = (parents.warehouse, parents.found.namespaces);
     let batch = batch_with_tags(state, Some(&earlier), warehouse, namespaces, named, []).await?;
     Ok(batch.into())
 }
@@ -355,7 +355,7 @@ where
         },
         async {
             if namespace_names.is_empty() {
-                return Ok(HashMap::new());
+                return Ok(FoundNamespaces::default());
             }
             C::get_namespaces_by_ident(warehouse_id, &namespace_names, catalog()).await
         },
@@ -518,7 +518,7 @@ where
     };
     let found: HashMap<TableIdent, TableInfo> = found
         .into_iter()
-        .map(|info| (info.tabular_ident.clone(), info))
+        .map(|info| (info.requested_ident.clone(), info))
         .collect();
     let named = tables
         .iter()
@@ -532,7 +532,7 @@ where
             ))
         })
         .collect();
-    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let (warehouse, namespaces) = (parents.warehouse, parents.found.namespaces);
     let batch = batch_with_tags(state, None, warehouse, namespaces, named, []).await?;
     Ok(batch.into())
 }
@@ -558,13 +558,13 @@ where
 {
     let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
-    let Some(parents) =
-        refresh_parents_to_versions_of(state, warehouse, HashMap::new(), tabulars).await?
+    let loaded = FoundNamespaces::default();
+    let Some(parents) = refresh_parents_to_versions_of(state, warehouse, loaded, tabulars).await?
     else {
         return Ok(None);
     };
     let listed = tabulars.iter().map(BasicTabularInfo::tabular_id);
-    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let (warehouse, namespaces) = (parents.warehouse, parents.found.namespaces);
     let batch = batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), listed).await?;
     Ok(Some(ObjectBatchDecisionScope {
         outdated: parents.outdated,

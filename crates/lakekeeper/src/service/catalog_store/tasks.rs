@@ -21,12 +21,13 @@ use crate::{
         impl_error_stack_methods, impl_from_with_detail,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
-            ProjectTaskScheduleState, ResolvedTaskEntity, RetryDecision, Task, TaskAttemptId,
-            TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInfo, TaskInput,
-            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
-            TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
-            TriggerTaskScheduleError, UpsertTaskScheduleError,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
+            ProjectTaskScheduleState, ResolvedTaskEntity, RetryDecision, RunningTableTask,
+            RunningTableTasksRequest, Task, TaskAttemptId, TaskCheckState, TaskDetailsScope,
+            TaskFilter, TaskId, TaskInfo, TaskInput, TaskQueueDemand, TaskQueueDemandRequest,
+            TaskQueueName, TaskResolveScope, TaskSchedule, TaskScheduleFilter, TaskScheduleId,
+            TaskScheduleStoreError, TaskScheduleUpsert, TriggerTaskScheduleError,
+            UpsertTaskScheduleError,
             task_schedule::{validate_task_schedule_interval, validate_task_schedule_key},
         },
     },
@@ -199,6 +200,16 @@ where
         Self::task_queue_oldest_due_impl(request, state).await
     }
 
+    /// The tasks of the request's queues that work on a table, are running or asked to stop,
+    /// and whose heartbeat has not timed out.
+    #[tracing::instrument(name = "catalog_running_table_tasks", skip(request, state))]
+    async fn running_table_tasks(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError> {
+        Self::running_table_tasks_impl(request, state).await
+    }
+
     async fn record_task_success(
         id: TaskAttemptId,
         message: Option<&str>,
@@ -263,13 +274,14 @@ where
     }
 
     /// Reschedule tasks to run at a specific time by setting `scheduled_for` to the provided timestamp.
-    /// If no `scheduled_for` is `None`, the tasks will be scheduled to run immediately.
-    /// Only affects tasks in the `Scheduled` or `Stopping` state.
+    /// If `scheduled_for` is `None`, the tasks run now.
+    /// Only affects tasks in the `Scheduled` or `Stopping` state. Returns each moved task by id,
+    /// with its queue name as stored and the time it was scheduled for before the move.
     async fn run_tasks_at(
         task_ids: &[TaskId],
         scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()> {
+    ) -> Result<HashMap<TaskId, MovedTask>> {
         Self::run_tasks_at_impl(task_ids, scheduled_for, transaction).await
     }
 

@@ -19,7 +19,7 @@ use lakekeeper::{
         iceberg::{
             types::{DropParams, PageToken, Prefix},
             v1::{
-                DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
+                DataAccess, DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService},
                 tables::{LoadTableRequest, TablesService as _},
                 views::{LoadViewRequest, ViewService as _},
@@ -43,8 +43,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_view,
-    memory_io_profile, random_request_metadata, setup,
+    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_table_request,
+    create_view, memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -954,13 +954,19 @@ async fn a_rename_refused_on_its_destination_names_the_namespace(pool: PgPool) {
 
 /// Commits the tables `names` of `ns` in one transaction.
 async fn commit_tables(f: &Fixture, names: &[&str]) -> ErrorModel {
+    let tables: Vec<TableIdent> = names.iter().map(|name| tabular("ns", name)).collect();
+    commit(f, &tables).await
+}
+
+/// Commits the tables `tables` in one transaction.
+async fn commit(f: &Fixture, tables: &[TableIdent]) -> ErrorModel {
     CatalogServer::commit_transaction(
         Some(Prefix(f.prefix())),
         CommitTransactionRequest {
-            table_changes: names
+            table_changes: tables
                 .iter()
-                .map(|name| CommitTableRequest {
-                    identifier: Some(tabular("ns", name)),
+                .map(|table| CommitTableRequest {
+                    identifier: Some(table.clone()),
                     requirements: vec![],
                     updates: vec![],
                 })
@@ -1009,4 +1015,62 @@ async fn a_commit_answers_for_its_first_missing_or_hidden_table(pool: PgPool) {
             AuthorizationFailureReason::ResourceNotFound,
         ]
     );
+}
+
+/// A commit that names a namespace in two spellings finds it under each, also below a parent
+/// named in two spellings: its missing table is recorded without a missing namespace.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_commit_finds_a_namespace_in_each_spelling(pool: PgPool) {
+    let f = fixture(pool).await;
+    let ident = |parts: &[&str]| {
+        NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+    };
+    for namespace in [ident(&["Sales"]), ident(&["Sales", "x"])] {
+        CatalogServer::create_namespace(
+            Some(Prefix(f.prefix())),
+            CreateNamespaceRequest {
+                namespace,
+                properties: None,
+            },
+            f.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+    }
+    CatalogServer::create_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(f.prefix())),
+            namespace: ident(&["Sales", "x"]),
+        },
+        create_table_request(Some("t1".to_string()), None),
+        DataAccess::not_specified(),
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let table =
+        |namespace: &[&str], name: &str| TableIdent::new(ident(namespace), name.to_string());
+    let commits = [
+        [table(&["ns"], "t"), table(&["NS"], "missing_t")],
+        [table(&["Sales", "x"], "t1"), table(&["sales", "x"], "t2")],
+        [table(&["sales", "x"], "t1"), table(&["Sales", "x"], "t2")],
+    ];
+    for tables in &commits {
+        assert_eq!(
+            answer(&commit(&f, tables).await),
+            tabular_not_found("NoSuchTableException"),
+            "{tables:?}"
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 3).await, (0, 3));
+    assert_eq!(listener.failure_entity_types(), vec![None; 3]);
 }

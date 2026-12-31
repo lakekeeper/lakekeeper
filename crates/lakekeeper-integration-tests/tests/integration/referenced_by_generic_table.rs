@@ -23,7 +23,7 @@ use lakekeeper::{
         CatalogTabularOps as _, State, TabularListFlags, Transaction as _, UserId,
         authz::{
             AllowAllAuthorizer, AuthZCannotSeeGenericTable, Authorizer, CatalogGenericTableAction,
-            UserOrRole,
+            DecisionConsistency, UserOrRole,
             tests::{HidingAuthorizer, RecordedTabularCheck},
         },
         events::AuthorizationFailureSource as _,
@@ -732,6 +732,7 @@ async fn test_generic_table_credentials_refused_caller_never_sends_owner_checks(
         action: action.to_string(),
         user: None,
         is_delegated_execution: false,
+        consistency: DecisionConsistency::Eventual,
     };
     assert_eq!(
         authz.tabular_checks()[since..].to_vec(),
@@ -745,6 +746,7 @@ fn tabular_check(object: &str, action: &str, owner: Option<&str>) -> RecordedTab
         action: action.to_string(),
         user: owner.map(user),
         is_delegated_execution: owner.is_some(),
+        consistency: DecisionConsistency::Eventual,
     }
 }
 

@@ -6,7 +6,7 @@ use lakekeeper::service::cache_invalidation::{
 };
 use sqlx::{PgConnection, PgPool};
 
-use super::begin_with_timeout;
+use crate::dbutils::begin_with_timeout;
 
 /// The most rows one poll returns. More changes since the previous poll make it reset.
 const POLL_MAX_ROWS: i64 = 1000;

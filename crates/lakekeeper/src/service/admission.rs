@@ -844,33 +844,10 @@ mod tests {
     /// that expands a `valuable` field into real structure. Asserting against
     /// any other formatter checks a rendering no consumer ever sees.
     fn capture_json(emit: impl FnOnce()) -> Vec<serde_json::Value> {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("poisoned").extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-            type Writer = Self;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
+        let logs = crate::audit::capture::CapturedLogs::install();
+        emit();
 
-        let buf = Buf::default();
-        let subscriber = crate::audit::log_format(false)
-            .with_writer(buf.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, emit);
-
-        let bytes = buf.0.lock().expect("poisoned").clone();
-        String::from_utf8(bytes)
-            .expect("log output must be utf-8")
+        logs.text()
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).expect("log line must be valid json"))

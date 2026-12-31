@@ -10,6 +10,7 @@ use iceberg_ext::catalog::rest::{
     LoadTableResult, LoadViewResult,
 };
 use lakekeeper::{
+    SecretId, WarehouseId,
     api::{
         ApiContext,
         iceberg::{
@@ -23,10 +24,16 @@ use lakekeeper::{
         },
     },
     server::CatalogServer,
-    service::{CatalogStore, SecretStore, State, authz::Authorizer},
+    service::{
+        ArcProjectId, ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogTaskOps as _,
+        CatalogWarehouseOps as _, SecretStore, State, Transaction as _, WarehouseStatus,
+        authz::Authorizer,
+        storage::StorageCredential,
+        tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
+    },
 };
 use lakekeeper_io::LakekeeperStorage as _;
-use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use lakekeeper_storage_postgres::{CatalogState, PostgresBackend, SecretsState};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -146,6 +153,51 @@ pub async fn drop_namespace<A: Authorizer, C: CatalogStore, S: SecretStore>(
         random_request_metadata(),
     )
     .await
+}
+
+/// The input of a task for `entity` with an empty payload, due at `scheduled_for`, or now if it
+/// is `None`.
+#[must_use]
+pub fn task_input(
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskInput {
+    TaskInput {
+        task_metadata: ScheduleTaskMetadata {
+            resource_demand: None,
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            entity,
+            scheduled_for,
+        },
+        payload: json!({}),
+    }
+}
+
+/// Enqueues a task built by [`task_input`] in `queue_name` and returns its id.
+pub async fn enqueue_task<A: Authorizer>(
+    api_context: ApiContext<State<A, PostgresBackend, SecretsState>>,
+    queue_name: &'static TaskQueueName,
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskId {
+    let mut transaction =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(api_context.v1_state.catalog)
+            .await
+            .unwrap();
+    let task_id = PostgresBackend::enqueue_task(
+        queue_name,
+        task_input(project_id, entity, scheduled_for),
+        transaction.transaction(),
+    )
+    .await
+    .unwrap()
+    .inserted()
+    .unwrap();
+    transaction.commit().await.unwrap();
+    task_id
 }
 
 /// Names that Lakekeeper refuses for a new table, view or generic table, and as the new name
@@ -290,4 +342,41 @@ pub async fn create_generic_table<T: Authorizer>(
         random_request_metadata(),
     )
     .await
+}
+
+/// An S3 access-key credential with placeholder values.
+#[must_use]
+pub fn s3_test_credential() -> StorageCredential {
+    serde_json::from_value(json!({
+        "type": "s3",
+        "credential-type": "access-key",
+        "access-key-id": "placeholder-access-key",
+        "secret-access-key": "placeholder-secret-key"
+    }))
+    .unwrap()
+}
+
+/// Store [`s3_test_credential`] and return its secret id.
+pub async fn create_s3_test_secret<S: SecretStore>(secrets: &S) -> SecretId {
+    secrets
+        .create_storage_secret(s3_test_credential())
+        .await
+        .unwrap()
+}
+
+/// The warehouse as stored, read past the cache.
+pub async fn stored_warehouse(
+    catalog: CatalogState,
+    warehouse_id: WarehouseId,
+    status_filter: &[WarehouseStatus],
+) -> ArcResolvedWarehouse {
+    PostgresBackend::get_warehouse_by_id_cache_aware(
+        warehouse_id,
+        status_filter,
+        CachePolicy::Skip,
+        catalog,
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }

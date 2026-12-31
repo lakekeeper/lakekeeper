@@ -19,6 +19,7 @@ use crate::{
         },
         events::{APIEventContext, context::ResolvedNamespace},
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
+        storage::VendEndpoint,
     },
 };
 
@@ -103,7 +104,11 @@ pub(super) async fn load_generic_table_credentials<
             &request_metadata,
             &gt_info,
         )
-        .await?;
+        .await?
+        .release(
+            VendEndpoint::LoadGenericTableCredentials,
+            &state.v1_state.events,
+        );
 
     let storage_credentials = storage_config
         .storage_credentials(&gt_info.location)

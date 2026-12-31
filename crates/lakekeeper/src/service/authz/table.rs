@@ -24,7 +24,7 @@ use crate::{
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
-            access_check::ActingPrincipal,
+            access_check::{ActingPrincipal, DecisionConsistency},
             answer_for_cancelled_task, answer_for_task,
             hiding_rules::Refusal,
             load_chain::{LoadChainTarget, allowed, decide_load_chain},
@@ -76,14 +76,14 @@ pub(super) fn validate_namespace_hierarchy(
                 parent_version,
                 parent_ns.version()
             );
-            let expected_parent_ns = this_ns.namespace_ident().clone().parent().unwrap();
+            let expected_parent_ns = this_ns.canonical_ident().clone().parent().unwrap();
 
             assert!(
-                &expected_parent_ns == parent_ns.namespace_ident(),
+                &expected_parent_ns == parent_ns.canonical_ident(),
                 "Parent namespace identifier mismatch for namespace ID {}: expected {:?}, found {:?}",
                 this_ns.namespace_id(),
                 expected_parent_ns,
-                parent_ns.namespace_ident()
+                parent_ns.canonical_ident()
             );
 
             this_ns = parent_ns;
@@ -747,34 +747,39 @@ pub trait AuthZTableOps: Authorizer {
 
 impl<T> AuthZTableOps for T where T: Authorizer {}
 
-/// What the caller may do with the storage of `table`, which the request has just created:
-/// decided as a load of the table decides it. `GetMetadata` decides access, and the load's
-/// rule for `ReadData` and `WriteData` decides the credentials.
+/// What the caller may do with a table its request has just created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatedTableAccess {
+    /// The caller may not see the table.
+    Hidden,
+    /// The caller may see the table, with these storage permissions. With `None`, the caller
+    /// gets no storage access.
+    Visible(Option<StoragePermissions>),
+}
+
+/// What the caller may do with `table`, which its request has just created: decided as a load
+/// of the table decides it, in one call that must see what creating the table wrote to the
+/// authorizer, such as the caller's ownership of the table.
 ///
 /// # Errors
-/// "Not found" for the table when the caller may not see it, or the authorizer's error.
-pub(crate) async fn storage_permissions_on_created_table<A: Authorizer>(
+/// The authorizer's error.
+pub(crate) async fn access_to_created_table<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
     table: &TableDecisionScope,
-) -> Result<Option<StoragePermissions>, RequireTableActionError> {
+) -> Result<CreatedTableAccess, IsAllowedActionError> {
+    let principal = ActingPrincipal::caller().with_consistency(DecisionConsistency::ReadYourWrites);
     let actions = <TableKind as LoadChainTarget<A, TableInfo>>::actions();
     let decisions = are_allowed_actions_on_scope::<TableKind, A, TableInfo, _>(
-        authorizer,
-        metadata,
-        table,
-        &ActingPrincipal::caller(),
-        &actions,
+        authorizer, metadata, table, &principal, &actions,
     )
     .await?;
     let decided: Vec<_> = actions.into_iter().zip(decisions).collect();
     if !allowed(&decided, &CatalogTableAction::GetMetadata.into()) {
-        let warehouse_id = table.warehouse().warehouse_id;
-        let table_ident = table.tabular().tabular_ident.clone();
-        return Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table_ident).into());
+        return Ok(CreatedTableAccess::Hidden);
     }
-    Ok(<TableKind as LoadChainTarget<A, TableInfo>>::output(
-        &decided,
+    Ok(CreatedTableAccess::Visible(
+        <TableKind as LoadChainTarget<A, TableInfo>>::output(&decided),
     ))
 }
 
