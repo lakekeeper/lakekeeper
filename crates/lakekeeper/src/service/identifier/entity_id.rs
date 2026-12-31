@@ -170,6 +170,10 @@ define_id_type!(RoleId);
 define_id_type!(GenericTableId);
 define_id_type!(TagDefinitionId);
 define_id_type!(TagId);
+define_id_type!(ConnectionId);
+define_id_type!(ConnectionDatabaseSchemaId);
+define_id_type!(ConnectionRelationId);
+define_id_type!(ConnectionColumnId);
 // Derived from a task schedule's project, warehouse, queue and key, so it stays the same when the
 // schedule is deleted and created again.
 define_id_type!(TaskScheduleId);

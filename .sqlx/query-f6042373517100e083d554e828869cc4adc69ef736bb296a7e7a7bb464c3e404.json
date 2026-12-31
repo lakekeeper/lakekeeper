@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT s.database_schema_id, s.name, p.oid, s.comment, s.missing_since\n        FROM connection_database_schema s\n        JOIN connection_postgres_schema p ON p.database_schema_id = s.database_schema_id\n        WHERE s.connection_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "database_schema_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "connection_database_schema",
+            "name": "database_schema_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connection_database_schema",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "oid",
+        "type_info": "Oid",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_schema",
+            "name": "oid"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connection_database_schema",
+            "name": "comment"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "missing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection_database_schema",
+            "name": "missing_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "f6042373517100e083d554e828869cc4adc69ef736bb296a7e7a7bb464c3e404"
+}
