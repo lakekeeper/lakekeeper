@@ -17658,8 +17658,8 @@ components:
     TableHealthEqualityDeletesEvidence:
       type: object
       description: |-
-        Evidence of an `equality-deletes` finding. It covers the equality-delete files of the current
-        snapshot.
+        Evidence of an `equality-deletes` finding. It covers all equality-delete files of the current
+        snapshot, also those that apply to no data file anymore.
       required:
         - count
         - bytes
@@ -17679,6 +17679,17 @@ components:
             - 'null'
           format: int64
           description: Total number of records in these files. `null` if a file has no valid record count.
+    TableHealthEqualityDeletesThresholds:
+      type: object
+      description: Thresholds of an `equality-deletes` finding
+      required:
+        - min-delete-files
+      properties:
+        min-delete-files:
+          type: integer
+          format: int32
+          description: There is a finding if at least this many equality-delete files apply to one data file
+          minimum: 0
     TableHealthEvaluationVersionCount:
       type: object
       required:
@@ -17714,8 +17725,8 @@ components:
         Evidence of a `files-to-compact` finding. It covers the data files that a compaction would
         rewrite because of their size.
       required:
-        - groups
-        - files
+        - partitions
+        - count
         - bytes
         - examples
       properties:
@@ -17723,17 +17734,17 @@ components:
           type: integer
           format: int64
           description: Total size of these data files, in bytes
+        count:
+          type: integer
+          format: int64
+          description: Number of these data files
+          minimum: 0
         examples:
           type: array
           items:
             $ref: '#/components/schemas/TableHealthPartitionToCompact'
           description: Up to 5 of these partitions, sorted by `bytes`, largest first
-        files:
-          type: integer
-          format: int64
-          description: Number of these data files
-          minimum: 0
-        groups:
+        partitions:
           type: integer
           description: Number of partitions with such data files. An unpartitioned table counts as one partition.
           minimum: 0
@@ -17867,11 +17878,13 @@ components:
     TableHealthFindingDetailsEqualityDeletes:
       type: object
       description: |-
-        The `kind` and `evidence` of a `TableHealthFinding` of kind `equality-deletes`. The current
-        snapshot has equality-delete files. Readers must apply them to older data files, which makes
-        reads slower.
+        The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+        `equality-deletes`. At least one data file of the current snapshot has several
+        equality-delete files that apply to it. A reader must apply all of them when it reads the
+        data file, which makes reads slower.
       required:
         - evidence
+        - thresholds
         - kind
       properties:
         evidence:
@@ -17880,6 +17893,8 @@ components:
           type: string
           enum:
             - equality-deletes
+        thresholds:
+          $ref: '#/components/schemas/TableHealthEqualityDeletesThresholds'
     TableHealthFindingDetailsFilesToCompact:
       type: object
       description: |-
@@ -18151,14 +18166,14 @@ components:
         The data files of one partition that a compaction would rewrite because of their size. The
         partition value is not included.
       required:
-        - files
+        - count
         - bytes
       properties:
         bytes:
           type: integer
           format: int64
           description: Total size of these data files, in bytes
-        files:
+        count:
           type: integer
           format: int64
           description: Number of these data files
@@ -18198,12 +18213,15 @@ components:
           type: string
           description: |-
             What `value` counts. Later versions can add others.
-            - `excess-data-files`: data files that a compaction of the small data files would save
+            - `excess-data-files`: how many fewer data files the table would have, at most, after a
+              compaction of its small data files. Data files that are too large are not counted.
             - `small-data-files`: data files to repartition that are below `min-file-size-bytes`
-            - `excess-manifests`: manifests that a rewrite of the small manifests would save
-            - `max-equality-delete-files-per-partition`: equality-delete files that apply to the
-              partition with the most of them
-            - `snapshots-past-retention`: snapshots that snapshot expiry would remove
+            - `excess-manifests`: how many fewer manifests the table would have, at most, after a rewrite
+              of its small manifests
+            - `max-equality-delete-files-per-data-file`: equality-delete files that apply to the data
+              file with the most of them
+            - `snapshots-past-retention`: snapshots that snapshot expiry would remove. Branches and tags
+              that it would remove are not counted.
         value:
           type: integer
           format: int64
@@ -18288,7 +18306,8 @@ components:
           format: int64
           description: |-
             Maximum age of a branch or tag, in milliseconds. Its age is the age of the snapshot it
-            points to. Older branches and tags can expire, except the branch `main`.
+            points to. Older branches and tags can expire, except the branch `main`. The largest
+            64-bit integer means that they do not expire by age.
         max-snapshot-age-ms:
           type: integer
           format: int64

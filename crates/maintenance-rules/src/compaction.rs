@@ -299,4 +299,31 @@ mod tests {
         assert!(!adds(Operation::Append, &[]));
         assert!(!adds(Operation::Replace, &[("added-delete-files", "1")]));
     }
+
+    #[test]
+    fn since_last_rewrite_stops_before_the_newest_rewrite() {
+        let rewrite = (Operation::Replace, [("deleted-data-files", "2")]);
+        let append = (Operation::Append, [("added-data-files", "1")]);
+        let mut builder = metadata(false, false).into_builder(None);
+        for (id, (operation, summary)) in
+            (1..).zip([&append, &rewrite, &append, &rewrite, &append, &append])
+        {
+            let snapshot = Snapshot::builder()
+                .with_snapshot_id(id)
+                .with_parent_snapshot_id((id > 1).then(|| id - 1))
+                .with_sequence_number(id)
+                .with_timestamp_ms(i64::MAX / 2 + id)
+                .with_manifest_list(String::new())
+                .with_summary(snapshot(operation.clone(), summary).summary().clone())
+                .build();
+            builder = builder.set_branch_snapshot(snapshot, "main").unwrap();
+        }
+        let metadata = builder.build().unwrap().metadata;
+
+        let ids: Vec<_> = since_last_rewrite(&metadata)
+            .map(|snapshot| snapshot.snapshot_id())
+            .collect();
+
+        assert_eq!(ids, [6, 5]);
+    }
 }

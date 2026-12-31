@@ -43,10 +43,14 @@ pub enum FindingDetails {
         evidence: SnapshotsPastRetentionEvidence,
         thresholds: SnapshotsPastRetentionThresholds,
     },
-    /// The `kind` and `evidence` of a `TableHealthFinding` of kind `equality-deletes`. The current
-    /// snapshot has equality-delete files. Readers must apply them to older data files, which makes
-    /// reads slower.
-    EqualityDeletes { evidence: EqualityDeletesEvidence },
+    /// The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
+    /// `equality-deletes`. At least one data file of the current snapshot has several
+    /// equality-delete files that apply to it. A reader must apply all of them when it reads the
+    /// data file, which makes reads slower.
+    EqualityDeletes {
+        evidence: EqualityDeletesEvidence,
+        thresholds: EqualityDeletesThresholds,
+    },
     /// The `kind`, `evidence` and `thresholds` of a `TableHealthFinding` of kind
     /// `files-to-repartition`. The table is partitioned and has data files that are too small or
     /// too large and were written with another partition spec than the current one. A compaction
@@ -237,15 +241,16 @@ pub struct SnapshotsPastRetentionThresholds {
     /// Maximum age of a snapshot, in milliseconds. Older snapshots can expire.
     pub max_snapshot_age_ms: i64,
     /// Maximum age of a branch or tag, in milliseconds. Its age is the age of the snapshot it
-    /// points to. Older branches and tags can expire, except the branch `main`.
+    /// points to. Older branches and tags can expire, except the branch `main`. The largest
+    /// 64-bit integer means that they do not expire by age.
     pub max_ref_age_ms: i64,
     /// Minimum number of snapshots that each branch keeps, even if they are older than the maximum
     /// age
     pub min_snapshots_to_keep: i32,
 }
 
-/// Evidence of an `equality-deletes` finding. It covers the equality-delete files of the current
-/// snapshot.
+/// Evidence of an `equality-deletes` finding. It covers all equality-delete files of the current
+/// snapshot, also those that apply to no data file anymore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "open-api", schema(as = TableHealthEqualityDeletesEvidence))]
@@ -257,6 +262,16 @@ pub struct EqualityDeletesEvidence {
     pub records: Option<i64>,
     /// Total size of these files, in bytes
     pub bytes: i64,
+}
+
+/// Thresholds of an `equality-deletes` finding
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "open-api", schema(as = TableHealthEqualityDeletesThresholds))]
+#[serde(rename_all = "kebab-case")]
+pub struct EqualityDeletesThresholds {
+    /// There is a finding if at least this many equality-delete files apply to one data file
+    pub min_delete_files: u32,
 }
 
 /// Evidence of a `files-to-repartition` finding. It covers the data files that a compaction would
@@ -302,9 +317,9 @@ pub struct FilesToRepartitionThresholds {
 #[serde(rename_all = "kebab-case")]
 pub struct FilesToCompactEvidence {
     /// Number of partitions with such data files. An unpartitioned table counts as one partition.
-    pub groups: usize,
+    pub partitions: usize,
     /// Number of these data files
-    pub files: u64,
+    pub count: u64,
     /// Total size of these data files, in bytes
     pub bytes: i64,
     /// Up to 5 of these partitions, sorted by `bytes`, largest first
@@ -319,7 +334,7 @@ pub struct FilesToCompactEvidence {
 #[serde(rename_all = "kebab-case")]
 pub struct PartitionToCompact {
     /// Number of these data files
-    pub files: u64,
+    pub count: u64,
     /// Total size of these data files, in bytes
     pub bytes: i64,
 }

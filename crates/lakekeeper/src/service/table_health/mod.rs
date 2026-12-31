@@ -23,7 +23,7 @@ use crate::{
 
 /// Version of the evaluation code. Stored with every result and in the task's execution details.
 ///
-/// Raise it by hand in a change that moves a stored value:
+/// Raise it by hand, at most once per release, if a stored value differs from the last release:
 /// - a size is computed differently, bug fixes included;
 /// - a finding kind is added or removed;
 /// - a finding's rule, threshold, severity or evidence shape changes;
@@ -32,7 +32,7 @@ use crate::{
 /// Don't raise it for performance, refactoring, logging or values computed at read time. After a
 /// raise, a table is evaluated again after its next commit or in an evaluation of its warehouse.
 /// It is a plain number so that servers of the same release agree on it.
-pub const EVALUATION_VERSION: i32 = 2;
+pub const EVALUATION_VERSION: i32 = 1;
 
 /// Table property that turns health on or off for one table, whatever the warehouse switch says.
 pub const PROPERTY_HEALTH_ENABLED: &str = "lakekeeper.health.enabled";
@@ -86,24 +86,24 @@ pub enum Severity {
 }
 
 /// What a [`SeverityBasis`] counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SeverityMetric {
-    /// How many fewer files the small data files would be after a compaction.
+    /// How many fewer files the small data files would be after a compaction, over all partitions.
     ExcessDataFiles,
     /// Data files below the min file size.
     SmallDataFiles,
     /// How many fewer manifests the small ones would be after a rewrite.
     ExcessManifests,
-    /// Equality-delete files that apply to the partition with the most of them.
-    MaxEqualityDeleteFilesPerPartition,
+    /// Equality-delete files that apply to the data file with the most of them.
+    MaxEqualityDeleteFilesPerDataFile,
     /// Snapshots that snapshot expiry would remove.
     SnapshotsPastRetention,
 }
 
 /// The number that decides the severity of a finding, and from which number on the finding is a
 /// `warning` or `critical`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SeverityBasis {
     pub metric: SeverityMetric,

@@ -179,12 +179,15 @@ pub struct ListTableHealthResponse {
 #[serde(rename_all = "kebab-case")]
 pub struct TableHealthSeverityBasis {
     /// What `value` counts. Later versions can add others.
-    /// - `excess-data-files`: data files that a compaction of the small data files would save
+    /// - `excess-data-files`: how many fewer data files the table would have, at most, after a
+    ///   compaction of its small data files. Data files that are too large are not counted.
     /// - `small-data-files`: data files to repartition that are below `min-file-size-bytes`
-    /// - `excess-manifests`: manifests that a rewrite of the small manifests would save
-    /// - `max-equality-delete-files-per-partition`: equality-delete files that apply to the
-    ///   partition with the most of them
-    /// - `snapshots-past-retention`: snapshots that snapshot expiry would remove
+    /// - `excess-manifests`: how many fewer manifests the table would have, at most, after a rewrite
+    ///   of its small manifests
+    /// - `max-equality-delete-files-per-data-file`: equality-delete files that apply to the data
+    ///   file with the most of them
+    /// - `snapshots-past-retention`: snapshots that snapshot expiry would remove. Branches and tags
+    ///   that it would remove are not counted.
     pub metric: String,
     /// The number that is compared with `warning` and `critical`
     pub value: i64,
@@ -500,8 +503,8 @@ where
         let catalog = context.v1_state.catalog;
 
         // ------------------- Business Logic -------------------
-        // The task is read first: a result is stored together with the outcome of its task, so a
-        // response with the outcome also has the result.
+        // The task is read first. A run stores its result in the transaction that ends its task, so
+        // the result read afterwards is at least as new as the task.
         let task = if can_see_tasks {
             let filter = TaskFilter::WarehouseId {
                 warehouse_id,

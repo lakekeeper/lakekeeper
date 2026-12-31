@@ -82,6 +82,9 @@ pub struct ManifestEntryStats<'a> {
     pub alive: bool,
     /// `None` if missing or not a status the spec defines.
     pub status: Option<ManifestStatus>,
+    /// The data sequence number in the entry. `None` also if the entry inherits it, see
+    /// [`Self::data_sequence_number`].
+    pub written_sequence_number: Option<i64>,
     /// Data when the entry does not say.
     pub content: DataContentType,
     pub file_path: &'a str,
@@ -93,9 +96,24 @@ pub struct ManifestEntryStats<'a> {
     pub content_offset: Option<i64>,
     /// The size of a deletion vector in its Puffin file.
     pub content_size_in_bytes: Option<i64>,
-    /// The file's partition value as iceberg-rust reads it, `None` if missing or not a record of
-    /// values a partition transform produces.
+    /// The file's partition value, `None` if missing or not a record of values a partition
+    /// transform produces. An `int` is read as `long` and a `float` as `double`, so that a value
+    /// equals the same one written after its column was promoted.
     pub partition: Option<&'a Struct>,
+}
+
+impl ManifestEntryStats<'_> {
+    /// The data sequence number of the file. An entry without one inherits
+    /// `manifest_sequence_number`, that of its manifest in the manifest list, if the entry is added
+    /// or the manifest is from format version 1, whose sequence number is 0 or missing. `None` if
+    /// the entry has none and must not inherit.
+    #[must_use]
+    pub fn data_sequence_number(&self, manifest_sequence_number: Option<i64>) -> Option<i64> {
+        let inherited = manifest_sequence_number.unwrap_or(0);
+        self.written_sequence_number.or_else(|| {
+            (inherited == 0 || self.status == Some(ManifestStatus::Added)).then_some(inherited)
+        })
+    }
 }
 
 impl<'a> From<ManifestEntryStats<'a>> for ManifestEntryPaths<'a> {
@@ -158,8 +176,8 @@ pub fn visit_manifest(
     visit_manifest_stats(bytes, path, |entry| visit(entry.into()))
 }
 
-/// [`visit_manifest`] with the status, size, record count, deletion-vector range and partition
-/// value of each entry's file. A missing size or count is `None`, not an error.
+/// [`visit_manifest`] with the status, sequence number, size, record count, deletion-vector range
+/// and partition value of each entry's file. A missing size or count is `None`, not an error.
 ///
 /// # Errors
 /// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
@@ -181,6 +199,7 @@ pub fn visit_manifest_stats(
             // A missing or unknown status keeps the file alive.
             alive: entry.status != Some(ManifestStatus::Deleted),
             status: entry.status,
+            written_sequence_number: entry.sequence_number.as_deref().and_then(integer),
             content: entry.content.unwrap_or(DataContentType::Data),
             file_path: entry.file_path,
             file_size_in_bytes: entry.file_size_in_bytes.as_deref().and_then(integer),
@@ -237,8 +256,7 @@ impl From<ListEntry<'_>> for ManifestListEntryFull {
     }
 }
 
-/// A partition value as iceberg-rust reads it from `value`; `None` unless a record of values a
-/// partition transform produces.
+/// The partition value in `value`, see [`ManifestEntryStats::partition`].
 fn partition(value: Value) -> Option<Struct> {
     let Value::Record(fields) = value else {
         return None;
@@ -258,14 +276,14 @@ fn partition_field(value: Value) -> Result<Option<Literal>, Value> {
         Value::Null => return Ok(None),
         Value::Union(_, inner) => return partition_field(*inner),
         Value::Boolean(v) => PrimitiveLiteral::Boolean(v),
-        Value::Int(v) | Value::Date(v) => PrimitiveLiteral::Int(v),
+        Value::Int(v) | Value::Date(v) => PrimitiveLiteral::Long(v.into()),
         Value::Long(v)
         | Value::TimeMicros(v)
         | Value::TimestampMicros(v)
         | Value::TimestampNanos(v)
         | Value::LocalTimestampMicros(v)
         | Value::LocalTimestampNanos(v) => PrimitiveLiteral::Long(v),
-        Value::Float(v) => PrimitiveLiteral::Float(v.into()),
+        Value::Float(v) => PrimitiveLiteral::Double(f64::from(v).into()),
         Value::Double(v) => PrimitiveLiteral::Double(v.into()),
         Value::String(v) => PrimitiveLiteral::String(v),
         Value::Bytes(v) | Value::Fixed(_, v) => PrimitiveLiteral::Binary(v),

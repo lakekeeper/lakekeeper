@@ -707,7 +707,8 @@ mod tests {
             table_health::{
                 Evaluation, EvaluationOutcome, FailureReason, Finding, FindingDetails, NextRun,
                 Severity, SeverityBasis, SeverityMetric, Sizes, TableHealthWrite,
-                TableHealthWriteOutcome, finding_details::EqualityDeletesEvidence,
+                TableHealthWriteOutcome,
+                finding_details::{EqualityDeletesEvidence, EqualityDeletesThresholds},
             },
         },
     };
@@ -1125,10 +1126,13 @@ mod tests {
                         records: Some(1500),
                         bytes: 20,
                     },
+                    thresholds: EqualityDeletesThresholds {
+                        min_delete_files: 3,
+                    },
                 },
                 severity: Severity::Warning,
                 severity_basis: Some(SeverityBasis {
-                    metric: SeverityMetric::MaxEqualityDeleteFilesPerPartition,
+                    metric: SeverityMetric::MaxEqualityDeleteFilesPerDataFile,
                     value: 120,
                     warning: 100,
                     critical: 1_000,
@@ -1212,12 +1216,13 @@ mod tests {
                         "kind": "equality-deletes",
                         "severity": "warning",
                         "severity-basis": {
-                            "metric": "max-equality-delete-files-per-partition",
+                            "metric": "max-equality-delete-files-per-data-file",
                             "value": 120,
                             "warning": 100,
                             "critical": 1000
                         },
-                        "evidence": {"count": 150, "records": 1500, "bytes": 20}
+                        "evidence": {"count": 150, "records": 1500, "bytes": 20},
+                        "thresholds": {"min-delete-files": 3}
                     }],
                     "metadata-location": "s3://bucket/t/metadata/00001.metadata.json",
                     "snapshot-id": 7,
@@ -1662,13 +1667,13 @@ mod tests {
                     kind: "equality-deletes".to_string(),
                     severity: TableHealthFindingSeverity::Warning,
                     severity_basis: Some(TableHealthSeverityBasis {
-                        metric: "max-equality-delete-files-per-partition".to_string(),
+                        metric: "max-equality-delete-files-per-data-file".to_string(),
                         value: 120,
                         warning: 100,
                         critical: 1_000,
                     }),
                     evidence: json_object(json!({"count": 150, "records": 1500, "bytes": 20})),
-                    thresholds: json_object(json!({})),
+                    thresholds: json_object(json!({"min-delete-files": 3})),
                 }],
                 run_duration_ms: Some(4100),
                 metadata_location: Some("s3://bucket/t/metadata/00001.metadata.json".to_string()),
@@ -1811,6 +1816,7 @@ mod tests {
             "findings": [{
                 "kind": "manifest-length-mismatch",
                 "severity": "warning",
+                "severity-basis": null,
                 "evidence": {
                     "count": 1,
                     "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
@@ -1866,19 +1872,24 @@ mod tests {
                 manifests_read: None,
             }
         );
-        // Evaluation version 2.
         let with_severity_basis = json!({
             "failure-reason": null,
             "findings": [{
                 "kind": "equality-deletes",
                 "severity": "critical",
                 "severity-basis": {
-                    "metric": "max-equality-delete-files-per-partition",
+                    "metric": "max-equality-delete-files-per-data-file",
                     "value": 1200,
                     "warning": 100,
                     "critical": 1000,
                 },
                 "evidence": { "count": 1200, "records": 5000, "bytes": 90000 },
+                "thresholds": { "min-delete-files": 3 },
+            }, {
+                "kind": "manifest-length-mismatch",
+                "severity": "warning",
+                "severity-basis": null,
+                "evidence": { "count": 1, "examples": [] },
             }],
             "metadata-location": "s3://b/00003.metadata.json",
             "snapshot-id": 124,
@@ -1889,18 +1900,29 @@ mod tests {
             serde_json::from_value::<StoredResult>(with_severity_basis)
                 .unwrap()
                 .findings,
-            vec![TableHealthFinding {
-                kind: "equality-deletes".to_string(),
-                severity: TableHealthFindingSeverity::Critical,
-                severity_basis: Some(TableHealthSeverityBasis {
-                    metric: "max-equality-delete-files-per-partition".to_string(),
-                    value: 1200,
-                    warning: 100,
-                    critical: 1000,
-                }),
-                evidence: json_object(json!({ "count": 1200, "records": 5000, "bytes": 90000 })),
-                thresholds: json_object(json!({})),
-            }]
+            vec![
+                TableHealthFinding {
+                    kind: "equality-deletes".to_string(),
+                    severity: TableHealthFindingSeverity::Critical,
+                    severity_basis: Some(TableHealthSeverityBasis {
+                        metric: "max-equality-delete-files-per-data-file".to_string(),
+                        value: 1200,
+                        warning: 100,
+                        critical: 1000,
+                    }),
+                    evidence: json_object(
+                        json!({ "count": 1200, "records": 5000, "bytes": 90000 })
+                    ),
+                    thresholds: json_object(json!({ "min-delete-files": 3 })),
+                },
+                TableHealthFinding {
+                    kind: "manifest-length-mismatch".to_string(),
+                    severity: TableHealthFindingSeverity::Warning,
+                    severity_basis: None,
+                    evidence: json_object(json!({ "count": 1, "examples": [] })),
+                    thresholds: json_object(json!({})),
+                }
+            ]
         );
     }
 }
