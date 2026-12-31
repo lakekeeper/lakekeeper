@@ -19,7 +19,7 @@ use lakekeeper::{
         RoleNameAlreadyExists, RoleNotManuallyAssignable, RoleProviderId,
         SYSTEM_ROLE_PROVIDER_NAME, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
         SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, UniqueMembers, UniqueRoles,
-        UserMembershipEntry, UserProviderSyncInfo, authn::UserId,
+        UserMembershipEntry, UserProviderSyncInfo, UserWrite, authn::UserId,
     },
 };
 use sqlx::Acquire as _;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::{
     dbutils::{DBErrorHandler, user_id_from_db},
     pagination::{PaginateToken, V1PaginateToken},
-    user::{DbUserLastUpdatedWith, DbUserType, UserRow, user_rows, user_write},
+    user::{DbUserLastUpdatedWith, DbUserType, UserRow, lock_user_row, user_rows, user_write},
 };
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -376,30 +376,30 @@ pub(crate) async fn sync_role_members_by_ident(
 //     keeps `delete_user` from removing the record until commit; a role delete can
 //     still remove it, which query 2 detects.
 //   SAVEPOINT – `SyncFor::OtherUser` only.
-//   Query 1 – single CTE (PG15-compatible):
-//     1. Upsert the user                          (upserted_user)
-//     2. Bulk upsert desired roles, in source_id order (upserted_roles)
-//     3. DELETE stale assignments                  (removed_assignments)
-//     4. INSERT new assignments ON CONFLICT DO NOTHING (added_assignments)
+//   Query 1a – write the user row, locking or inserting it as needed.
+//   Query 1b – single CTE (PG15-compatible):
+//     1. Bulk upsert desired roles, in source_id order (upserted_roles)
+//     2. DELETE stale assignments                  (removed_assignments)
+//     3. INSERT new assignments ON CONFLICT DO NOTHING (added_assignments)
 //   Query 2 – write the sync record: an upsert for `SyncFor::Caller`; for
 //     `SyncFor::OtherUser` an UPDATE of the existing record, where zero rows means
 //     a role delete expired the record after the record read: the sync returns
-//     `NoSyncRecord`. It runs after query 1, so a sync waiting on a role row holds
-//     no sync record: a role delete expires its members' records in its own
+//     `NoSyncRecord`. It runs after queries 1a and 1b, so a sync waiting on a role row
+//     holds no sync record: a role delete expires its members' records in its own
 //     transaction while holding that row.
 //   RELEASE SAVEPOINT, or ROLLBACK TO SAVEPOINT on an error – `SyncFor::OtherUser`
-//     only. The rollback undoes queries 1 and 2, so `NoSyncRecord` leaves the
+//     only. The rollback undoes queries 1a, 1b and 2, so `NoSyncRecord` leaves the
 //     transaction as the record read left it.
 //   Query 3 – plain SELECT via list_role_assignments_for_user:
-//     Reads the post-sync state (writes from queries 1 and 2 are visible to
+//     Reads the post-sync state (writes from queries 1a, 1b and 2 are visible to
 //     subsequent statements in the same transaction).
 //
 // Lock order, shared by every role-assignment writer: users (by id), then roles,
-// then assignment rows, then sync records. Here: the user (query 0), the roles
-// (query 1's upsert), the assignments (query 1), the sync record (query 2). The
-// savepoint takes no lock, and its rollback releases only locks taken after it. A
-// role delete starts at its role and `delete_user` at its user; both then remove
-// assignments before sync records, each step its own statement.
+// then assignment rows, then sync records. Here: the user (query 0, then query 1a),
+// the roles (query 1b's upsert), the assignments (query 1b), the sync record
+// (query 2). The savepoint takes no lock, and its rollback releases only locks taken
+// after it. A role delete starts at its role and `delete_user` at its user; both then
+// remove assignments before sync records, each step its own statement.
 pub(crate) async fn sync_user_role_assignments_by_provider(
     user: &CatalogUserRoleAssignmentUser<'_>,
     sync_for: SyncFor,
@@ -414,41 +414,11 @@ pub(crate) async fn sync_user_role_assignments_by_provider(
     // application server.
     let synced_at = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
 
-    // The locked row is also what the user lifecycle event reports as the previous row.
-    let before = sqlx::query!(
-        r#"
-        SELECT
-            id,
-            name,
-            email,
-            last_updated_with AS "last_updated_with: DbUserLastUpdatedWith",
-            user_type AS "user_type: DbUserType",
-            created_at,
-            updated_at,
-            deleted_at IS NOT NULL AS "deleted!"
-        FROM users
-        WHERE id = $1
-        FOR NO KEY UPDATE
-        "#,
-        user.user_id.to_string(),
-    )
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(map_user_sync_error)?
-    .map(|r| {
-        (
-            UserRow {
-                id: r.id,
-                name: r.name,
-                email: r.email,
-                last_updated_with: r.last_updated_with,
-                user_type: r.user_type,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            },
-            r.deleted,
-        )
-    });
+    // The locked row is what the provider user write applies to.
+    let user_id = user.user_id.to_string();
+    let before = lock_user_row(&user_id, transaction)
+        .await
+        .map_err(map_user_sync_error)?;
     let user_deleted = before.as_ref().map(|(_, deleted)| *deleted);
 
     if sync_for == SyncFor::OtherUser
@@ -458,9 +428,10 @@ pub(crate) async fn sync_user_role_assignments_by_provider(
         return Err(NoSyncRecord::new().into());
     }
 
-    let written = match sync_for {
+    let (written, user_write) = match sync_for {
         SyncFor::Caller => {
-            write_user_assignments(
+            let user_write = write_provider_user(user, before, transaction).await?;
+            let written = write_user_assignments(
                 user,
                 sync_for,
                 project_id,
@@ -469,21 +440,27 @@ pub(crate) async fn sync_user_role_assignments_by_provider(
                 synced_at,
                 transaction,
             )
-            .await?
+            .await?;
+            (written, user_write)
         }
         // Query 2 can find the record gone after query 1 wrote; rolling back to the
         // savepoint keeps `NoSyncRecord` write-free.
         SyncFor::OtherUser => {
             let mut savepoint = transaction.begin().await.map_err(map_user_sync_error)?;
-            let written = write_user_assignments(
-                user,
-                sync_for,
-                project_id,
-                provider_id,
-                &roles,
-                synced_at,
-                &mut savepoint,
-            )
+            let written = async {
+                let user_write = write_provider_user(user, before, &mut savepoint).await?;
+                let written = write_user_assignments(
+                    user,
+                    sync_for,
+                    project_id,
+                    provider_id,
+                    &roles,
+                    synced_at,
+                    &mut savepoint,
+                )
+                .await?;
+                Ok::<_, SyncUserRoleAssignmentsError>((written, user_write))
+            }
             .await;
             if written.is_ok() {
                 savepoint.commit().await.map_err(map_user_sync_error)?;
@@ -491,23 +468,6 @@ pub(crate) async fn sync_user_role_assignments_by_provider(
                 savepoint.rollback().await.map_err(map_user_sync_error)?;
             }
             written?
-        }
-    };
-
-    let user_write = match written.user_created {
-        None => None,
-        Some(created) => {
-            let id = user.user_id.to_string();
-            let after = user_rows(std::slice::from_ref(&id), transaction)
-                .await
-                .map_err(map_user_sync_error)?
-                .remove(&id)
-                .ok_or_else(|| {
-                    DatabaseIntegrityError::new(format!(
-                        "user `{id}` written by the sync is missing"
-                    ))
-                })?;
-            user_write(created, after, before)?
         }
     };
 
@@ -553,15 +513,131 @@ struct UserAssignmentWrites {
     added_ids: Vec<Uuid>,
     removed_ids: Vec<Uuid>,
     role_ids_by_source: HashMap<String, Uuid>,
-    /// Whether query 1 created the user (`Some(true)`) or changed it (`Some(false)`).
-    user_created: Option<bool>,
     /// The existing roles whose name or description query 1 changed.
     updated_role_ids: Vec<Uuid>,
 }
 
-/// Queries 1 and 2 of the user-centric sync, on `conn`: the caller's transaction,
+/// Writes the provider-synced user on `conn`, starting from the row query 0
+/// locked. A missing row is inserted with `ON CONFLICT DO NOTHING`; when another
+/// transaction commits a row for the same id, the loop locks and applies the
+/// write to that row.
+async fn write_provider_user(
+    user: &CatalogUserRoleAssignmentUser<'_>,
+    mut locked: Option<(UserRow, bool)>,
+    conn: &mut sqlx::PgConnection,
+) -> Result<Option<UserWrite>, SyncUserRoleAssignmentsError> {
+    let id = user.user_id.to_string();
+    let last_updated_with = DbUserLastUpdatedWith::from(user.updated_with);
+    let user_type = user.user_type.map(DbUserType::from);
+
+    loop {
+        match locked.take() {
+            Some((previous, was_deleted)) => {
+                let name_changed = user
+                    .name
+                    .is_some_and(|name| previous.name.as_deref() != Some(name));
+                let email_changed = match user.email {
+                    None => false,
+                    Some(email) => {
+                        let email = if email.is_empty() { None } else { Some(email) };
+                        previous.email.as_deref() != email
+                    }
+                };
+                let type_changed = previous.user_type != user_type.unwrap_or(previous.user_type);
+                if !(name_changed || email_changed || type_changed || was_deleted) {
+                    return Ok(None);
+                }
+
+                let updated = sqlx::query!(
+                    r#"
+                    UPDATE users
+                    SET name = COALESCE($2, users.name),
+                        email = CASE WHEN $3::TEXT IS NULL THEN users.email ELSE NULLIF($3, '') END,
+                        last_updated_with = $4,
+                        user_type = COALESCE($5, users.user_type),
+                        deleted_at = null,
+                        created_at = CASE WHEN users.deleted_at IS NOT NULL THEN statement_timestamp() ELSE users.created_at END
+                    WHERE id = $1
+                    RETURNING
+                        id,
+                        name,
+                        email,
+                        created_at,
+                        updated_at,
+                        last_updated_with AS "last_updated_with: DbUserLastUpdatedWith",
+                        user_type AS "user_type: DbUserType",
+                        deleted_at IS NOT NULL AS "deleted!"
+                    "#,
+                    id.as_str(),
+                    user.name as Option<&str>,
+                    user.email,
+                    last_updated_with as _,
+                    user_type as _,
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_user_sync_error)?;
+                let after = (
+                    UserRow {
+                        id: updated.id,
+                        name: updated.name,
+                        email: updated.email,
+                        last_updated_with: updated.last_updated_with,
+                        user_type: updated.user_type,
+                        created_at: updated.created_at,
+                        updated_at: updated.updated_at,
+                    },
+                    updated.deleted,
+                );
+                return user_write(false, after, Some((previous, was_deleted))).map_err(Into::into);
+            }
+            None => {
+                let inserted = sqlx::query!(
+                    r#"
+                    INSERT INTO users (id, name, email, last_updated_with, user_type)
+                    VALUES ($1, $2, NULLIF($3, ''), $4, COALESCE($5, 'human'::user_type))
+                    ON CONFLICT (id) DO NOTHING
+                    RETURNING
+                        id,
+                        name,
+                        email,
+                        created_at,
+                        updated_at,
+                        last_updated_with AS "last_updated_with: DbUserLastUpdatedWith",
+                        user_type AS "user_type: DbUserType",
+                        deleted_at IS NOT NULL AS "deleted!"
+                    "#,
+                    id.as_str(),
+                    user.name as Option<&str>,
+                    user.email,
+                    last_updated_with as _,
+                    user_type as _,
+                )
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_user_sync_error)?;
+                if let Some(inserted) = inserted {
+                    let after = UserRow {
+                        id: inserted.id,
+                        name: inserted.name,
+                        email: inserted.email,
+                        last_updated_with: inserted.last_updated_with,
+                        user_type: inserted.user_type,
+                        created_at: inserted.created_at,
+                        updated_at: inserted.updated_at,
+                    };
+                    return user_write(true, (after, false), None).map_err(Into::into);
+                }
+                locked = lock_user_row(&id, conn)
+                    .await
+                    .map_err(map_user_sync_error)?;
+            }
+        }
+    }
+}
+
+/// Queries 1b and 2 of the user-centric sync, on `conn`: the caller's transaction,
 /// or a savepoint in it.
-#[allow(clippy::too_many_lines)] // query 1 is one CTE
 async fn write_user_assignments(
     user: &CatalogUserRoleAssignmentUser<'_>,
     sync_for: SyncFor,
@@ -578,25 +654,9 @@ async fn write_user_assignments(
     let row = sqlx::query!(
         r#"
         WITH
-        upserted_user AS (
-            INSERT INTO users (id, name, email, last_updated_with, user_type)
-            VALUES ($1, $2, NULLIF($3, ''), $4, COALESCE($5, 'human'::user_type))
-            ON CONFLICT (id) DO UPDATE SET
-                name              = COALESCE($2, users.name),
-                email             = CASE WHEN $3 IS NULL THEN users.email ELSE NULLIF($3, '') END,
-                last_updated_with = EXCLUDED.last_updated_with,
-                user_type         = COALESCE($5, users.user_type),
-                deleted_at        = null
-            WHERE users.name IS DISTINCT FROM COALESCE($2, users.name)
-               OR users.email IS DISTINCT FROM
-                  CASE WHEN $3 IS NULL THEN users.email ELSE NULLIF($3, '') END
-               OR users.user_type IS DISTINCT FROM COALESCE($5, users.user_type)
-               OR users.deleted_at IS NOT NULL
-            RETURNING (xmax = 0) AS created
-        ),
         role_input AS (
             SELECT u.name, u.description, u.source_id
-            FROM UNNEST($8::TEXT[], $9::TEXT[], $10::TEXT[]) AS u(name, description, source_id)
+            FROM UNNEST($4::TEXT[], $5::TEXT[], $6::TEXT[]) AS u(name, description, source_id)
         ),
         -- Resolve each role's final values ONCE via a join against existing rows
         -- (O(n)), so the upsert uses plain EXCLUDED.* instead of per-row correlated
@@ -605,16 +665,16 @@ async fn write_user_assignments(
         -- name to "<source_id> in Provider <provider_id>".
         merged_roles AS (
             SELECT ri.source_id,
-                   COALESCE(ri.name, ex.name, ri.source_id || ' in Provider ' || $6)        AS name,
+                   COALESCE(ri.name, ex.name, ri.source_id || ' in Provider ' || $2)        AS name,
                    CASE WHEN ri.description IS NULL THEN ex.description
                         ELSE NULLIF(ri.description, '') END                                  AS description
             FROM role_input ri
             LEFT JOIN "role" ex
-              ON ex.source_id = ri.source_id AND ex.provider_id = $6 AND ex.project_id = $7
+              ON ex.source_id = ri.source_id AND ex.provider_id = $2 AND ex.project_id = $3
         ),
         upserted_roles AS (
             INSERT INTO "role" (id, name, description, source_id, provider_id, project_id)
-            SELECT gen_random_uuid(), name, description, source_id, $6, $7
+            SELECT gen_random_uuid(), name, description, source_id, $2, $3
             FROM merged_roles
             ORDER BY source_id
             ON CONFLICT ON CONSTRAINT unique_role_provider_source_in_project DO UPDATE SET
@@ -637,7 +697,7 @@ async fn write_user_assignments(
             SELECT r.id, r.source_id
             FROM "role" r
             JOIN role_input ri ON r.source_id = ri.source_id
-              AND r.provider_id = $6 AND r.project_id = $7
+              AND r.provider_id = $2 AND r.project_id = $3
             WHERE NOT EXISTS (
                 SELECT 1 FROM upserted_roles ur WHERE ur.id = r.id
             )
@@ -646,7 +706,7 @@ async fn write_user_assignments(
             DELETE FROM role_assignment
             WHERE user_id = $1
               AND role_id IN (
-                  SELECT id FROM "role" WHERE provider_id = $6 AND project_id = $7
+                  SELECT id FROM "role" WHERE provider_id = $2 AND project_id = $3
               )
               AND role_id NOT IN (SELECT id FROM role_ids)
             RETURNING role_id
@@ -662,14 +722,9 @@ async fn write_user_assignments(
             (SELECT COALESCE(array_agg(role_id), ARRAY[]::UUID[]) FROM removed_assignments) AS "removed_ids!: Vec<Uuid>",
             (SELECT COALESCE(array_agg(id ORDER BY source_id), ARRAY[]::UUID[]) FROM role_ids)          AS "role_ids!: Vec<Uuid>",
             (SELECT COALESCE(array_agg(source_id ORDER BY source_id), ARRAY[]::TEXT[]) FROM role_ids)   AS "role_source_ids!: Vec<String>",
-            (SELECT created FROM upserted_user)                                                         AS "user_created?: bool",
             (SELECT COALESCE(array_agg(id) FILTER (WHERE updated), ARRAY[]::UUID[]) FROM upserted_roles) AS "updated_role_ids!: Vec<Uuid>"
         "#,
         user.user_id.to_string(),
-        user.name as Option<&str>,
-        user.email,
-        DbUserLastUpdatedWith::from(user.updated_with.clone()) as _,
-        user.user_type.map(DbUserType::from) as Option<DbUserType>,
         provider_id.as_str(),
         &**project_id,
         &role_names as &[Option<&str>],
@@ -699,7 +754,6 @@ async fn write_user_assignments(
         added_ids: row.added_ids,
         removed_ids: row.removed_ids,
         role_ids_by_source,
-        user_created: row.user_created,
         updated_role_ids: row.updated_role_ids,
     })
 }
@@ -2483,7 +2537,7 @@ mod tests {
             CatalogRoleAssignmentOps, CatalogRoleForAssignment, CatalogRoleMember, CatalogRoleOps,
             CatalogStore, CatalogUserRoleAssignmentUser, RoleId, RoleIdent, RoleProviderId,
             RoleSourceId, SyncRoleMembersError, SyncUserRoleAssignmentsError, Transaction,
-            UniqueMembers, UniqueRoles, UserUpsertMode, WriteTransaction,
+            UniqueMembers, UniqueRoles, UserUpsertMode, UserWrite, WriteTransaction,
             authn::{ArcUserId, UserId},
             authz::UserOrRoleId,
         },
@@ -7977,6 +8031,15 @@ mod tests {
         let mut t = PostgresTransaction::begin_write(state.clone())
             .await
             .unwrap();
+        let old_created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "UPDATE users SET created_at = clock_timestamp() WHERE id = $1 RETURNING created_at",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
         let result = sync_user_role_assignments_by_provider(
             &user,
             SyncFor::Caller,
@@ -7989,6 +8052,17 @@ mod tests {
         .unwrap();
         t.commit().await.unwrap();
 
+        assert!(matches!(result.user_write, Some(UserWrite::Created(_))));
+        let restored_created_at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
+                .bind(user_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            restored_created_at > old_created_at,
+            "restoring the user resets created_at: {restored_created_at}"
+        );
         assert_eq!(result.added, vec![result.requested_roles[0].role_id]);
         assert_eq!(
             user_row(&pool, &user_id).await,
@@ -8000,6 +8074,63 @@ mod tests {
         assert_eq!(list.roles.len(), 1);
         assert_eq!(list.provider_sync_times.len(), 1);
         assert_eq!(list.provider_sync_times[0].synced_at, result.synced_at);
+    }
+
+    /// A caller sync that revives a row another transaction created and deleted
+    /// after the initial lock read reports a creation.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn caller_sync_revives_a_concurrently_deleted_user_as_a_creation(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = make_project(&state).await;
+        let provider = RoleProviderId::new_unchecked("ldap");
+        let ident = Arc::new(RoleIdent::new_unchecked("ldap", "group-1"));
+        let user_id = Arc::new(UserId::new_unchecked("oidc", "test-user-raced"));
+
+        let mut competitor = state.read_write.write_pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, name, email, last_updated_with, user_type) \
+             VALUES ($1, 'Old', NULL, 'role-provider', 'human')",
+        )
+        .bind(user_id.to_string())
+        .execute(&mut *competitor)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE users SET deleted_at = now(), name = 'Deleted User' WHERE id = $1")
+            .bind(user_id.to_string())
+            .execute(&mut *competitor)
+            .await
+            .unwrap();
+
+        let state_clone = state.clone();
+        let project_clone = project_id.clone();
+        let provider_clone = provider.clone();
+        let ident_clone = Arc::clone(&ident);
+        let user_id_clone = Arc::clone(&user_id);
+        let sync = tokio::spawn(async move {
+            let user = make_user(&user_id_clone, "Restored");
+            let mut t = PostgresTransaction::begin_write(state_clone).await.unwrap();
+            let result = sync_user_role_assignments_by_provider(
+                &user,
+                SyncFor::Caller,
+                &project_clone,
+                &provider_clone,
+                ur(&[make_role(&ident_clone, "Group 1")]),
+                t.transaction(),
+            )
+            .await
+            .unwrap();
+            t.commit().await.unwrap();
+            result
+        });
+        wait_for_lock_waiter(&pool).await;
+        competitor.commit().await.unwrap();
+
+        let result = sync.await.unwrap();
+        assert!(matches!(result.user_write, Some(UserWrite::Created(_))));
+        assert_eq!(
+            user_row(&pool, &user_id).await,
+            (Some("Restored".to_string()), false)
+        );
     }
 
     /// A role member sync leaves a deleted member deleted and unassigned, and
