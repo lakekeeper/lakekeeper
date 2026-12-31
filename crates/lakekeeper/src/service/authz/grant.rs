@@ -28,17 +28,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
-    AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
-    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
-    CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError,
-    RefusalAnsweredAsNotFound, SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable, AuthorizationDecision,
+    Authorizer, AuthzWarehouseOps, CatalogNamespaceAction, CatalogWarehouseAction,
+    IsAllowedActionError, RefusalAnsweredAsNotFound, SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    access_check::{
+        ActingPrincipal, ask_with_inspections, needs_right_to_inspect, treat_own_user_as_caller,
+    },
     namespace::are_allowed_actions_on_namespaces,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
     service::{
-        ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
-        TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
+        ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, ServerId,
+        TableId, TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId,
+        WarehouseId,
         authn::Actor,
         events::{
             EventDispatcher, GrantsChangedEvent,
@@ -275,6 +278,32 @@ pub enum GrantTarget<'a> {
 }
 
 impl GrantTarget<'_> {
+    /// The target as a refusal names it, by kind and id.
+    fn name(&self, server_id: ServerId) -> String {
+        match self.resource() {
+            GrantResource::Server => format!("server:{server_id}"),
+            GrantResource::Project(project_id) => format!("project:{project_id}"),
+            GrantResource::Warehouse(warehouse_id) => format!("warehouse:{warehouse_id}"),
+            GrantResource::Namespace {
+                warehouse_id: _,
+                namespace_id,
+            } => format!("namespace:{namespace_id}"),
+            GrantResource::Table {
+                warehouse_id,
+                table_id,
+            } => format!("table:{warehouse_id}/{table_id}"),
+            GrantResource::View {
+                warehouse_id,
+                view_id,
+            } => format!("view:{warehouse_id}/{view_id}"),
+            GrantResource::GenericTable {
+                warehouse_id,
+                generic_table_id,
+            } => format!("generic_table:{warehouse_id}/{generic_table_id}"),
+            GrantResource::Tag(tag_definition_id) => format!("tag:{tag_definition_id}"),
+        }
+    }
+
     /// The tags its round read; none for a target outside every warehouse.
     fn tags(&self) -> &TagsOfRequestedObjects {
         static NO_TAGS: LazyLock<TagsOfRequestedObjects> =
@@ -1073,9 +1102,9 @@ pub trait AuthZGrantOps: Authorizer {
     /// Returns exactly one decision per check, in order. A missing target, or one the
     /// request may not reach, answers "not found" before the authorizer is asked.
     ///
-    /// The authorizer gates `for_user`: [`Authorizer::are_allowed_grants_impl`] returns
-    /// `CannotInspectPermissions` when the actor may not inspect that principal's
-    /// permissions. Nothing here or in the callers checks it.
+    /// An answer about another principal than the actor needs the right to inspect permissions
+    /// on `target`, also when `checks` is empty. The authorizer decides that right in the same
+    /// call.
     ///
     /// Grant *authority* is resolved here rather than modelled as a `Catalog*Action`
     /// because the privilege is a name from this authorizer's own vocabulary: it cannot
@@ -1088,16 +1117,14 @@ pub trait AuthZGrantOps: Authorizer {
     async fn are_allowed_grants(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         target: RequestedGrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
     ) -> std::result::Result<Vec<AuthorizationDecision>, AuthZError> {
-        let target = target.open()?;
-        // Naming yourself asks the same question as naming nobody, so it must not trip
-        // the read-assignments guard that answering for someone else requires.
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
+        let target = &target.open()?;
+        // Naming yourself asks the same question as naming nobody, so it needs no right to
+        // inspect permissions.
+        let principal = treat_own_user_as_caller(metadata, ActingPrincipal::for_user(for_user));
         // No `bypasses_control_plane_authz` here, unlike every other control-plane
         // check. Granting is permission administration: an instance admin holds a
         // static config credential, and letting it write grants would let a leaked one
@@ -1107,16 +1134,20 @@ pub trait AuthZGrantOps: Authorizer {
         let tags = target.tags();
         require_decision_tags(self, tags, target.tag_targets())
             .map_err(IsAllowedActionError::from)?;
-        let decisions = self
-            .are_allowed_grants_impl(metadata, for_user, &target, checks, tags)
-            .await?;
-        // Callers zip decisions against the checks, and `zip` stops at the shorter side —
-        // a short vector would silently authorize the tail rather than deny it.
-        if decisions.len() != checks.len() {
-            return Err(
-                AuthorizationCountMismatch::new(checks.len(), decisions.len(), "grant").into(),
-            );
-        }
+        let inspected = if needs_right_to_inspect(&principal) {
+            vec![((), target.name(self.server_id()))]
+        } else {
+            Vec::new()
+        };
+        let checks = checks.iter().map(|check| ((), *check)).collect();
+        let decisions = ask_with_inspections("grant", inspected, checks, |questions| {
+            Box::pin(async move {
+                let questions: Vec<_> = questions.into_iter().map(|((), asked)| asked).collect();
+                self.are_allowed_grants_impl(metadata, principal.user(), target, &questions, tags)
+                    .await
+            })
+        })
+        .await?;
         Ok(decisions)
     }
 

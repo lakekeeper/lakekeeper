@@ -16,6 +16,9 @@
 //! goes to the authorizer in the same call, in front of the actions. The bypass of rule 3 does
 //! not apply to it. For the owner of a DEFINER view the right is not asked: the load uses the
 //! owner's rights and does not report them.
+//!
+//! Questions about grants use [`ask_with_inspections`] without the rules above, because no
+//! bypass applies to them.
 
 use std::collections::HashSet;
 
@@ -231,49 +234,75 @@ pub(super) async fn are_allowed_actions_on_objects<'a, O: Copy + Send + 'a, A: S
         name,
         actions,
         |undecided, principal| {
-            let mut inspected_ids = Vec::new();
-            let mut questions = Vec::with_capacity(undecided.len());
-            if principal.user.is_some() && !principal.is_delegated_execution {
+            let mut inspected = Vec::new();
+            if needs_right_to_inspect(&principal) {
                 let mut seen = HashSet::new();
                 for (object, _) in &undecided {
                     let object_id = id(object);
                     if seen.insert(object_id.clone()) {
-                        inspected_ids.push(object_id);
-                        questions.push((*object, AuthorizerQuestion::InspectPermissions));
+                        inspected.push((*object, format!("{name}:{object_id}")));
                     }
                 }
             }
-            questions.extend(
-                undecided
-                    .into_iter()
-                    .map(|(object, action)| (object, AuthorizerQuestion::Action(action))),
-            );
-            let asked = questions.len();
-            let answer = ask_authorizer(questions, principal);
-            Box::pin(async move {
-                let mut inspections = answer.await?;
-                if inspections.len() != asked {
-                    return Err(
-                        AuthorizationCountMismatch::new(asked, inspections.len(), name).into(),
-                    );
-                }
-                let on_actions = inspections.split_off(inspected_ids.len());
-                let refused = inspections.iter().position(|decision| !decision.allowed);
-                if let Some(refused) = refused {
-                    let object = format!("{name}:{}", inspected_ids[refused]);
-                    return Err(CannotInspectPermissions::new(&object).into());
-                }
-                Ok(on_actions)
+            ask_with_inspections(name, inspected, undecided, |questions| {
+                ask_authorizer(questions, principal)
             })
         },
     )
     .await
 }
 
+/// Whether the caller needs the right to inspect permissions for a decision for `principal`.
+/// `principal` is as [`treat_own_user_as_caller`] returns it.
+pub(super) fn needs_right_to_inspect(principal: &ActingPrincipal) -> bool {
+    principal.user.is_some() && !principal.is_delegated_execution
+}
+
+/// Asks the authorizer in one call whether the caller may inspect permissions on each object
+/// of `inspected`, and then each of `actions`. Returns the decisions on `actions`, in order.
+/// `inspected` holds each object with its name for the refusal. `kind` names the questions in
+/// a count mismatch.
+///
+/// # Errors
+/// [`CannotInspectPermissions`] for the first object of `inspected` that is refused, the error
+/// of `ask_authorizer`, or [`AuthorizationCountMismatch`] if it does not return one decision
+/// per question.
+pub(super) fn ask_with_inspections<'a, O, A>(
+    kind: &'static str,
+    inspected: Vec<(O, String)>,
+    actions: Vec<(O, A)>,
+    ask_authorizer: impl FnOnce(Vec<(O, AuthorizerQuestion<A>)>) -> AuthorizerDecisions<'a>,
+) -> AuthorizerDecisions<'a> {
+    let (objects, names): (Vec<O>, Vec<String>) = inspected.into_iter().unzip();
+    let questions: Vec<_> = objects
+        .into_iter()
+        .map(|object| (object, AuthorizerQuestion::InspectPermissions))
+        .chain(
+            actions
+                .into_iter()
+                .map(|(object, action)| (object, AuthorizerQuestion::Action(action))),
+        )
+        .collect();
+    let asked = questions.len();
+    let answer = ask_authorizer(questions);
+    Box::pin(async move {
+        let mut inspections = answer.await?;
+        if inspections.len() != asked {
+            return Err(AuthorizationCountMismatch::new(asked, inspections.len(), kind).into());
+        }
+        let on_actions = inspections.split_off(names.len());
+        let refused = inspections.iter().position(|decision| !decision.allowed);
+        if let Some(refused) = refused {
+            return Err(CannotInspectPermissions::new(&names[refused]).into());
+        }
+        Ok(on_actions)
+    })
+}
+
 /// `principal`, with the caller's own user as the caller. An action for another principal
 /// asks what that principal could do; an action for the caller's own user is an ordinary
 /// action of the caller.
-fn treat_own_user_as_caller(
+pub(super) fn treat_own_user_as_caller(
     metadata: &RequestMetadata,
     principal: ActingPrincipal,
 ) -> ActingPrincipal {

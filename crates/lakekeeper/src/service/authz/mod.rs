@@ -2728,7 +2728,7 @@ pub enum ApiRoleProviders {
 /// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
 /// Lakekeeper asks the authorizer whether the request user may know about the permissions of `for_user`: one
 /// [`AuthorizerQuestion::InspectPermissions`] for each object, in the same call as the actions. If the answer is no, Lakekeeper
-/// refuses the request. For grants the authorizer refuses it, see [`Self::are_allowed_grants_impl`].
+/// refuses the request.
 ///
 /// # Single vs batch checks
 ///
@@ -3154,10 +3154,12 @@ where
         })
     }
 
-    /// **The implementation gates `for_user`.** Answering for another principal discloses
-    /// that principal's access, so return `CannotInspectPermissions` when the actor may
-    /// not inspect `for_user`'s permissions on `target`. No caller checks it beforehand. An answer that does not depend on
-    /// `for_user`, such as denying everything, discloses nothing and needs no gate.
+    /// Whether the principal of the call may administer each privilege on `target`. Answers
+    /// each question of `questions`, one decision per question, in order.
+    ///
+    /// An [`AuthorizerQuestion::Action`] is decided for `for_user`, or for the caller if `None`.
+    /// With `for_user`, the list starts with one [`AuthorizerQuestion::InspectPermissions`] for
+    /// `target`, decided for the caller, as in [`Self::are_allowed_warehouse_actions_impl`].
     ///
     /// Deliberately *not* required to mask an invisible resource. Authority to grant is
     /// independent of authority to see — a security administrator may manage a
@@ -3166,7 +3168,7 @@ where
     ///
     /// Each check names a privilege and, where the caller knows them, the grantee it is
     /// destined for and which way it would move. Whether either changes the answer is the
-    /// authorizer's business; either way, return one decision per check, in order.
+    /// authorizer's business.
     ///
     /// `target` carries the resource's resolved ancestry, not just its id, so an authorizer
     /// that resolves inheritance itself can place the resource in its hierarchy — see
@@ -3176,16 +3178,17 @@ where
     /// and `RevokeSubtreeGrants` actions, whose answers must hold for everything
     /// beneath — see those actions.
     ///
-    /// The default denies everything.
+    /// The default denies every action. It allows the question to inspect, because its answers
+    /// are the same for everybody and disclose nothing.
     async fn are_allowed_grants_impl(
         &self,
         _metadata: &RequestMetadata,
         _for_user: Option<&UserOrRole>,
         _target: &GrantTarget<'_>,
-        checks: &[GrantAuthorityCheck<'_>],
+        questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
         _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        Ok(vec![AuthorizationDecision::deny(); checks.len()])
+        Ok(deny_every_grant(questions))
     }
 
     /// Hook that is called when a new project is created.
@@ -3404,6 +3407,17 @@ where
     }
 }
 
+/// The answers of an authorizer without grants, one per question.
+fn deny_every_grant(
+    questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
+) -> Vec<AuthorizationDecision> {
+    questions
+        .iter()
+        .map(|question| matches!(question, AuthorizerQuestion::InspectPermissions))
+        .map(AuthorizationDecision::from)
+        .collect()
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod tests {
     use std::{
@@ -3465,7 +3479,7 @@ pub mod tests {
     async fn grant_surface_defaults_are_fail_closed() {
         // An authorizer that has not opted into grants must grant nothing: no
         // storage facet, an empty vocabulary, every privilege rejected on write,
-        // and no grant authority. HidingAuthorizer overrides none of these.
+        // and no grant authority. A plain HidingAuthorizer answers like these defaults.
         let authz = HidingAuthorizer::new();
         let md = crate::request_metadata::RequestMetadataTestBuilder::builder().build();
 
@@ -3495,6 +3509,70 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(decisions, vec![false, false]);
+    }
+
+    /// The question to inspect is allowed, so an authorizer without grants answers a question
+    /// about another principal with a no for each privilege.
+    #[test]
+    fn test_an_authorizer_without_grants_denies_each_privilege() {
+        let questions = [
+            AuthorizerQuestion::InspectPermissions,
+            AuthorizerQuestion::Action(GrantAuthorityCheck::grantable("admin")),
+            AuthorizerQuestion::Action(GrantAuthorityCheck::entry("select", None, GrantOp::Revoke)),
+        ];
+        assert_eq!(deny_every_grant(&questions), vec![true, false, false]);
+    }
+
+    /// The caller needs the right to inspect permissions for an answer about another principal,
+    /// also without a privilege to check and as an instance admin. Naming yourself needs no
+    /// right.
+    #[tokio::test]
+    async fn test_grant_authority_of_another_principal_needs_the_right_to_inspect() {
+        use crate::service::events::AuthorizationFailureSource as _;
+
+        let authz = HidingAuthorizer::new().with_grant_authority(&[GrantOp::Grant]);
+        let caller_id = UserId::new_unchecked("oidc", "caller");
+        let caller = UserOrRole::User(caller_id.clone());
+        let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
+        let checks = [
+            GrantAuthorityCheck::grantable("select"),
+            GrantAuthorityCheck::entry("select", Some(&bob), GrantOp::Revoke),
+        ];
+        let answer = async |metadata: &RequestMetadata, for_user, checks: &[_]| {
+            let target = RequestedGrantTarget::Server;
+            let decisions = authz.are_allowed_grants(metadata, for_user, target, checks);
+            decisions.await.map_err(|error| {
+                let error = error.into_error_model();
+                (error.code, error.r#type, error.message)
+            })
+        };
+
+        let metadata = RequestMetadata::test_user(caller_id.clone());
+        assert_eq!(
+            answer(&metadata, Some(&bob), &checks).await.unwrap(),
+            vec![true, false]
+        );
+        authz.block_action("server:ReadGrants");
+        let refusal = CannotInspectPermissions::new(&format!("server:{}", authz.server_id()))
+            .into_error_model();
+        let refusal = (refusal.code, refusal.r#type, refusal.message);
+        for metadata in [
+            RequestMetadata::test_user(caller_id.clone()),
+            RequestMetadata::test_instance_admin(caller_id),
+        ] {
+            for checks in [&checks[..], &[]] {
+                assert_eq!(
+                    answer(&metadata, Some(&bob), checks).await,
+                    Err(refusal.clone())
+                );
+            }
+            for own in [None, Some(&caller)] {
+                assert_eq!(
+                    answer(&metadata, own, &checks).await.unwrap(),
+                    vec![true, false]
+                );
+            }
+        }
     }
 
     #[test]
@@ -5177,20 +5255,6 @@ pub mod tests {
             !self.action_is_blocked(&format!("{kind}:ReadGrants"))
         }
 
-        /// Answering for another principal discloses that principal's access, so the
-        /// [`Authorizer`] trait requires a gate where Lakekeeper does not ask
-        /// [`AuthorizerQuestion::InspectPermissions`].
-        fn require_inspect_permissions(
-            &self,
-            kind: &str,
-            for_other_principal: bool,
-        ) -> Result<(), IsAllowedActionError> {
-            if for_other_principal && !self.may_inspect_permissions(kind) {
-                return Err(CannotInspectPermissions::new(&kind).into());
-            }
-            Ok(())
-        }
-
         /// # Panics
         /// Panics if the internal `RwLock` is poisoned.
         pub fn block_action(&self, object: &str) {
@@ -5305,9 +5369,9 @@ pub mod tests {
         async fn are_allowed_grants_impl(
             &self,
             _metadata: &RequestMetadata,
-            for_user: Option<&UserOrRole>,
+            _for_user: Option<&UserOrRole>,
             target: &GrantTarget<'_>,
-            checks: &[GrantAuthorityCheck<'_>],
+            questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
             _tags: &TagsOfRequestedObjects,
         ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let level = match target.resource_type() {
@@ -5320,18 +5384,15 @@ pub mod tests {
                 ResourceType::GenericTable => "generic_table",
                 ResourceType::Tag => "tag",
             };
-            self.require_inspect_permissions(level, for_user.is_some())?;
             // Authority per direction, so a test can hold revoke authority alone and
             // watch the grant side of a diff be refused.
-            Ok(checks
+            Ok(questions
                 .iter()
-                .map(|check| {
-                    if self.grant_ops.contains(&check.op) {
-                        AuthorizationDecision::allow()
-                    } else {
-                        AuthorizationDecision::deny()
-                    }
+                .map(|question| match question {
+                    AuthorizerQuestion::InspectPermissions => self.may_inspect_permissions(level),
+                    AuthorizerQuestion::Action(check) => self.grant_ops.contains(&check.op),
                 })
+                .map(AuthorizationDecision::from)
                 .collect())
         }
 

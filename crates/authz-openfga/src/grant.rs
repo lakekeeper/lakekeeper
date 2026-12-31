@@ -24,12 +24,13 @@ use lakekeeper::{
     api::{RequestMetadata, iceberg::v1::PaginationQuery},
     async_trait,
     service::authz::{
-        AppliedGrants, ApplyGrantsError, AuthorizationDecision, CatalogGenericTableAction,
-        CatalogNamespaceAction, CatalogProjectAction, CatalogServerAction, CatalogTableAction,
-        CatalogTagAction, CatalogViewAction, CatalogWarehouseAction, GrantAuthorityCheck,
-        GrantFilter, GrantListingNotImplemented, GrantNotSupported, GrantOp, GrantResource,
-        GrantRow, GrantSpec, IsAllowedActionError, ListGrantsError, ListGrantsResultPage,
-        MalformedGrant, ManagesGrants, PrivilegeDescriptor, ResourceType, UserOrRole, UserOrRoleId,
+        AppliedGrants, ApplyGrantsError, AuthorizationDecision, AuthorizerQuestion,
+        CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+        CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
+        CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantListingNotImplemented,
+        GrantNotSupported, GrantOp, GrantResource, GrantRow, GrantSpec, IsAllowedActionError,
+        ListGrantsError, ListGrantsResultPage, MalformedGrant, ManagesGrants, PrivilegeDescriptor,
+        ResourceType, UserOrRole, UserOrRoleId,
     },
 };
 use openfga_client::client::{
@@ -335,7 +336,8 @@ fn assumed_role_restriction(
     Ok(())
 }
 
-/// The tuples to check for `checks`, and the item each check takes its answer from.
+/// The tuples to check for `questions`, and the item each question takes its answer from. An
+/// action is checked for `user`, the right to inspect permissions for `caller`.
 ///
 /// Keeps the request dense. A privilege this level cannot grant gets no tuple at all
 /// (`None`, answered as a deny), and equal privileges share one: the relation is a function
@@ -344,36 +346,43 @@ fn assumed_role_restriction(
 /// sensitive to either would have to key this map on it too.
 fn plan_authority_checks(
     resource_type: ResourceType,
+    caller: &str,
     user: &str,
     object: &str,
-    checks: &[GrantAuthorityCheck<'_>],
+    questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
 ) -> (Vec<CheckRequestTupleKey>, Vec<Option<usize>>) {
     let mut item_of_privilege: HashMap<(&str, GrantOp), usize> = HashMap::new();
-    let mut item_of_check = Vec::with_capacity(checks.len());
-    let mut items: Vec<CheckRequestTupleKey> = Vec::with_capacity(checks.len());
-    for check in checks {
-        let Some(relation) = authority_relation(resource_type, check.privilege, check.op) else {
-            item_of_check.push(None);
-            continue;
+    let mut item_of_question = Vec::with_capacity(questions.len());
+    let mut items: Vec<CheckRequestTupleKey> = Vec::with_capacity(questions.len());
+    let mut add_item = |user: &str, relation: String| {
+        items.push(CheckRequestTupleKey {
+            user: user.to_string(),
+            relation,
+            object: object.to_string(),
+        });
+        items.len() - 1
+    };
+    for question in questions {
+        let item = match question {
+            AuthorizerQuestion::InspectPermissions => {
+                Some(add_item(caller, read_grants_relation(resource_type)))
+            }
+            AuthorizerQuestion::Action(check) => {
+                authority_relation(resource_type, check.privilege, check.op).map(|relation| {
+                    *item_of_privilege
+                        .entry((check.privilege, check.op))
+                        .or_insert_with(|| add_item(user, relation))
+                })
+            }
         };
-        let item = *item_of_privilege
-            .entry((check.privilege, check.op))
-            .or_insert_with(|| {
-                items.push(CheckRequestTupleKey {
-                    user: user.to_string(),
-                    relation,
-                    object: object.to_string(),
-                });
-                items.len() - 1
-            });
-        item_of_check.push(Some(item));
+        item_of_question.push(item);
     }
-    (items, item_of_check)
+    (items, item_of_question)
 }
 
 impl OpenFGAAuthorizer {
-    /// Which of `checks` the actor (or `for_user`) may grant and revoke on `resource`,
-    /// in order.
+    /// Which of the checks in `questions` the actor (or `for_user`) may grant and revoke on
+    /// `resource`, and whether the actor may inspect permissions there, in order.
     ///
     /// A privilege outside this level's vocabulary is a deny in either direction: the name
     /// may come from another authorizer's vocabulary, and answering "not allowed" is both
@@ -395,34 +404,20 @@ impl OpenFGAAuthorizer {
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         resource: &GrantResource,
-        checks: &[GrantAuthorityCheck<'_>],
+        questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let resource_type = resource.resource_type();
         let object = grant_object(self, resource);
-        let user = for_user.map_or_else(
-            || metadata.actor().to_openfga(),
-            |u| u.api_user_or_role().to_openfga(),
-        );
+        let caller = metadata.actor().to_openfga();
+        let user = for_user.map_or_else(|| caller.clone(), |u| u.api_user_or_role().to_openfga());
 
-        let (items, item_of_check) = plan_authority_checks(resource_type, &user, &object, checks);
+        let (items, item_of_question) =
+            plan_authority_checks(resource_type, &caller, &user, &object, questions);
+        let checked = Self::check_items(&self.client, items).await?;
 
-        let guard_tuples = if for_user.is_some() {
-            vec![CheckRequestTupleKey {
-                user: metadata.actor().to_openfga(),
-                relation: read_grants_relation(resource_type),
-                object: object.clone(),
-            }]
-        } else {
-            vec![]
-        };
-
-        let checked = self
-            .check_actions_with_permission_guard(&self.client, items, guard_tuples)
-            .await?;
-
-        // A check with no item is an unknown privilege; a missing result would be a bug
+        // A question with no item is an unknown privilege; a missing result would be a bug
         // in the batch, and denying is the safe reading of both.
-        Ok(item_of_check
+        Ok(item_of_question
             .into_iter()
             .map(|item| {
                 item.and_then(|item| checked.get(item).cloned())
@@ -719,42 +714,74 @@ mod tests {
     fn equal_privileges_share_one_tuple_per_direction_whatever_the_grantee() {
         let alice = UserOrRole::User(UserId::new_unchecked("oidc", "alice"));
         let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
-        let (items, item_of_check) = plan_authority_checks(
+        let (items, item_of_question) = plan_authority_checks(
             ResourceType::Warehouse,
             "user:oidc~caller",
+            "user:oidc~subject",
             "warehouse:11111111-1111-1111-1111-111111111111",
             &[
-                GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Grant),
-                GrantAuthorityCheck::entry("select", Some(&bob), GrantOp::Grant),
-                GrantAuthorityCheck::entry("modify", Some(&alice), GrantOp::Grant),
+                AuthorizerQuestion::InspectPermissions,
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "select",
+                    Some(&alice),
+                    GrantOp::Grant,
+                )),
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "select",
+                    Some(&bob),
+                    GrantOp::Grant,
+                )),
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "modify",
+                    Some(&alice),
+                    GrantOp::Grant,
+                )),
                 // Taking `select` back is administration, not delegation, so it asks a
                 // different relation and cannot share the grant tuple.
-                GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Revoke),
-                GrantAuthorityCheck::entry("select", Some(&bob), GrantOp::Revoke),
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "select",
+                    Some(&alice),
+                    GrantOp::Revoke,
+                )),
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "select",
+                    Some(&bob),
+                    GrantOp::Revoke,
+                )),
                 // A warehouse action, but not an assignable relation, so not grantable.
-                GrantAuthorityCheck::entry("get_metadata", Some(&alice), GrantOp::Grant),
+                AuthorizerQuestion::Action(GrantAuthorityCheck::entry(
+                    "get_metadata",
+                    Some(&alice),
+                    GrantOp::Grant,
+                )),
             ],
         );
 
         assert_eq!(
-            item_of_check,
-            vec![Some(0), Some(0), Some(1), Some(2), Some(2), None]
+            item_of_question,
+            vec![Some(0), Some(1), Some(1), Some(2), Some(3), Some(3), None]
         );
         assert_eq!(
             items,
             vec![
+                // The right to inspect permissions is checked for the caller.
                 CheckRequestTupleKey {
                     user: "user:oidc~caller".to_string(),
+                    relation: "can_read_assignments".to_string(),
+                    object: "warehouse:11111111-1111-1111-1111-111111111111".to_string(),
+                },
+                CheckRequestTupleKey {
+                    user: "user:oidc~subject".to_string(),
                     relation: "can_grant_select".to_string(),
                     object: "warehouse:11111111-1111-1111-1111-111111111111".to_string(),
                 },
                 CheckRequestTupleKey {
-                    user: "user:oidc~caller".to_string(),
+                    user: "user:oidc~subject".to_string(),
                     relation: "can_grant_modify".to_string(),
                     object: "warehouse:11111111-1111-1111-1111-111111111111".to_string(),
                 },
                 CheckRequestTupleKey {
-                    user: "user:oidc~caller".to_string(),
+                    user: "user:oidc~subject".to_string(),
                     relation: "can_revoke_select".to_string(),
                     object: "warehouse:11111111-1111-1111-1111-111111111111".to_string(),
                 },

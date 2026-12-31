@@ -309,10 +309,10 @@ impl Authorizer for AllowAllAuthorizer {
         _metadata: &RequestMetadata,
         _for_user: Option<&UserOrRole>,
         _target: &GrantTarget<'_>,
-        checks: &[GrantAuthorityCheck<'_>],
+        questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        Ok(vec![AuthorizationDecision::allow(); checks.len()])
+        Ok(vec![AuthorizationDecision::allow(); questions.len()])
     }
 
     async fn delete_user(&self, _metadata: &RequestMetadata, _user_id: UserId) -> Result<()> {

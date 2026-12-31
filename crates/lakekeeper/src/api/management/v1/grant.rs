@@ -1104,9 +1104,8 @@ async fn require_grant_authority<A: Authorizer>(
 ///
 /// One batch call, so eight or nine privileges cost one round trip to the authorizer.
 ///
-/// Answering for another principal discloses that principal's access. The authorizer
-/// gates that itself, as it does for the action-check endpoints, so one question is
-/// decided by one action wherever it is asked.
+/// Answering for another principal discloses that principal's access, so it needs the right to
+/// inspect permissions on `target`, as on the action-check endpoints.
 async fn allowed_privileges<A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
@@ -3967,8 +3966,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_denied_privilege_makes_the_write_gate_forbid() {
-        // The gate every apply handler funnels through. `HidingAuthorizer` opts out of
-        // the grant surface, so `are_allowed_grants` takes the fail-closed default.
+        // The gate every apply handler funnels through. A plain `HidingAuthorizer` holds no
+        // grant authority, so `are_allowed_grants` denies each privilege.
         let authorizer = HidingAuthorizer::new();
         let metadata = RequestMetadataTestBuilder::builder().build();
         let warehouse = crate::service::ResolvedWarehouse::new_random();

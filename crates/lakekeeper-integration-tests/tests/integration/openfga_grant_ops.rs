@@ -593,7 +593,7 @@ mod grant {
         }
 
         /// Answering for another principal requires read-assignments authority on the
-        /// resource, enforced inside the authorizer rather than by its callers.
+        /// resource. The checked entry point refuses a caller without it.
         #[lakekeeper_storage_postgres::db_test]
         async fn answering_for_another_principal_needs_the_read_gate(pool: PgPool) {
             let (ctx, admin, project_id, warehouse_id) = setup(pool).await;

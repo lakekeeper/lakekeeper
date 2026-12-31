@@ -17,12 +17,12 @@ use lakekeeper::{
         authz::{
             ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
             AddRoleAssignmentsError, AuthorizationBackendUnavailable, AuthorizationDecision,
-            Authorizer, AuthorizerQuestion, AuthzBackendErrorOrBadRequest,
-            CannotInspectPermissions, CatalogProjectAction, CatalogUserAction, DecisionConsistency,
-            GrantAuthorityCheck, GrantTarget, IsAllowedActionError, ListProjectsResponse,
-            ListRoleAssignmentsError, ListRoleAssignmentsResultPage, MalformedRoleAssignment,
-            ManagesGrants, ManagesRoleAssignments, NamespaceParent, PrivilegeDescriptor,
-            ResourceType, RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
+            Authorizer, AuthorizerQuestion, AuthzBackendErrorOrBadRequest, CatalogProjectAction,
+            CatalogUserAction, DecisionConsistency, GrantAuthorityCheck, GrantTarget,
+            IsAllowedActionError, ListProjectsResponse, ListRoleAssignmentsError,
+            ListRoleAssignmentsResultPage, MalformedRoleAssignment, ManagesGrants,
+            ManagesRoleAssignments, NamespaceParent, PrivilegeDescriptor, ResourceType,
+            RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
         },
         events::context::authz_to_error_no_audit,
         health::Health,
@@ -290,8 +290,7 @@ impl Authorizer for OpenFGAAuthorizer {
             })
             .collect();
 
-        self.check_actions_with_permission_guard(&self.client, items, vec![])
-            .await
+        Self::check_items(&self.client, items).await
     }
 
     async fn are_allowed_user_actions_impl(
@@ -388,8 +387,7 @@ impl Authorizer for OpenFGAAuthorizer {
             })
             .collect();
 
-        self.check_actions_with_permission_guard(&self.client, items, vec![])
-            .await
+        Self::check_items(&self.client, items).await
     }
 
     async fn are_allowed_project_actions_impl(
@@ -416,8 +414,7 @@ impl Authorizer for OpenFGAAuthorizer {
             })
             .collect();
 
-        self.check_actions_with_permission_guard(&self.client, items, vec![])
-            .await
+        Self::check_items(&self.client, items).await
     }
 
     async fn are_allowed_warehouse_actions_impl(
@@ -448,8 +445,7 @@ impl Authorizer for OpenFGAAuthorizer {
             })
             .collect();
 
-        self.check_actions_with_permission_guard(&self.client, items, vec![])
-            .await
+        Self::check_items(&self.client, items).await
     }
 
     async fn are_allowed_namespace_actions_impl(
@@ -482,8 +478,7 @@ impl Authorizer for OpenFGAAuthorizer {
             })
             .collect();
 
-        self.check_actions_with_permission_guard(&self.client, items, vec![])
-            .await
+        Self::check_items(&self.client, items).await
     }
 
     async fn are_allowed_table_actions_impl(
@@ -513,8 +508,7 @@ impl Authorizer for OpenFGAAuthorizer {
                 )
             })
             .collect();
-        self.check_actions_with_permission_guard(self.client_for(principal), items, vec![])
-            .await
+        Self::check_items(self.client_for(principal), items).await
     }
 
     async fn are_allowed_view_actions_impl(
@@ -544,8 +538,7 @@ impl Authorizer for OpenFGAAuthorizer {
                 )
             })
             .collect();
-        self.check_actions_with_permission_guard(self.client_for(principal), items, vec![])
-            .await
+        Self::check_items(self.client_for(principal), items).await
     }
 
     async fn are_allowed_generic_table_actions_impl(
@@ -579,8 +572,7 @@ impl Authorizer for OpenFGAAuthorizer {
                 )
             })
             .collect();
-        self.check_actions_with_permission_guard(self.client_for(principal), items, vec![])
-            .await
+        Self::check_items(self.client_for(principal), items).await
     }
 
     async fn create_generic_table(
@@ -973,13 +965,13 @@ impl Authorizer for OpenFGAAuthorizer {
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         target: &GrantTarget<'_>,
-        checks: &[GrantAuthorityCheck<'_>],
+        questions: &[AuthorizerQuestion<GrantAuthorityCheck<'_>>],
         _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         // Only the ids are used: the resolved ancestry the target carries is for
         // authorizers that resolve inheritance themselves, and this one reads it from its
         // own tuples instead.
-        self.grant_authority(metadata, for_user, &target.resource(), checks)
+        self.grant_authority(metadata, for_user, &target.resource(), questions)
             .await
     }
 }
@@ -1307,50 +1299,20 @@ impl OpenFGAAuthorizer {
             .map_err(Into::into)
     }
 
-    /// Helper method to check actions with permission guards when inspecting another user's permissions.
-    /// This pattern is used across multiple resource types (server, project, warehouse, etc.).
+    /// The decision on each check of `items`, in order, in one batch check.
     ///
-    /// `client` is the OpenFGA client to ask; its consistency preference decides how fresh the
+    /// `client` is the `OpenFGA` client to ask; its consistency preference decides how fresh the
     /// answers are.
-    /// The `items` parameter should contain the pre-built check requests for the actions.
-    /// The `guard_tuples` parameter should contain permission checks to verify the actor
-    /// has the right to inspect another user's permissions. If empty, no permission checks are performed.
-    pub(crate) async fn check_actions_with_permission_guard(
-        &self,
+    pub(crate) async fn check_items(
         client: &BasicOpenFgaClient,
-        mut items: Vec<CheckRequestTupleKey>,
-        guard_tuples: Vec<CheckRequestTupleKey>,
+        items: Vec<CheckRequestTupleKey>,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        let num_guards = guard_tuples.len();
-
-        // Collect objects for error reporting if guards fail
-        let guard_objects: Vec<_> = guard_tuples.iter().map(|t| t.object.clone()).collect();
-
         let refused: Vec<bool> = items.iter().map(is_refused_for_role).collect();
-
-        // Append the permission guard checks
-        items.extend(guard_tuples);
-
-        let mut results = Self::batch_check(client, items).await?;
-        for (result, refused) in results.iter_mut().zip(refused) {
-            *result &= !refused;
-        }
-
-        // If we had guard checks, pop them and verify all passed
-        if num_guards > 0 {
-            let guard_results: Vec<_> = results.drain(results.len() - num_guards..).collect();
-            if let Some((idx, _)) = guard_results
-                .iter()
-                .enumerate()
-                .find(|&(_, allowed)| !allowed)
-            {
-                return Err(CannotInspectPermissions::new(&guard_objects[idx]).into());
-            }
-        }
-
-        Ok(results
+        let allowed = Self::batch_check(client, items).await?;
+        Ok(allowed
             .into_iter()
-            .map(AuthorizationDecision::from)
+            .zip(refused)
+            .map(|(allowed, refused)| AuthorizationDecision::from(allowed && !refused))
             .collect())
     }
 
@@ -1362,11 +1324,16 @@ impl OpenFGAAuthorizer {
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let is_checked: Vec<bool> = items.iter().map(Option::is_some).collect();
         let checks = items.into_iter().flatten().collect();
-        let mut answers = Self::batch_check(&self.client, checks).await?.into_iter();
+        let mut answers = Self::check_items(&self.client, checks).await?.into_iter();
         Ok(is_checked
             .into_iter()
-            .map(|is_checked| !is_checked || answers.next().unwrap_or(false))
-            .map(AuthorizationDecision::from)
+            .map(|is_checked| {
+                if is_checked {
+                    answers.next().unwrap_or_else(AuthorizationDecision::deny)
+                } else {
+                    AuthorizationDecision::allow()
+                }
+            })
             .collect())
     }
 
@@ -1739,16 +1706,25 @@ pub(crate) mod tests {
 
     // Name is important for test profile
     pub(crate) mod openfga_integration_tests {
+        use std::sync::Mutex;
+
         use http::StatusCode;
         use lakekeeper::{
+            axum,
             service::{
                 GenericTabularInfo, TableInfo, ViewInfo,
-                authz::{AuthZProjectOps, AuthZRoleOps, AuthZUserOps, MustUse},
+                authz::{
+                    AuthZGrantOps, AuthZProjectOps, AuthZRoleOps, AuthZUserOps, MustUse,
+                    RequestedGrantTarget,
+                },
                 events::AuthorizationFailureSource,
             },
             tokio,
         };
-        use openfga_client::client::ConsistencyPreference;
+        use openfga_client::{
+            client::{BasicOpenFgaServiceClient, ConsistencyPreference},
+            tonic::{self, codegen::Service as _},
+        };
 
         use super::super::*;
         use crate::{
@@ -3266,6 +3242,108 @@ pub(crate) mod tests {
                     .await;
                 assert_answer(answer, expected);
             }
+        }
+
+        /// Starts a proxy in front of `OpenFGA`. Returns its address and the paths of the calls
+        /// it has passed on.
+        async fn start_recording_proxy() -> (url::Url, Arc<Mutex<Vec<String>>>) {
+            let openfga = tonic::transport::Endpoint::new(AUTH_CONFIG.endpoint.to_string())
+                .unwrap()
+                .connect_lazy();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = calls.clone();
+            let proxy = axum::Router::new().fallback(move |request: axum::extract::Request| {
+                let mut openfga = openfga.clone();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path().to_string());
+                async move {
+                    std::future::poll_fn(|cx| openfga.poll_ready(cx))
+                        .await
+                        .unwrap();
+                    openfga
+                        .call(request.map(tonic::body::Body::new))
+                        .await
+                        .unwrap()
+                        .map(axum::body::Body::new)
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+            (address.parse().unwrap(), calls)
+        }
+
+        /// A question about another principal on three objects is one batch check, with the right
+        /// to inspect each object. So is a question about grants.
+        #[tokio::test]
+        async fn test_a_question_about_another_principal_is_one_batch_check() {
+            let (address, calls) = start_recording_proxy().await;
+            let client = BasicOpenFgaServiceClient::new_unauthenticated(address).unwrap();
+            let store = format!("test_store_{}", uuid::Uuid::now_v7());
+            let server_id = ServerId::new_random();
+            migrate(&client, Some(store.clone()), server_id)
+                .await
+                .unwrap();
+            let authorizer = new_authorizer(client, Some(store), TEST_CONSISTENCY, server_id)
+                .await
+                .unwrap();
+            let caller_id = UserId::new_unchecked("oidc", "caller");
+            let caller = RequestMetadata::test_user(caller_id.clone());
+            let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
+            let projects = [(); 3].map(|()| Arc::new(ProjectId::from(uuid::Uuid::now_v7())));
+            let admin_of = |object: String, relation: String| TupleKey {
+                user: caller_id.to_openfga(),
+                relation,
+                object,
+                condition: None,
+            };
+            let mut rights = vec![admin_of(
+                server_id.to_openfga(),
+                ServerRelation::Admin.to_string(),
+            )];
+            rights.extend(projects.iter().map(|project| {
+                admin_of(
+                    project.to_openfga(),
+                    ProjectRelation::SecurityAdmin.to_string(),
+                )
+            }));
+            authorizer.write(Some(rights), None).await.unwrap();
+            let batch_check = "/openfga.v1.OpenFGAService/BatchCheck";
+
+            calls.lock().unwrap().clear();
+            let actions: Vec<_> = projects
+                .iter()
+                .flat_map(|project| {
+                    [
+                        ProjectRelation::CanGetMetadata,
+                        ProjectRelation::CanListWarehouses,
+                    ]
+                    .map(|action| (project, action))
+                })
+                .collect();
+            let decisions = authorizer
+                .are_allowed_project_actions_vec(&caller, Some(&bob), &actions)
+                .await;
+            assert_answer(decisions, Some(vec![false; 6]));
+            assert_eq!(*calls.lock().unwrap(), [batch_check]);
+
+            calls.lock().unwrap().clear();
+            let decisions = authorizer
+                .are_allowed_grants(
+                    &caller,
+                    Some(&bob),
+                    RequestedGrantTarget::Server,
+                    &[
+                        GrantAuthorityCheck::grantable("admin"),
+                        GrantAuthorityCheck::grantable("operator"),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(decisions, vec![false, false]);
+            assert_eq!(*calls.lock().unwrap(), [batch_check]);
         }
 
         /// Asserts that `answer` allows what `expected` says, or refuses the caller the right to
