@@ -133,14 +133,15 @@ impl Authorizer for OpenFGAAuthorizer {
         principal: &UserId,
         assumed_role: &Role,
         _request_metadata: &RequestMetadata,
-    ) -> Result<bool, AuthzBackendErrorOrBadRequest> {
-        self.check(CheckRequestTupleKey {
-            user: Actor::Principal(principal.clone()).to_openfga(),
-            relation: relations::RoleRelation::CanAssume.to_string(),
-            object: assumed_role.id.to_openfga(),
-        })
-        .await
-        .map_err(Into::into)
+    ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest> {
+        let allowed = self
+            .check(CheckRequestTupleKey {
+                user: Actor::Principal(principal.clone()).to_openfga(),
+                relation: relations::RoleRelation::CanAssume.to_string(),
+                object: assumed_role.id.to_openfga(),
+            })
+            .await?;
+        Ok(allowed.into())
     }
 
     async fn can_bootstrap(&self, metadata: &RequestMetadata) -> AuthorizerResult<()> {
@@ -3738,14 +3739,14 @@ pub(crate) mod tests {
                 .check_assume_role_impl(&user_id, &role_b, &metadata)
                 .await
                 .unwrap();
-            assert!(can_assume_b);
+            assert!(can_assume_b.allowed);
 
             // U can assume A transitively (U -> B -> A).
             let can_assume_a = authorizer
                 .check_assume_role_impl(&user_id, &role_a, &metadata)
                 .await
                 .unwrap();
-            assert!(can_assume_a);
+            assert!(can_assume_a.allowed);
         }
 
         /// OpenFGA TOLERATES cyclic role-in-role memberships: the authorizer does
@@ -3814,7 +3815,7 @@ pub(crate) mod tests {
                 .expect("can_assume check must not hang (cycle resolves safely)")
                 .expect("check must not error");
                 assert!(
-                    can_assume,
+                    can_assume.allowed,
                     "user assigned to A assumes both A and B through the cycle"
                 );
             }
@@ -3891,21 +3892,27 @@ pub(crate) mod tests {
                 .check_assume_role_impl(&user_id, &role_c, &metadata)
                 .await
                 .unwrap();
-            assert!(can_assume_c, "U must assume C directly");
+            assert!(can_assume_c.allowed, "U must assume C directly");
 
             // U can assume A transitively (U => C => A).
             let can_assume_a = authorizer
                 .check_assume_role_impl(&user_id, &role_a, &metadata)
                 .await
                 .unwrap();
-            assert!(can_assume_a, "U must assume A transitively (U=>C=>A)");
+            assert!(
+                can_assume_a.allowed,
+                "U must assume A transitively (U=>C=>A)"
+            );
 
             // U can assume B transitively across two levels (U => C => A => B).
             let can_assume_b = authorizer
                 .check_assume_role_impl(&user_id, &role_b, &metadata)
                 .await
                 .unwrap();
-            assert!(can_assume_b, "U must assume B transitively (U=>C=>A=>B)");
+            assert!(
+                can_assume_b.allowed,
+                "U must assume B transitively (U=>C=>A=>B)"
+            );
 
             // The chain is directional: a holder of B (role:B#assignee) must NOT
             // be able to assume C. If a reverse/cyclic edge existed this would be

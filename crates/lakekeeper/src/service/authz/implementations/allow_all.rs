@@ -125,8 +125,8 @@ impl Authorizer for AllowAllAuthorizer {
         _principal: &UserId,
         _assumed_role: &Role,
         _request_metadata: &RequestMetadata,
-    ) -> Result<bool, AuthzBackendErrorOrBadRequest> {
-        Ok(true)
+    ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest> {
+        Ok(AuthorizationDecision::allow())
     }
 
     async fn can_bootstrap(&self, _metadata: &RequestMetadata) -> Result<()> {

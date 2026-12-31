@@ -2825,14 +2825,14 @@ where
         &[]
     }
 
-    /// Check if the requested actor combination is allowed - especially if the user
-    /// is allowed to assume the specified role.
+    /// Whether `principal` may assume `assumed_role`. The audit record of the check lists the
+    /// policies the decision names.
     async fn check_assume_role_impl(
         &self,
         principal: &UserId,
         assumed_role: &Role,
         request_metadata: &RequestMetadata,
-    ) -> Result<bool, AuthzBackendErrorOrBadRequest>;
+    ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest>;
 
     /// Check if this server can be bootstrapped by the provided user.
     async fn can_bootstrap(&self, metadata: &RequestMetadata) -> Result<()>;
@@ -4849,6 +4849,9 @@ pub mod tests {
         /// The admission roles each assume-role check saw. See
         /// [`Self::assume_role_checks`].
         assume_role_checks: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+        /// The answer to every assume-role check. `None` is a backend error. See
+        /// [`Self::with_assume_role_answer`].
+        assume_role_answer: Option<AuthorizationDecision>,
         /// The actions of every table, view and generic-table batch received. See
         /// [`Self::tabular_checks`].
         tabular_checks: Arc<std::sync::Mutex<Vec<Vec<RecordedTabularCheck>>>>,
@@ -4956,6 +4959,7 @@ pub mod tests {
                 unsupported_project_listing: false,
                 check_hook: None,
                 assume_role_checks: Arc::default(),
+                assume_role_answer: Some(AuthorizationDecision::allow()),
                 tabular_checks: Arc::default(),
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
@@ -5061,6 +5065,13 @@ pub mod tests {
         #[must_use]
         pub fn with_api_role_providers(mut self, providers: ApiRoleProviders) -> Self {
             self.api_role_providers = providers;
+            self
+        }
+
+        /// Answer every assume-role check with `answer`, or with a backend error if `None`.
+        #[must_use]
+        pub fn with_assume_role_answer(mut self, answer: Option<AuthorizationDecision>) -> Self {
+            self.assume_role_answer = answer;
             self
         }
 
@@ -5412,7 +5423,7 @@ pub mod tests {
             _principal: &UserId,
             _assumed_role: &Role,
             request_metadata: &RequestMetadata,
-        ) -> Result<bool, AuthzBackendErrorOrBadRequest> {
+        ) -> Result<AuthorizationDecision, AuthzBackendErrorOrBadRequest> {
             let admission_roles = request_metadata.admission_roles().map(|roles| {
                 let mut roles: Vec<String> = roles.iter().map(ToString::to_string).collect();
                 roles.sort();
@@ -5422,7 +5433,12 @@ pub mod tests {
                 .lock()
                 .unwrap()
                 .push(admission_roles);
-            Ok(true)
+            self.assume_role_answer.clone().ok_or_else(|| {
+                AuthorizationBackendUnavailable::new(std::io::Error::other(
+                    "injected assume-role failure",
+                ))
+                .into()
+            })
         }
 
         /// Refused when `server:Bootstrap` is blocked.

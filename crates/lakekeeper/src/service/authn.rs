@@ -1013,7 +1013,10 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
     let check_result = if let Some(role_id) = role_id {
         use crate::service::{
             authz::{ActionDescriptor, EventAction},
-            events::{APIEventContext, context::AuthnAction},
+            events::{
+                APIEventContext, Authorization,
+                context::{AuthnAction, ENTITY_TYPE_ROLE, EntityDescriptor, FIELD_NAME_ROLE_ID},
+            },
         };
 
         #[derive(Debug)]
@@ -1026,21 +1029,29 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
             }
         }
 
-        let event_ctx = APIEventContext::for_role(
+        let mut event_ctx = APIEventContext::for_role(
             std::sync::Arc::new(request_metadata.clone()),
             events.clone(),
             role_id,
             AssumeRoleAction,
         );
 
-        event_ctx
-            .record_authorization_result(authorizer.check_actor(actor, request_metadata).await)
-            .map(|_| ())
+        let (decision, result) = authorizer.check_actor(actor, request_metadata).await;
+        if let Some(decision) = decision {
+            event_ctx.set_authorizations(vec![Authorization {
+                id: None,
+                for_principal: None,
+                action: AssumeRoleAction.action_descriptor(),
+                entity: EntityDescriptor::new(ENTITY_TYPE_ROLE).field(FIELD_NAME_ROLE_ID, &role_id),
+                allowed: Some(decision.allowed),
+                determined_by: decision.determined_by,
+                evaluation_errors: decision.evaluation_errors,
+            }]);
+        }
+        event_ctx.record_authorization_result(result).map(|_| ())
     } else {
-        authorizer
-            .check_actor(actor, request_metadata)
-            .await
-            .map_err(crate::service::events::context::authz_to_error_no_audit)
+        let (_, result) = authorizer.check_actor(actor, request_metadata).await;
+        result.map_err(crate::service::events::context::authz_to_error_no_audit)
     };
 
     // Ensure assume role, if present, is allowed
@@ -3125,8 +3136,14 @@ mod tests {
                     AdmissionContext, AdmissionGate, AdmissionGates, AdmissionRejection,
                     GateDecision,
                 },
-                authz::tests::HidingAuthorizer,
-                events::EventDispatcher,
+                authz::{
+                    AuthorizationDecision, DeterminingFactor, PolicyEffect, PolicyEvaluationError,
+                    PolicyEvaluationErrorKind, tests::HidingAuthorizer,
+                },
+                events::{
+                    Authorization, AuthorizationFailedEvent, AuthorizationSucceededEvent,
+                    EventDispatcher, EventListener, context::EntityType,
+                },
             },
         };
 
@@ -3229,6 +3246,100 @@ mod tests {
                 authorizer.assume_role_checks(),
                 vec![Some(vec![granted_role().to_string()])]
             );
+        }
+
+        /// Every authorization event, as `(succeeded, entries)`.
+        #[derive(Debug, Default)]
+        struct RecordedChecks(std::sync::Mutex<Vec<(bool, Vec<Authorization>)>>);
+        impl std::fmt::Display for RecordedChecks {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("recorded-checks")
+            }
+        }
+        #[async_trait]
+        impl EventListener for RecordedChecks {
+            async fn authorization_succeeded(
+                &self,
+                event: AuthorizationSucceededEvent,
+            ) -> anyhow::Result<()> {
+                let entries = event.authorizations.to_vec();
+                self.0.lock().unwrap().push((true, entries));
+                Ok(())
+            }
+            async fn authorization_failed(
+                &self,
+                event: AuthorizationFailedEvent,
+            ) -> anyhow::Result<()> {
+                let entries = event.authorizations.to_vec();
+                self.0.lock().unwrap().push((false, entries));
+                Ok(())
+            }
+        }
+
+        /// The one entry of the record names the role, the authorizer's answer and its
+        /// policies. Without an answer the entry has no verdict.
+        #[tokio::test]
+        async fn the_record_of_an_assume_role_check_names_the_policies() {
+            let decision = |allowed, effect| AuthorizationDecision {
+                allowed,
+                determined_by: vec![DeterminingFactor::Policy {
+                    policy_id: "assume-role-policy".to_string(),
+                    name: None,
+                    effect,
+                    source: None,
+                }],
+                evaluation_errors: vec![PolicyEvaluationError {
+                    policy_id: "broken-policy".to_string(),
+                    name: None,
+                    effect: PolicyEffect::Forbid,
+                    source: None,
+                    kind: PolicyEvaluationErrorKind::TypeError,
+                }],
+            };
+            for (answer, refusal_status) in [
+                (Some(decision(true, PolicyEffect::Permit)), None),
+                (
+                    Some(decision(false, PolicyEffect::Forbid)),
+                    Some(StatusCode::FORBIDDEN),
+                ),
+                (None, Some(StatusCode::SERVICE_UNAVAILABLE)),
+            ] {
+                let (role_id, mut metadata) = assuming_caller();
+                let actor = metadata.actor().clone();
+                let recorded = Arc::new(RecordedChecks::default());
+
+                let refusal = admit_then_check_actor(
+                    &AdmissionGates::default(),
+                    &HidingAuthorizer::new().with_assume_role_answer(answer.clone()),
+                    &EventDispatcher::new(vec![recorded.clone()]),
+                    &actor,
+                    Some(role_id),
+                    &mut metadata,
+                )
+                .await;
+                assert_eq!(refusal.map(|refusal| refusal.status()), refusal_status);
+
+                let records = recorded.0.lock().unwrap();
+                let [(succeeded, entries)] = &records[..] else {
+                    panic!("expected one record, got {records:?}");
+                };
+                assert_eq!(*succeeded, refusal_status.is_none());
+                let [entry] = &entries[..] else {
+                    panic!("expected one entry, got {entries:?}");
+                };
+                assert_eq!(entry.id, None);
+                assert_eq!(entry.for_principal, None);
+                assert_eq!(entry.action.action_name.text(), "assume_role");
+                assert_eq!(entry.entity.entity_type, EntityType::Role);
+                let fields: Vec<_> = entry.entity.fields.iter().map(|f| &f.value).collect();
+                assert_eq!(fields, [&role_id.to_string()]);
+                assert_eq!(entry.allowed, answer.as_ref().map(|answer| answer.allowed));
+                let (determined_by, evaluation_errors) = answer
+                    .map(|answer| (answer.determined_by, answer.evaluation_errors))
+                    .unwrap_or_default();
+                assert_eq!(entry.determined_by, determined_by);
+                assert_eq!(entry.evaluation_errors, evaluation_errors);
+            }
         }
 
         /// Admits exactly the requests whose token is in group `data-team`.

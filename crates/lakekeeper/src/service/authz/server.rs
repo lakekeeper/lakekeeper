@@ -240,23 +240,28 @@ pub trait AuthZServerOps: Authorizer {
         }
     }
 
+    /// Whether the request may act as `actor`, and the decision on the role that `actor`
+    /// assumes, for the audit record. The decision is `None` for an actor without a role, and
+    /// if the authorizer returned an error.
     async fn check_actor(
         &self,
         actor: &Actor,
         request_metadata: &RequestMetadata,
-    ) -> Result<(), CheckActorError> {
+    ) -> (Option<AuthorizationDecision>, Result<(), CheckActorError>) {
         match actor {
-            Actor::Principal(_user_id) => Ok(()),
-            Actor::Anonymous => Ok(()),
+            Actor::Principal(_) | Actor::Anonymous => (None, Ok(())),
             Actor::Role {
                 principal,
                 assumed_role,
             } => {
-                let assume_role_allowed = self
+                let decision = match self
                     .check_assume_role_impl(principal, assumed_role, request_metadata)
-                    .await?;
-
-                if assume_role_allowed {
+                    .await
+                {
+                    Ok(decision) => decision,
+                    Err(error) => return (None, Err(error.into())),
+                };
+                let result = if decision.allowed {
                     Ok(())
                 } else {
                     Err(AssumeRoleForbidden::new(UserProvidedRole::Ident {
@@ -264,7 +269,8 @@ pub trait AuthZServerOps: Authorizer {
                         ident: assumed_role.ident_arc(),
                     })
                     .into())
-                }
+                };
+                (Some(decision), result)
             }
         }
     }

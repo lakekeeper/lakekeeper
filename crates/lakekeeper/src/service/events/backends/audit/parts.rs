@@ -499,8 +499,9 @@ pub struct DecisionRecord<'a> {
     pub(crate) determined_by: &'a [crate::service::authz::DeterminingFactor],
     /// The policies the authorizer skipped while deciding this entry's `action`, because
     /// evaluating them failed. Each names the policy as a determining factor does, and what
-    /// failed. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]`
-    /// when the authorizer reports none; every other entry carries `[]`.
+    /// failed. Only the entries of `POST /management/v1/action/batch-check` and of the
+    /// `assume_role` check can list them, `[]` when the authorizer reports none; every other
+    /// entry carries `[]`.
     pub(crate) evaluation_errors: &'a [crate::service::authz::PolicyEvaluationError],
 }
 

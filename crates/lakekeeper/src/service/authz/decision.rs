@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// One authorization verdict together with the diagnostics that explain it.
 ///
-/// Returned per checked `(resource, action)` tuple by the batch authorizer
-/// methods. `allowed` is the decision; `determined_by` lists the factors that
+/// Returned per checked `(resource, action)` tuple by the authorizer methods.
+/// `allowed` is the decision; `determined_by` lists the factors that
 /// determined it — matched policies, a system-authority override, or an
 /// admission gate that would refuse the user.
 /// `determined_by` is empty when the authorizer produces no per-decision
