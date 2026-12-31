@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use iceberg::spec::{DataContentType, Snapshot, Struct, TableMetadata};
 use lakekeeper_maintenance_rules::{
-    DEFAULT_MIN_INPUT_FILES, MAX_SORTED_SINGLE_FILE_BYTES,
+    DEFAULT_MIN_INPUT_FILES, DELETE_FILE_THRESHOLD, MAX_SORTED_SINGLE_FILE_BYTES,
     compaction::{
         default_max_file_size_bytes, default_min_file_size_bytes, is_rewrite_candidate,
         is_viable_by_size,
@@ -22,8 +22,8 @@ use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
 use super::{
     Finding, FindingDetails, Severity, SeverityBasis, SeverityMetric,
     finding_details::{
-        EqualityDeletesEvidence, FilesToCompactEvidence, FilesToCompactThresholds,
-        FilesToRepartitionEvidence, FilesToRepartitionThresholds,
+        EqualityDeletesEvidence, EqualityDeletesThresholds, FilesToCompactEvidence,
+        FilesToCompactThresholds, FilesToRepartitionEvidence, FilesToRepartitionThresholds,
         InconsistentSnapshotSummaryEvidence, ManifestFragmentationEvidence,
         ManifestFragmentationThresholds, ManifestLengthMismatchEvidence, ManifestWithWrongLength,
         PartitionToCompact, SmallManifest, SnapshotPastRetention, SnapshotsPastRetentionEvidence,
@@ -65,9 +65,9 @@ const MANIFEST_FRAGMENTATION_SEVERITY_LIMITS: SeverityLimits = SeverityLimits {
     warning: 100,
     critical: 5_000,
 };
-/// Limits for too many equality-delete files that apply to one partition. A reader
-/// applies each of them to all older data files of the partition, so the cost of a read grows with
-/// the square of the commits.
+/// Limits for too many equality-delete files that apply to one data file. A reader applies each of
+/// them to all older data files of the partition, so the cost of a read grows with the square of
+/// the commits.
 const EQUALITY_DELETES_SEVERITY_LIMITS: SeverityLimits = SeverityLimits {
     warning: 100,
     critical: 1_000,
@@ -446,17 +446,38 @@ pub(super) fn snapshots_past_retention(
     })
 }
 
-/// The alive equality-delete files of the current snapshot.
+/// The alive equality-delete files of the current snapshot, and the sequence numbers that decide to
+/// which data files they apply.
+///
+/// An equality-delete file applies to the data files with a smaller data sequence number: those of
+/// its spec and partition value, or all of them if its spec is unpartitioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EqualityDeleteFiles {
     count: u64,
     /// `None` once a file lacks its record count.
     records: Option<i64>,
     bytes: i64,
-    /// The files of an unpartitioned spec, which apply to every partition.
-    unpartitioned: u64,
-    /// The number of other files by partition: spec id and partition value, `None` where unknown.
-    by_partition: HashMap<(Option<i32>, Option<Struct>), u64>,
+    /// The sequence numbers of the files of an unpartitioned spec.
+    unpartitioned: Vec<i64>,
+    /// By spec id, `None` if unknown, and partition value, empty if unknown.
+    partitions: HashMap<Option<i32>, HashMap<Struct, PartitionSequenceNumbers>>,
+}
+
+/// The data sequence numbers of the files of one partition.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PartitionSequenceNumbers {
+    /// `None` without a data file.
+    oldest_data_file: Option<i64>,
+    equality_delete_files: Vec<i64>,
+}
+
+impl PartitionSequenceNumbers {
+    fn add_data_file(&mut self, sequence_number: i64) {
+        self.oldest_data_file = Some(
+            self.oldest_data_file
+                .map_or(sequence_number, |oldest| oldest.min(sequence_number)),
+        );
+    }
 }
 
 impl Default for EqualityDeleteFiles {
@@ -465,64 +486,126 @@ impl Default for EqualityDeleteFiles {
             count: 0,
             records: Some(0),
             bytes: 0,
-            unpartitioned: 0,
-            by_partition: HashMap::new(),
+            unpartitioned: Vec::new(),
+            partitions: HashMap::new(),
         }
     }
 }
 
 impl EqualityDeleteFiles {
     /// Count an alive equality-delete entry of `spec_id` whose file has `bytes` bytes.
-    /// `is_unpartitioned` tells whether the spec is.
+    /// `is_unpartitioned` tells whether the spec is. A file without a `sequence_number` applies to
+    /// no data file.
     pub(super) fn add(
         &mut self,
         entry: &ManifestEntryStats<'_>,
         bytes: i64,
+        sequence_number: Option<i64>,
         spec_id: Option<i32>,
         is_unpartitioned: bool,
     ) {
         self.count += 1;
-        if is_unpartitioned {
-            self.unpartitioned += 1;
-        } else {
-            *self
-                .by_partition
-                .entry((spec_id, entry.partition.cloned()))
-                .or_default() += 1;
-        }
         add(
             &mut self.records,
             entry.record_count.filter(|count| *count >= 0),
         );
         self.bytes = self.bytes.saturating_add(bytes);
+        let Some(sequence_number) = sequence_number else {
+            return;
+        };
+        if is_unpartitioned {
+            self.unpartitioned.push(sequence_number);
+        } else {
+            self.update_partition(spec_id, entry.partition, |partition| {
+                partition.equality_delete_files.push(sequence_number);
+            });
+        }
+    }
+
+    /// Note an alive data file of `spec_id` in `partition`. Every delete file applies to a file
+    /// without a `sequence_number`.
+    pub(super) fn add_data_file(
+        &mut self,
+        partition: Option<&Struct>,
+        sequence_number: Option<i64>,
+        spec_id: Option<i32>,
+    ) {
+        self.update_partition(spec_id, partition, |partition| {
+            partition.add_data_file(sequence_number.unwrap_or(i64::MIN));
+        });
+    }
+
+    fn update_partition(
+        &mut self,
+        spec_id: Option<i32>,
+        partition: Option<&Struct>,
+        update: impl FnOnce(&mut PartitionSequenceNumbers),
+    ) {
+        let unknown = Struct::empty();
+        let partition = partition.unwrap_or(&unknown);
+        let partitions = self.partitions.entry(spec_id).or_default();
+        // Clones the partition value only for the first file of a partition.
+        if let Some(numbers) = partitions.get_mut(partition) {
+            update(numbers);
+        } else {
+            update(partitions.entry(partition.clone()).or_default());
+        }
     }
 
     pub(super) fn merge(&mut self, other: Self) {
         self.count += other.count;
         add(&mut self.records, other.records);
         self.bytes = self.bytes.saturating_add(other.bytes);
-        self.unpartitioned += other.unpartitioned;
-        for (partition, files) in other.by_partition {
-            *self.by_partition.entry(partition).or_default() += files;
+        self.unpartitioned.extend(other.unpartitioned);
+        for (spec_id, partitions) in other.partitions {
+            let merged = self.partitions.entry(spec_id).or_default();
+            for (partition, numbers) in partitions {
+                let partition = merged.entry(partition).or_default();
+                if let Some(oldest) = numbers.oldest_data_file {
+                    partition.add_data_file(oldest);
+                }
+                partition
+                    .equality_delete_files
+                    .extend(numbers.equality_delete_files);
+            }
         }
     }
 
-    /// The most files that apply to one partition.
-    fn max_per_partition(&self) -> u64 {
-        self.unpartitioned + self.by_partition.values().max().copied().unwrap_or(0)
+    /// The most files that apply to one data file. In each partition, that is the oldest one.
+    fn max_per_data_file(&self) -> u64 {
+        let mut unpartitioned = self.unpartitioned.clone();
+        unpartitioned.sort_unstable();
+        self.partitions
+            .values()
+            .flat_map(HashMap::values)
+            .filter_map(|partition| {
+                let oldest = partition.oldest_data_file?;
+                let of_partition = partition
+                    .equality_delete_files
+                    .iter()
+                    .filter(|delete| **delete > oldest)
+                    .count();
+                let of_every_partition =
+                    unpartitioned.len() - unpartitioned.partition_point(|delete| *delete <= oldest);
+                Some(to_u64(of_partition + of_every_partition))
+            })
+            .max()
+            .unwrap_or(0)
     }
 }
 
-/// [`FindingDetails::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
-/// The severity follows the most files that apply to one partition
+/// [`FindingDetails::EqualityDeletes`] if at least [`DELETE_FILE_THRESHOLD`] of the live
+/// equality-delete `files` apply to one data file: from this number on, compaction selects a data
+/// file for its delete files. The severity follows how many do
 /// ([`EQUALITY_DELETES_SEVERITY_LIMITS`]).
 pub(super) fn equality_deletes(files: &EqualityDeleteFiles) -> Option<Finding> {
-    if files.count == 0 {
+    let max_per_data_file = files.max_per_data_file();
+    if max_per_data_file < DELETE_FILE_THRESHOLD.into() {
         return None;
     }
     let severity_basis = EQUALITY_DELETES_SEVERITY_LIMITS.basis(
-        SeverityMetric::MaxEqualityDeleteFilesPerPartition,
-        files.max_per_partition(),
+        SeverityMetric::MaxEqualityDeleteFilesPerDataFile,
+        max_per_data_file,
     );
     Some(Finding {
         details: FindingDetails::EqualityDeletes {
@@ -530,6 +613,9 @@ pub(super) fn equality_deletes(files: &EqualityDeleteFiles) -> Option<Finding> {
                 count: files.count,
                 records: files.records,
                 bytes: files.bytes,
+            },
+            thresholds: EqualityDeletesThresholds {
+                min_delete_files: DELETE_FILE_THRESHOLD,
             },
         },
         severity: severity_basis.severity(),
@@ -728,14 +814,14 @@ pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Opti
     Some(Finding {
         details: FindingDetails::FilesToCompact {
             evidence: FilesToCompactEvidence {
-                groups: groups.len(),
-                files: files_count,
+                partitions: groups.len(),
+                count: files_count,
                 bytes,
                 examples: groups
                     .into_iter()
                     .take(MAX_EXAMPLES)
                     .map(|files| PartitionToCompact {
-                        files: files.count,
+                        count: files.count,
                         bytes: files.bytes,
                     })
                     .collect(),
@@ -902,7 +988,7 @@ mod tests {
     fn small_manifests_that_pack_into_fewer_are_a_finding_with_the_first_five_by_path() {
         let small = (0..7).rev().map(|i| (format!("m{i}"), 1000)).collect();
 
-        let finding = manifest_fragmentation(small, 8000).unwrap();
+        let finding = manifest_fragmentation(small, 4000).unwrap();
 
         assert_eq!(
             json!(finding),
@@ -911,20 +997,20 @@ mod tests {
                 "severity": "info",
                 "severity-basis": {
                     "metric": "excess-manifests",
-                    "value": 6,
+                    "value": 5,
                     "warning": 100,
                     "critical": 5_000,
                 },
                 "evidence": {
                     "count": 7,
                     "bytes": 7000,
-                    "manifests-after-rewrite": 1,
+                    "manifests-after-rewrite": 2,
                     "examples": (0..5)
                     .map(|i| json!({"path": format!("m{i}"), "bytes": 1000}))
                     .collect::<Vec<_>>(),
                 },
                 "thresholds": {
-                    "target-manifest-size-bytes": 8000,
+                    "target-manifest-size-bytes": 4000,
                     "min-manifests": 5,
                 },
             })
@@ -994,6 +1080,7 @@ mod tests {
         ManifestEntryStats {
             alive: true,
             status: None,
+            written_sequence_number: None,
             content,
             file_path: "f",
             file_size_in_bytes: Some(100),
@@ -1537,20 +1624,22 @@ mod tests {
         assert_eq!(result(Some("x"), None), (Severity::Info, 20));
     }
 
-    /// `count` equality-delete files of spec `spec_id` in `partition`.
+    /// One equality-delete file of `spec_id` in `partition` per sequence number. The spec is
+    /// unpartitioned if `partition` is empty.
     fn equality_delete_files(
-        count: usize,
+        sequence_numbers: impl IntoIterator<Item = i64>,
         spec_id: i32,
         partition: &Struct,
     ) -> EqualityDeleteFiles {
         let mut files = EqualityDeleteFiles::default();
-        for _ in 0..count {
+        for sequence_number in sequence_numbers {
             files.add(
                 &ManifestEntryStats {
                     partition: Some(partition),
                     ..entry(DataContentType::EqualityDeletes, Some(10))
                 },
                 100,
+                Some(sequence_number),
                 Some(spec_id),
                 partition.fields().is_empty(),
             );
@@ -1558,24 +1647,39 @@ mod tests {
         files
     }
 
-    #[test]
-    fn no_equality_delete_files_are_no_finding() {
-        assert_eq!(equality_deletes(&EqualityDeleteFiles::default()), None);
+    /// Data files of `spec_id` in `partition`, one per sequence number.
+    fn data_files(
+        sequence_numbers: impl IntoIterator<Item = i64>,
+        spec_id: i32,
+        partition: &Struct,
+    ) -> EqualityDeleteFiles {
+        let mut files = EqualityDeleteFiles::default();
+        for sequence_number in sequence_numbers {
+            files.add_data_file(Some(partition), Some(sequence_number), Some(spec_id));
+        }
+        files
     }
 
-    /// Day 1 has 2 files of spec 0 and 1 of spec 2, day 2 has 1, and the 3 files of the
-    /// unpartitioned spec 1 apply to every partition.
+    fn merged(files: impl IntoIterator<Item = EqualityDeleteFiles>) -> EqualityDeleteFiles {
+        files
+            .into_iter()
+            .fold(EqualityDeleteFiles::default(), |mut merged, files| {
+                merged.merge(files);
+                merged
+            })
+    }
+
+    /// 3 files apply to the data file of day 1: 2 of its partition and 1 of the unpartitioned spec.
+    /// The one of the same day in another spec and the one of day 2 do not.
     #[test]
-    fn equality_delete_files_are_a_finding_with_the_most_per_partition() {
-        let mut files = equality_delete_files(1, 0, &day(1));
-        for other in [
-            equality_delete_files(1, 0, &day(1)),
-            equality_delete_files(1, 2, &day(1)),
-            equality_delete_files(1, 0, &day(2)),
-            equality_delete_files(3, 1, &Struct::empty()),
-        ] {
-            files.merge(other);
-        }
+    fn three_equality_delete_files_that_apply_to_one_data_file_are_a_finding() {
+        let files = merged([
+            data_files([1], 0, &day(1)),
+            equality_delete_files([2, 3], 0, &day(1)),
+            equality_delete_files([4], 1, &Struct::empty()),
+            equality_delete_files([2], 2, &day(1)),
+            equality_delete_files([2], 0, &day(2)),
+        ]);
 
         assert_eq!(
             json!(equality_deletes(&files)),
@@ -1583,25 +1687,123 @@ mod tests {
                 "kind": "equality-deletes",
                 "severity": "info",
                 "severity-basis": {
-                    "metric": "max-equality-delete-files-per-partition",
-                    "value": 5,
+                    "metric": "max-equality-delete-files-per-data-file",
+                    "value": 3,
                     "warning": 100,
                     "critical": 1_000,
                 },
                 "evidence": {
-                    "count": 7,
-                    "records": 70,
-                    "bytes": 700,
+                    "count": 5,
+                    "records": 50,
+                    "bytes": 500,
+                },
+                "thresholds": {
+                    "min-delete-files": 3,
                 },
             })
         );
     }
 
     #[test]
-    fn the_equality_delete_files_of_one_partition_set_the_severity() {
+    fn two_equality_delete_files_are_no_finding() {
+        let files = merged([
+            data_files([1], 0, &day(1)),
+            equality_delete_files([2, 3], 0, &day(1)),
+        ]);
+
+        assert_eq!(equality_deletes(&files), None);
+    }
+
+    /// Compaction wrote the data of day 1 again at 101. Its old delete files stay alive because of
+    /// the older data file of day 2, but apply to nothing.
+    #[test]
+    fn equality_delete_files_of_a_compacted_partition_do_not_count() {
+        let compacted = merged([
+            data_files([101], 0, &day(1)),
+            equality_delete_files(1..=100, 0, &day(1)),
+            data_files([1], 0, &day(2)),
+        ]);
+        assert_eq!(equality_deletes(&compacted), None);
+
+        let with_new_deletes = merged([compacted, equality_delete_files(102..=105, 0, &day(1))]);
+        assert_eq!(with_new_deletes.max_per_data_file(), 4);
+    }
+
+    /// The oldest data file of a partition has the most delete files. A delete file does not apply
+    /// to a data file of the same commit.
+    #[test]
+    fn only_newer_equality_delete_files_apply_to_a_data_file() {
+        let files = merged([
+            data_files([9, 5, 7], 0, &day(1)),
+            equality_delete_files([4, 5, 6, 8], 0, &day(1)),
+        ]);
+
+        assert_eq!(files.max_per_data_file(), 2);
+    }
+
+    /// The oldest data file, at 3, is in the second manifest. 3 delete files of its partition and 2
+    /// unpartitioned ones are newer.
+    #[test]
+    fn files_of_one_partition_are_merged_across_manifests() {
+        let files = merged([
+            data_files([5], 0, &day(1)),
+            data_files([3], 0, &day(1)),
+            data_files([7], 0, &day(1)),
+            equality_delete_files([4], 0, &day(1)),
+            equality_delete_files([6], 0, &day(1)),
+            equality_delete_files([8], 0, &day(1)),
+            equality_delete_files([2], 1, &Struct::empty()),
+            equality_delete_files([9], 1, &Struct::empty()),
+            equality_delete_files([10], 1, &Struct::empty()),
+        ]);
+
+        assert_eq!(files.max_per_data_file(), 5);
+    }
+
+    /// Day 1 has 3 delete files of its own, and no unpartitioned one is newer than its data. Day 2
+    /// has 1 of its own and 4 unpartitioned ones.
+    #[test]
+    fn unpartitioned_equality_delete_files_count_by_the_age_of_each_partition() {
+        let files = merged([
+            data_files([20], 0, &day(1)),
+            equality_delete_files([21, 22, 23], 0, &day(1)),
+            data_files([10], 0, &day(2)),
+            equality_delete_files([11], 0, &day(2)),
+            equality_delete_files([14, 9, 12, 13, 11, 10], 1, &Struct::empty()),
+        ]);
+
+        assert_eq!(files.max_per_data_file(), 5);
+    }
+
+    /// Every delete file applies to a data file without a sequence number, and a delete file
+    /// without one applies to no data file.
+    #[test]
+    fn missing_sequence_numbers() {
+        let mut files = equality_delete_files([1, 2], 0, &day(1));
+        files.add_data_file(Some(&day(1)), None, Some(0));
+        files.add(
+            &ManifestEntryStats {
+                partition: Some(&day(1)),
+                ..entry(DataContentType::EqualityDeletes, Some(10))
+            },
+            100,
+            None,
+            Some(0),
+            false,
+        );
+
+        assert_eq!(files.max_per_data_file(), 2);
+    }
+
+    #[test]
+    fn the_equality_delete_files_of_one_data_file_set_the_severity() {
         let severity = |count| {
-            let mut files = equality_delete_files(count, 0, &day(1));
-            files.merge(equality_delete_files(99, 0, &day(2)));
+            let files = merged([
+                data_files([0], 0, &day(1)),
+                equality_delete_files(1..=count, 0, &day(1)),
+                data_files([0], 0, &day(2)),
+                equality_delete_files(1..=99, 0, &day(2)),
+            ]);
             equality_deletes(&files).unwrap().severity
         };
 
@@ -1613,19 +1815,23 @@ mod tests {
 
     #[test]
     fn a_missing_record_count_stays_null_when_files_are_merged() {
-        let mut files = equality_delete_files(2, 0, &day(1));
         let mut other = EqualityDeleteFiles::default();
         other.add(
             &entry(DataContentType::EqualityDeletes, None),
             100,
             None,
+            None,
             false,
         );
-        files.merge(other);
+        let files = merged([
+            data_files([1], 0, &day(1)),
+            equality_delete_files([2, 3, 4], 0, &day(1)),
+            other,
+        ]);
 
         let finding = equality_deletes(&files).unwrap();
 
-        assert_eq!(json!(finding)["evidence"]["count"], 3);
+        assert_eq!(json!(finding)["evidence"]["count"], 4);
         assert_eq!(
             json!(finding)["evidence"]["records"],
             serde_json::Value::Null
@@ -1721,16 +1927,16 @@ mod tests {
                     "critical": 10_000,
                 },
                 "evidence": {
-                    "groups": 8,
-                    "files": 17,
+                    "partitions": 8,
+                    "count": 17,
                     // 4 of the 5 of day 1; the 2 of days 4 to 8 fill 2 files.
                     "bytes": 50 + 5 * 120 + 181 + 200,
                     "examples": [
-                        {"files": 1, "bytes": 200},
-                        {"files": 1, "bytes": 181},
-                        {"files": 2, "bytes": 120},
-                        {"files": 2, "bytes": 120},
-                        {"files": 2, "bytes": 120},
+                        {"count": 1, "bytes": 200},
+                        {"count": 1, "bytes": 181},
+                        {"count": 2, "bytes": 120},
+                        {"count": 2, "bytes": 120},
+                        {"count": 2, "bytes": 120},
                     ],
                 },
                 "thresholds": {
