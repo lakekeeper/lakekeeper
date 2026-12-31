@@ -21,6 +21,27 @@ Three metrics cover all HTTP traffic:
 !!! tip "Interpreting HTTP request metrics"
     Visualize `axum_http_requests_total` by status code for overall API health. Rising 4XX rates indicate client-side issues; rising 5XX rates indicate server or database problems requiring urgent attention. High `axum_http_requests_pending` counts signal backend bottlenecks — consider scaling Lakekeeper horizontally. For latency, monitor the `le=1` bucket of `axum_http_requests_duration_seconds` as a baseline; spikes typically point to Postgres or upstream service issues.
 
+### Health Check Metrics
+
+The periodic health-check loop exports the last result of every check `/health` reports on the metrics port:
+
+| Metric                                                                    | Type  | Labels             | Description |
+|---------------------------------------------------------------------------|-------|--------------------|-------------|
+| <code class="selectable">lakekeeper_<wbr>health_check_<wbr>up</code>       | Gauge | `service`, `check` | `1` when the check last reported ok, `0` when it reported a problem or ran past its timeout |
+
+`service` and `check` are the names `/health` uses. `catalog` reports `read_pool` and `write_pool`. `secrets` reports `vault` with the Vault KV2 secret backend, and `read_pool` and `write_pool` with the Postgres secret backend. `auth` reports `openfga` with the OpenFGA authorizer and no checks with the allow-all authorizer. When an update runs past its timeout, every check of that service reports `0`, including checks the update did not reach, because its previous answer is no longer current. A check has no series only until the first update completes or times out.
+
+!!! tip "Alerting on dependency health"
+    Kubernetes probes ignore the dependencies (see [Health Endpoints](#health-endpoints)), so this metric is where an outage of Postgres, Vault or OpenFGA alerts. We recommend this rule:
+
+    ```yaml
+    - alert: LakekeeperDependencyDown
+      expr: lakekeeper_health_check_up == 0
+      for: 5m
+    ```
+
+    Also configure a missing-series alert for each expected check. A Postgres outage affects every replica at once, so the alert fires on all of them.
+
 ### Tokio Metrics
 
 Lakekeeper emits all default [Tokio Runtime Metrics](https://github.com/tokio-rs/tokio-metrics?tab=readme-ov-file#runtime-metrics), including "unstable" metrics. A detailed description of these metrics, including how they are derived, can be found in the [tokio_metrics crate documentation](https://docs.rs/tokio-metrics/latest/tokio_metrics/struct.RuntimeMetrics.html#fields).
@@ -186,7 +207,7 @@ A user that the directory does not know gets none of that provider's groups. A g
 
 **Health probe behavior.** Role provider health is intentionally *excluded* from the `/health` endpoint. The periodic health-check loop still calls `update_health` on every cycle, which drives reconnection attempts and keeps `lakekeeper_role_provider_up` current. An unreachable provider does **not** fail the pod's liveness or readiness probe. Lakekeeper keeps serving the roles it last synced to Postgres (`stale_fallback`). Authorization therefore keeps working during a provider outage, at the cost of potentially stale group memberships.
 
-The Postgres connection differs. If Postgres becomes unreachable, the pod **will** fail its health check (see [Database Monitoring](#database-postgres-monitoring) below). `/health` returns `200 OK` only when the aggregate health state is `ok`. It returns `503 Service Unavailable` when that state is `error` or `unknown`.
+The Postgres connection differs. If Postgres becomes unreachable, `/health` reports it and `lakekeeper_health_check_up{service="catalog"}` is `0` (see [Health Check Metrics](#health-check-metrics)). `/health` returns `200 OK` only when the aggregate health state is `ok`. It returns `503 Service Unavailable` when that state is `error` or `unknown`.
 
 !!! tip "Alerting on role provider health"
     Alert on `lakekeeper_role_provider_up == 0 or absent(lakekeeper_role_provider_up{provider_id="<your-provider>"})` to detect provider outages early. The `== 0` clause alone misses a provider that never reported. The series exists only for the LDAP, Entra ID and Okta providers, and only after the first health-check cycle. Pin the `absent()` clause to the `provider_id`s you expect. A sustained `stale_fallback` rate in `lakekeeper_role_provider_get_roles_duration_seconds` confirms Lakekeeper is falling back to cached roles. Rising `lakekeeper_role_provider_sync_errors_total` means roles are not reaching Postgres. For an LDAP, Entra ID or Okta provider that is a database connectivity or permissions problem. For the OIDC token provider (`persist_token_roles`) it is a failure persisting token roles for definer-view reuse.
@@ -305,6 +326,37 @@ We recommend these settings:
 
 When all API pods are in read-only [maintenance mode](./configuration.md#maintenance-mode), the endpoint reports no tasks (`0`, and `null` for `oldest-due-seconds`), so KEDA starts no new workers. Workers that already run keep taking tasks. Like `/metrics`, the endpoint has no authentication and shows only counts. We recommend keeping the metrics port inside the cluster.
 
+## Health Endpoints
+
+Lakekeeper serves three unauthenticated health endpoints on the API port (`LAKEKEEPER__LISTEN_PORT`, default `8181`). Headless workers that do not serve the catalog API serve the same three:
+
+| Endpoint       | Kubernetes probe | Question it answers |
+|----------------|------------------|---------------------|
+| `/health/live`  | liveness         | Would restarting this process help? It returns `200` while the process answers. |
+| `/health/ready` | readiness        | Should this replica get new requests? It returns `503` once shutdown started, while the replica drains running tasks. |
+| `/health`       | none             | What is the overall status of the process and the dependencies it checks (catalog, secret store and authorizer)? It returns `200` when every check is healthy, and `503` when one is unhealthy or unknown. |
+
+Readiness ignores Postgres, Vault and OpenFGA on purpose. Every replica shares them, so failing readiness would remove the whole Service at once: clients would get connection errors instead of Lakekeeper's own errors, and rollouts would stall. Alert on the [health check metrics](#health-check-metrics) instead. Liveness needs to check nothing beyond the answer, because the process exits when one of its background services ends.
+
+`/health` still works as a probe for existing deployments, but it returns `503` on a dependency error: a failure of a shared dependency such as Postgres, Vault or OpenFGA can take every replica out at once, while an isolated failure such as one replica's exhausted Postgres connection pool removes only that replica.
+
+When a stop signal, the idle exit timer or the maximum lifetime ends a process, it keeps serving for 5 seconds after readiness turned `503` before it closes the listener, so Kubernetes can remove the replica from the Service first. The 5 seconds count from the moment readiness turns `503`, so when draining running tasks took longer than that, the process skips the wait and proceeds with shutdown. It still waits for its other services to stop, such as an HTTP connection draining.
+
+```yaml title="Example Kubernetes probes"
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: 8181
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: 8181
+  periodSeconds: 1
+  failureThreshold: 2
+```
+
+The readiness probe has to observe the `503` within the 5-second window. The example checks every second and fails after two consecutive failures. Kubernetes also needs time to propagate the endpoint removal to the nodes.
+
 ## Database (Postgres) Monitoring
 
 Postgres is Lakekeeper's primary backend. Use [postgres_exporter](https://github.com/prometheus-community/postgres_exporter) for database-internal signals — kube-state-metrics covers Kubernetes API object state (pods, deployments, nodes) but not Postgres internals.
@@ -333,21 +385,8 @@ If you run Postgres via the [CloudNativePG](https://cloudnative-pg.io/) operator
 !!! tip "Alerting on pool saturation"
     Utilization `lakekeeper_catalog_pg_pool_connections{state="in_use"} / lakekeeper_catalog_pg_pool_max_connections` approaching `1` is the leading edge of exhaustion. Any nonzero rate on `lakekeeper_catalog_pg_pool_acquire_timeouts_total` means requests are already being delayed or failing — alert on it. The gauges are sampled every 15s, so brief spikes may be smoothed; the timeout counter captures every occurrence. The counter covers transaction acquisition (the path catalog reads and writes use), not ad-hoc direct-pool queries.
 
-!!! warning
-    Lakekeeper's `/health` endpoint checks the database connection. If Postgres becomes unreachable or runs out of connections, `/health` returns `503 Service Unavailable`, so standard Kubernetes HTTP probes fail and the pod is marked unhealthy or unready.
-
-Use `/health` for readiness probes when traffic should only be sent to pods with a healthy Postgres connection. It is also suitable as a liveness probe if your deployment wants Kubernetes to restart pods whose database-dependent health remains unhealthy.
-
-```yaml title="Example Kubernetes probes"
-livenessProbe:
-  httpGet:
-    path: /health
-    port: 8181
-readinessProbe:
-  httpGet:
-    path: /health
-    port: 8181
-```
+!!! note
+    `/health` includes the database check: if Postgres becomes unreachable or runs out of connections, it returns `503 Service Unavailable`. Kubernetes probes use `/health/live` and `/health/ready`, which do not fail on dependencies, so alert on `lakekeeper_health_check_up{service="catalog"}` as described in [Health Check Metrics](#health-check-metrics).
 
 ## Kubernetes and Resource Monitoring
 

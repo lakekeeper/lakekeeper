@@ -25,7 +25,7 @@ use lakekeeper::{
             RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
         },
         events::context::authz_to_error_no_audit,
-        health::Health,
+        health::{Health, HealthStatus},
         requested_objects::TagsOfRequestedObjects,
     },
     tokio::sync::RwLock,
@@ -74,7 +74,10 @@ impl OpenFGAAuthorizer {
         Self {
             client,
             client_higher_consistency,
-            health: Arc::new(RwLock::new(vec![])),
+            health: Arc::new(RwLock::new(vec![Health::now(
+                "openfga",
+                HealthStatus::Unknown,
+            )])),
             server_id,
         }
     }

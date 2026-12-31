@@ -7,6 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::RwLock, time::Sleep};
 use uuid::Uuid;
 use vaultrs::{
+    api::sys::requests::ReadHealthRequest,
     client::{Client, VaultClient},
     error::ClientError,
 };
@@ -165,7 +166,10 @@ impl SecretsState {
             secret_mount: secret_mount.clone(),
             vault_user: user.clone(),
             vault_password: password.clone(),
-            health: Arc::default(),
+            health: Arc::new(RwLock::new(vec![Health::now(
+                "vault",
+                HealthStatus::Unknown,
+            )])),
         };
         slf.login_task().await?;
         Ok(slf)
@@ -230,7 +234,7 @@ impl HealthExt for SecretsState {
 
     async fn update_health(&self) {
         let handle = self.vault_client.read().await;
-        let t = vaultrs::sys::health(&*handle).await;
+        let t = vaultrs::api::exec_with_no_result(&*handle, vault_health_request()).await;
         match t {
             Ok(_) => {
                 tracing::debug!("Vault is healthy");
@@ -242,6 +246,17 @@ impl HealthExt for SecretsState {
             }
         }
     }
+}
+
+/// Vault's health request. Standby and performance-standby nodes answer 200 too, so an
+/// HA Vault behind a load balancer is healthy as long as some node can serve. A sealed or
+/// uninitialised cluster, and a standby that lost its leader, still fail.
+fn vault_health_request() -> ReadHealthRequest {
+    ReadHealthRequest::builder()
+        .standbyok(true)
+        .perfstandbyok(true)
+        .build()
+        .expect("the Vault health request has no required fields")
 }
 
 async fn set_vault_health(health: &Arc<RwLock<Vec<Health>>>, status: HealthStatus) {
@@ -280,6 +295,13 @@ mod tests {
         let entries = health.read().await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].status(), HealthStatus::Healthy);
+    }
+
+    #[test]
+    fn vault_health_request_accepts_standby_nodes() {
+        let request = vault_health_request();
+        assert_eq!(request.standbyok, Some(true));
+        assert_eq!(request.perfstandbyok, Some(true));
     }
 
     mod kv2_integration_tests {

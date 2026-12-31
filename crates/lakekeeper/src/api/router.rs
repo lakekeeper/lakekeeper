@@ -268,7 +268,7 @@ pub async fn new_full_router<
             .layer(maybe_auth_layer),
     )
     // Add health later so that it is not authenticated
-    .route("/health", health_route(service_health_provider));
+    .merge(health_routes(service_health_provider));
 
     let router = maybe_merge_swagger_router(
         router,
@@ -355,14 +355,46 @@ fn health_route<S: Clone + Send + Sync + 'static>(
     })
 }
 
-/// Build a minimal router that exposes only `/health`.
+/// Liveness: answers `200` as long as the process runs and the listener accepts
+/// connections. Background services run under one supervisor, so a process whose
+/// work ended exits; nothing else would be fixed by a restart.
+fn liveness_route<S: Clone + Send + Sync + 'static>() -> axum::routing::MethodRouter<S> {
+    get(|| async { StatusCode::OK })
+}
+
+/// Readiness: answers `503` once shutdown has started, so a draining replica gets no
+/// new requests. Dependencies are deliberately ignored: every replica shares them, so
+/// failing on them would take the whole Service out.
+fn readiness_route<S: Clone + Send + Sync + 'static>(
+    service_health_provider: ServiceHealthProvider,
+) -> axum::routing::MethodRouter<S> {
+    get(move || async move {
+        if service_health_provider.readiness().is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    })
+}
+
+/// The unauthenticated health endpoints, mounted outside the authentication layer.
+fn health_routes<S: Clone + Send + Sync + 'static>(
+    service_health_provider: ServiceHealthProvider,
+) -> Router<S> {
+    Router::new()
+        .route("/health", health_route(service_health_provider.clone()))
+        .route("/health/live", liveness_route())
+        .route("/health/ready", readiness_route(service_health_provider))
+}
+
+/// Build a minimal router that exposes only the health endpoints.
 ///
 /// Used by headless worker deployments (`LAKEKEEPER__SERVE_HTTP_API=false`)
-/// that run background task-queue workers without the catalog API. The endpoint
-/// gives liveness/readiness probes something to hit; it is unauthenticated,
+/// that run background task-queue workers without the catalog API. The endpoints
+/// give liveness/readiness probes something to hit; they are unauthenticated,
 /// exactly like `/health` on the full router.
 pub fn new_health_router(service_health_provider: ServiceHealthProvider) -> Router {
-    Router::new().route("/health", health_route(service_health_provider))
+    health_routes(service_health_provider)
 }
 
 fn health_response(health: HealthState) -> axum::response::Response {
@@ -757,7 +789,7 @@ mod test {
 
     use crate::{
         config::MaintenanceMode,
-        service::health::{Health, HealthState, HealthStatus, ServiceHealthProvider},
+        service::health::{Health, HealthState, HealthStatus, Readiness, ServiceHealthProvider},
     };
 
     /// The request-id layers in the order `new_full_router` stacks them, around a handler that
@@ -1006,27 +1038,29 @@ mod test {
     }
 
     #[tokio::test]
-    async fn new_health_router_serves_only_health() {
+    async fn new_health_router_serves_the_health_endpoints() {
+        let readiness = Readiness::new();
         // No providers → `collect_health` reports healthy.
-        let app = super::new_health_router(ServiceHealthProvider::new(vec![], 60));
+        let app = super::new_health_router(
+            ServiceHealthProvider::new(vec![], 60).with_readiness(readiness.clone()),
+        );
 
+        for (uri, expected) in [
+            ("/health", StatusCode::OK),
+            ("/health/live", StatusCode::OK),
+            ("/health/ready", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+        }
+
+        // The worker router mounts nothing but the health endpoints.
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let body: HealthState = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body.health, HealthStatus::Healthy);
-
-        // The worker router mounts nothing but `/health`.
-        let response = app
             .oneshot(
                 Request::builder()
                     .uri("/catalog/v1/config")
@@ -1036,6 +1070,22 @@ mod test {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // A stopping process still answers liveness and the overall status, and fails
+        // readiness.
+        readiness.mark_stopping();
+        for (uri, expected) in [
+            ("/health", StatusCode::OK),
+            ("/health/live", StatusCode::OK),
+            ("/health/ready", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+        }
     }
 
     #[cfg(feature = "open-api")]

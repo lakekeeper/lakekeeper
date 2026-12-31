@@ -98,12 +98,13 @@ pub(crate) fn stop_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
 /// runs. A drain after a signal waits at most `drain_timeout`; with a zero timeout, workers stop
 /// picking and this returns at once. A drain after a timer waits without a deadline until a
 /// signal caps it at `drain_timeout` from then. A second signal or a cancellation of
-/// `cancellation_token` returns at once.
+/// `cancellation_token` returns at once. Readiness turns not-ready before the drain starts.
 pub(crate) async fn wait_for_stop_and_drain(
     control: &TaskRunnerControl,
     settings: DrainSettings,
     signals: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     cancellation_token: &crate::CancellationToken,
+    readiness: &crate::service::health::Readiness,
 ) -> StopReason {
     let lifetime_end = settings.max_lifetime.map(|d| Instant::now() + d);
     let reason = tokio::select! {
@@ -112,6 +113,9 @@ pub(crate) async fn wait_for_stop_and_drain(
         () = sleep_until(lifetime_end) => StopReason::Lifetime,
         () = wait_until_idle(control, settings.idle_exit_after) => StopReason::Idle,
     };
+    // The process stops accepting new requests from here on, even while it keeps
+    // serving to drain running tasks.
+    readiness.mark_stopping();
     match reason {
         StopReason::Signal => tracing::info!("Shutdown signal received"),
         StopReason::Idle => tracing::info!("No task ran for the idle exit time, stopping"),
@@ -213,7 +217,7 @@ mod tests {
         super::{ArcTaskRunnerControl, admit_pick, end_task, run_as_worker},
         *,
     };
-    use crate::CancellationToken;
+    use crate::{CancellationToken, service::health::Readiness};
 
     fn settings(
         drain_timeout: u64,
@@ -269,6 +273,7 @@ mod tests {
         signals: tokio::sync::mpsc::UnboundedSender<()>,
         signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
         token: CancellationToken,
+        readiness: Readiness,
         created: Instant,
     }
 
@@ -287,6 +292,7 @@ mod tests {
                 signals,
                 signal_rx: Some(signal_rx),
                 token,
+                readiness: Readiness::new(),
                 created: Instant::now(),
             }
         }
@@ -297,10 +303,12 @@ mod tests {
             let control = Arc::clone(&self.control);
             let mut signals = self.signal_rx.take().unwrap();
             let token = self.token.clone();
+            let readiness = self.readiness.clone();
             let created = self.created;
             tokio::spawn(async move {
                 let reason =
-                    wait_for_stop_and_drain(&control, settings, &mut signals, &token).await;
+                    wait_for_stop_and_drain(&control, settings, &mut signals, &token, &readiness)
+                        .await;
                 (reason, (Instant::now() - created).as_secs())
             })
         }
@@ -320,10 +328,17 @@ mod tests {
         let (signals, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
         let token = CancellationToken::new();
         let drain_token = token.clone();
+        let readiness = Readiness::new();
         let drain = tokio::spawn(async move {
             let start = Instant::now();
-            let reason =
-                wait_for_stop_and_drain(&control, settings, &mut signal_rx, &drain_token).await;
+            let reason = wait_for_stop_and_drain(
+                &control,
+                settings,
+                &mut signal_rx,
+                &drain_token,
+                &readiness,
+            )
+            .await;
             (reason, (Instant::now() - start).as_secs())
         });
         (drain, signals, token)
@@ -358,6 +373,22 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(h.control.running_tasks(), 0);
         assert!(h.finished.try_recv().is_err());
+    }
+
+    /// Readiness turns not-ready as soon as the signal arrives, not when the drain ends: a
+    /// pod that is draining must get no new traffic.
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_makes_the_process_not_ready_while_it_drains() {
+        let mut h = Harness::new();
+        h.work.send(300).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(h.readiness.is_ready());
+        let drain = h.start(settings(60, None, None));
+        h.signals.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!h.readiness.is_ready());
+        assert!(!drain.is_finished());
+        assert_eq!(drain.await.unwrap(), (StopReason::Signal, 60));
     }
 
     #[tokio::test(start_paused = true)]
