@@ -27,6 +27,7 @@ use crate::{
 #[derive(Clone)]
 pub struct CommitTransactionEvent {
     pub warehouse_id: WarehouseId,
+    /// The request the commit applied: the client's, with the stored snapshot times and parents.
     pub request: Arc<CommitTransactionRequest>,
     pub commits: Arc<Vec<CommitContext>>,
     pub request_metadata: ArcRequestMetadata,
