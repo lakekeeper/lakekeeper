@@ -98,8 +98,8 @@ impl middle::TokenSource for TokenFile {
         &self,
         _context: &middle::TokenContext,
     ) -> Result<middle::AccessToken, middle::SourceError> {
-        // middle asks when the token is due, so every call reads the file. Lakekeeper never calls
-        // `invalidate`, so a token that OpenFGA rejects is not read again before that.
+        // middle asks when the token is due or when a rejection requests a new token, so every call
+        // reads the file.
         Ok(self.read_token().await?)
     }
 }
@@ -385,9 +385,10 @@ mod tests {
         );
     }
 
-    /// Documents middle's behaviour when `invalidate` is called: it asks the source again at once.
-    /// Lakekeeper never calls `invalidate`, so in Lakekeeper a token that `OpenFGA` rejects is
-    /// replaced only when it is due.
+    /// Verifies that middle asks the source for a new token when `invalidate` is called and the
+    /// next request waits for it. middle waits at least one second after the rejected token was
+    /// requested, and longer after repeated rejections.
+    /// `OpenFgaAuthService` calls `invalidate` when OpenFGA answers `UNAUTHENTICATED`.
     #[tokio::test(start_paused = true)]
     async fn test_middle_reads_the_file_again_when_invalidate_is_called() {
         let file = token_file("first-token");

@@ -215,7 +215,7 @@ Lakekeeper decides from the shape of the token whether it reads `exp`:
 
 If a read fails, Lakekeeper keeps the last token until its lifetime ends, and tries again meanwhile. The lifetime ends at the refresh interval after the read, or at the JWT's exp if that comes first. After that, requests to OpenFGA fail until a read succeeds.
 
-Replace the file atomically: write the new token to a temporary file, then rename it over the old one. Kubernetes does this for projected volumes. Lakekeeper does not read the file again when OpenFGA rejects the token, so a rejected token stays in use until Lakekeeper next reads the file.
+Replace the file atomically: write the new token to a temporary file, then rename it over the old one. Kubernetes does this for projected volumes. When OpenFGA answers a request with `UNAUTHENTICATED`, Lakekeeper reads the file again before sending the next request. It waits at least one second after requesting the rejected token, and longer after repeated rejections.
 
 ### Startup
 
