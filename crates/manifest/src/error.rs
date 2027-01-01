@@ -1,3 +1,4 @@
+use apache_avro::error::Details;
 use lakekeeper_io::ReadError as IoReadError;
 pub use lakekeeper_io::{
     DeleteBatchError, DeleteError, IOError, InternalError, InvalidLocationError, RetryableError,
@@ -52,6 +53,21 @@ impl From<String> for Refusal {
 impl From<&str> for Refusal {
     fn from(reason: &str) -> Self {
         reason.to_string().into()
+    }
+}
+
+/// Why apache-avro does not decode a record.
+impl From<apache_avro::Error> for Refusal {
+    fn from(error: apache_avro::Error) -> Self {
+        match error.details() {
+            Details::MemoryAllocation { maximum, .. } => Self::too_large(format!(
+                "a record takes more than {maximum} bytes of memory"
+            )),
+            Details::DecodeRecursionLimit { maximum } => Self::too_large(format!(
+                "a record holds more than {maximum} levels of values inside each other"
+            )),
+            _ => error.to_string().into(),
+        }
     }
 }
 
@@ -115,6 +131,9 @@ pub enum ReadError {
     ParseError(#[from] ParseError),
     #[error("{0}")]
     InternalError(#[from] InternalError),
+    /// The caller stopped reading.
+    #[error("{0}")]
+    Cancelled(#[from] CancelledError),
 }
 
 impl From<IoReadError> for ReadError {
@@ -131,7 +150,7 @@ impl RetryableError for ReadError {
         match self {
             ReadError::InvalidLocationError(e) => e.retryable_error_kind(),
             ReadError::IOError(e) => e.kind().retryable_error_kind(),
-            ReadError::ParseError(_) => RetryableErrorKind::Permanent,
+            ReadError::ParseError(_) | ReadError::Cancelled(_) => RetryableErrorKind::Permanent,
             ReadError::InternalError(e) => e.retryable,
         }
     }

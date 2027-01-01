@@ -8,6 +8,8 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
+use crate::error::CancelledError;
+
 /// Information about a sub-tracker
 #[derive(Debug)]
 struct SubTrackerInfo {
@@ -219,6 +221,17 @@ impl ProgressTracker {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancellation_token.is_cancelled()
+    }
+
+    /// Fails once the operation has been cancelled, so that a long computation can stop with `?`.
+    ///
+    /// # Errors
+    /// Returns a [`CancelledError`] if the operation has been cancelled.
+    pub fn check_cancelled(&self) -> Result<(), CancelledError> {
+        if self.is_cancelled() {
+            return Err(CancelledError {});
+        }
+        Ok(())
     }
 
     /// Cancel the operation

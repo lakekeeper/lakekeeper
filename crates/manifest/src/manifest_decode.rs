@@ -16,12 +16,17 @@ use iceberg::spec::{
 
 use crate::{
     avro_file::AvroFile,
-    error::{ParseErrors, ReadError},
+    error::{ParseErrors, ReadError, Refusal},
     manifest_layout::{EntryLayout, ListEntry, ListLayout, integer},
 };
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The most memory the entries of a manifest list may take, as callers of the readers hold all of
+/// them: enough for a million manifests with paths of 150 bytes. The rewriter holds one entry at a
+/// time and has the limit to accept the same files.
+pub(crate) const MAX_LIST_ENTRIES_BYTES: usize = 320 * 1024 * 1024;
 
 /// The fields of a manifest list entry needed to list a table's files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +135,8 @@ impl<'a> From<ManifestEntryStats<'a>> for ManifestEntryPaths<'a> {
 /// Decodes the manifest list in `bytes` and passes each entry to `visit`.
 ///
 /// # Errors
-/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no manifest path, or the first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file, an entry has no
+/// manifest path or the entries take more than 335,544,320 bytes, or the first error of `visit`.
 pub fn visit_manifest_list(
     bytes: &[u8],
     path: &str,
@@ -143,8 +148,8 @@ pub fn visit_manifest_list(
 /// [`visit_manifest_list`] with the content, sequence number, snapshot and counts of each entry.
 ///
 /// # Errors
-/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no manifest path, or the first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file, an entry has no
+/// manifest path or the entries take more than 335,544,320 bytes, or the first error of `visit`.
 pub fn visit_manifest_list_full(
     bytes: &[u8],
     path: &str,
@@ -153,8 +158,10 @@ pub fn visit_manifest_list_full(
     let errors = ParseErrors::manifest_list(path);
     let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
     let layout = ListLayout::of(&file.schema).map_err(|e| errors.of(e))?;
+    let mut entries_bytes = 0;
     for_each_record(&file, &errors, |mut record| {
         let entry = layout.entry(&mut record).map_err(|e| errors.of(e))?;
+        add_list_entry_bytes(&mut entries_bytes, &entry).map_err(|e| errors.of(e))?;
         visit(entry.into())
     })
 }
@@ -213,6 +220,21 @@ pub fn visit_manifest_stats(
             partition: partition.as_ref(),
         })
     })
+}
+
+/// Adds the memory `entry` takes as a [`ManifestListEntryFull`] to `total`, that of the entries
+/// before it. Fails past [`MAX_LIST_ENTRIES_BYTES`].
+pub(crate) fn add_list_entry_bytes(
+    total: &mut usize,
+    entry: &ListEntry<'_>,
+) -> Result<(), Refusal> {
+    *total += size_of::<ManifestListEntryFull>() + entry.manifest_path.len();
+    if *total > MAX_LIST_ENTRIES_BYTES {
+        return Err(Refusal::too_large(format!(
+            "the entries of the manifest list take more than {MAX_LIST_ENTRIES_BYTES} bytes of memory"
+        )));
+    }
+    Ok(())
 }
 
 /// Decodes each record of `file` and passes it to `visit`. A block of no records is skipped.

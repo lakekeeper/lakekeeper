@@ -28,7 +28,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "^1.0"
-apache-avro = "0.22.0"
+apache-avro = "0.23.0"
 assert-json-diff = "2.0.2"
 async-channel = { version = "2.3.1" }
 async-compression = { version = "^0.4", features = ["tokio", "gzip"] }
@@ -116,7 +116,7 @@ hyper-util = { version = "0.1.20", features = [
     "service",
     "tokio",
 ] }
-iceberg = { git = "https://github.com/lakekeeper/iceberg-rust.git", rev = "8392f78b80e176b8c557d4dd8cd0a3ad8574f795" }
+iceberg = { git = "https://github.com/lakekeeper/iceberg-rust.git", rev = "3fd6257394d759af0ca91d9fef8cce00507d4a4f" }
 inventory = "0.3.24"
 iso8601 = "0.6.2"
 itertools = "0.14.0"

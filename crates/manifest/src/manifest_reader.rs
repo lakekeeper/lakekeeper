@@ -111,7 +111,16 @@ pub enum ManifestReaderError {
     #[error("{0}")]
     Cancelled(#[from] CancelledError),
     #[error("{0}")]
-    ReadFailed(#[from] ReadError),
+    ReadFailed(ReadError),
+}
+
+impl From<ReadError> for ManifestReaderError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Cancelled(e) => Self::Cancelled(e),
+            e => Self::ReadFailed(e),
+        }
+    }
 }
 
 /// What reading a manifest needs: its path, and the length its manifest list records, which
@@ -472,6 +481,33 @@ mod tests {
                 value: 3000,
                 actual_length: 3000
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parse_that_stops_when_cancelled_is_reported_as_cancelled() {
+        let io = MemoryStorage::new_isolated();
+        let path = "memory://t/metadata/m0.avro".to_string();
+        io.write(&path, vec![0; 10].into()).await.unwrap();
+        let reader = ManifestReader::new(MemoryIo(io), ParseSlots::new(false));
+        let tracker = ProgressTracker::default();
+        let parse_tracker = tracker.clone();
+
+        let results: Vec<_> = reader
+            .visit_manifests(
+                vec![ManifestRef { path, length: None }],
+                tracker,
+                move |_, _| {
+                    parse_tracker.cancel();
+                    Ok(parse_tracker.check_cancelled()?)
+                },
+            )
+            .collect()
+            .await;
+
+        assert!(
+            matches!(results.as_slice(), [Err(ManifestReaderError::Cancelled(_))]),
+            "{results:?}"
         );
     }
 

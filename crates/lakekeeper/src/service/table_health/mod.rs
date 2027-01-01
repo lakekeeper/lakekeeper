@@ -151,8 +151,8 @@ pub enum FailureReason {
     MissingFileSize { path: String },
     /// A manifest list or manifest can't be parsed, or isn't below the table location.
     MetadataUnreadable { path: String },
-    /// A manifest list or manifest is larger than a size limit of the reader: a block or the
-    /// writer schema of the file. The file can be valid.
+    /// A manifest list or manifest is larger than a size limit of the reader: a block, a record or
+    /// the writer schema of the file, or all entries of a manifest list. The file can be valid.
     MetadataTooLarge { path: String },
     /// metadata.json, the manifest list or a manifest doesn't exist.
     MetadataMissing { path: String },

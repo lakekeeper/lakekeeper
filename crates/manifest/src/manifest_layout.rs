@@ -9,7 +9,7 @@
 use apache_avro::{
     Schema,
     schema::{RecordField, UnionSchema},
-    types::Value,
+    types::{Value, ValueKind},
 };
 use iceberg::{
     metadata_columns::{RESERVED_COL_NAME_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_PATH},
@@ -267,7 +267,12 @@ impl ListLayout {
         );
         let manifest_path = match manifest_path {
             Some(Value::String(path)) => path,
-            other => return Err(format!("field `manifest_path` is not a string: {other:?}")),
+            other => {
+                return Err(format!(
+                    "field `manifest_path` is not a string: {:?}",
+                    other.as_deref().map(ValueKind::from)
+                ));
+            }
         };
         Ok(ListEntry {
             manifest_path,
@@ -422,7 +427,8 @@ impl EntryLayout {
             Some(Value::String(path)) => path,
             other => {
                 return Err(format!(
-                    "field `data_file.file_path` is not a string: {other:?}"
+                    "field `data_file.file_path` is not a string: {:?}",
+                    other.as_deref().map(ValueKind::from)
                 ));
             }
         };
@@ -563,11 +569,12 @@ impl<'r> Bounds<'r> {
         let mut found = None;
         for (index, entry) in entries.iter().enumerate() {
             let Value::Record(_) = unwrapped(entry) else {
-                return Err(format!("holds an entry that is not a record: {entry:?}"));
+                let kind = ValueKind::from(unwrapped(entry));
+                return Err(format!("holds an entry that is not a record: {kind:?}"));
             };
             let Some(entry_key) = record_value(entry, key).and_then(integer) else {
-                let entry_key = record_value(entry, key);
-                return Err(format!("holds a key that is not an integer: {entry_key:?}"));
+                let kind = record_value(entry, key).map(ValueKind::from);
+                return Err(format!("holds a key that is not an integer: {kind:?}"));
             };
             if entry_key == i64::from(column_id) {
                 if found.replace(index).is_some() {
@@ -609,7 +616,10 @@ impl DeleteLayout {
         };
         match values_mut(fields, [Some(self.file_path)]) {
             [Some(Value::String(path))] => Ok(path),
-            [other] => Err(format!("field `file_path` is not a string: {other:?}")),
+            [other] => Err(format!(
+                "field `file_path` is not a string: {:?}",
+                other.as_deref().map(ValueKind::from)
+            )),
         }
     }
 }

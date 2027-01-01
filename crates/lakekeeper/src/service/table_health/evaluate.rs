@@ -135,15 +135,9 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     let metadata_file_bytes = to_i64(metadata_file_bytes);
 
     let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(EvaluationOutcome::Evaluated(Evaluation {
-            sizes: Sizes {
-                live_metadata_bytes: metadata_file_bytes,
-                ..Sizes::default()
-            },
-            findings: Vec::new(),
-            snapshot_id: None,
-            manifests_read: 0,
-        }));
+        return Ok(EvaluationOutcome::Evaluated(without_snapshot(
+            metadata_file_bytes,
+        )));
     };
     let snapshot_id = snapshot.snapshot_id();
 
@@ -166,12 +160,20 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     // The manifest, not the file: a data file's path usually holds partition values, which are
     // table data, and health needs only `describe`.
     let mut missing_file_size = None;
+    let parse_tracker = tracker.clone();
     let mut reads = std::pin::pin!(reader.visit_manifests(
         manifests,
         tracker.clone(),
         move |bytes, manifest| {
             let listed = listed_by_path.get(&manifest.path).copied();
-            manifest_totals(bytes, manifest, listed, file_sizes, has_delete_manifests)
+            manifest_totals(
+                bytes,
+                manifest,
+                listed,
+                file_sizes,
+                has_delete_manifests,
+                &parse_tracker,
+            )
         },
     ));
     while let Some(read) = reads.next().await {
@@ -231,16 +233,30 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     }))
 }
 
+/// The evaluation of a table without a snapshot: it has only its metadata.json.
+fn without_snapshot(metadata_file_bytes: i64) -> Evaluation {
+    Evaluation {
+        sizes: Sizes {
+            live_metadata_bytes: metadata_file_bytes,
+            ..Sizes::default()
+        },
+        findings: Vec::new(),
+        snapshot_id: None,
+        manifests_read: 0,
+    }
+}
+
 async fn read_manifest_list<P: LakekeeperIoProvider + Clone + 'static>(
     snapshot: &SnapshotRef,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
 ) -> Result<Read<Vec<ManifestListEntryFull>>, ManifestReaderError> {
+    let parse_tracker = tracker.clone();
     let lists: Vec<_> = reader
         .visit_manifest_lists(
             vec![snapshot.clone()],
             tracker.clone(),
-            manifest_list_entries,
+            move |bytes, snapshot| manifest_list_entries(bytes, snapshot, &parse_tracker),
         )
         .try_collect()
         .await?;
@@ -333,16 +349,20 @@ impl ListedManifest {
     }
 }
 
-/// The [`ManifestTotals`] of `manifest`, see [`ManifestTotals::add`].
+/// The [`ManifestTotals`] of `manifest`, see [`ManifestTotals::add`]. Stops once `tracker` is
+/// cancelled.
 fn manifest_totals(
     bytes: &[u8],
     manifest: &ManifestRef,
     listed: Option<ListedManifest>,
     file_sizes: FileSizes,
     has_delete_manifests: bool,
+    tracker: &ProgressTracker,
 ) -> Result<ManifestTotals, ReadError> {
     let mut totals = ManifestTotals::default();
     visit_manifest_stats(bytes, &manifest.path, |entry| {
+        // A small file can hold records that take days to decode.
+        tracker.check_cancelled()?;
         totals.add(&entry, listed, file_sizes, has_delete_manifests);
         Ok(())
     })?;
@@ -370,13 +390,15 @@ fn statistics_bytes(metadata: &TableMetadata, snapshot_id: i64) -> Result<i64, S
         })
 }
 
-/// Every entry of a manifest list. A parse function for [`ManifestReader::visit_manifest_lists`].
+/// Every entry of a manifest list. Stops once `tracker` is cancelled.
 fn manifest_list_entries(
     bytes: &[u8],
     snapshot: &SnapshotRef,
+    tracker: &ProgressTracker,
 ) -> Result<Vec<ManifestListEntryFull>, ReadError> {
     let mut entries = Vec::new();
     visit_manifest_list_full(bytes, snapshot.manifest_list(), |entry| {
+        tracker.check_cancelled()?;
         entries.push(entry);
         Ok(())
     })?;
@@ -1675,6 +1697,37 @@ mod tests {
             matches!(result, Err(EvaluationAborted::Cancelled)),
             "{result:?}"
         );
+    }
+
+    /// The time limit cancels the tracker, also while a file is parsed.
+    #[tokio::test]
+    async fn a_cancelled_tracker_stops_the_parse_of_a_file() {
+        let file_io = FileIO::new_with_memory();
+        let manifest = data_manifest(&file_io).await;
+        manifest_list(&file_io, vec![manifest]).await;
+        let read = async |path| file_io.new_input(path).unwrap().read().await.unwrap();
+        let list = read(LIST_PATH).await;
+        let manifest = read(DATA_MANIFEST_PATH).await;
+        let metadata = metadata(HashMap::new(), true);
+        let tracker = ProgressTracker::new();
+        tracker.cancel();
+
+        let parsed = manifest_list_entries(&list, metadata.current_snapshot().unwrap(), &tracker);
+        assert!(matches!(parsed, Err(ReadError::Cancelled(_))), "{parsed:?}");
+
+        let manifest_ref = ManifestRef {
+            path: DATA_MANIFEST_PATH.to_string(),
+            length: None,
+        };
+        let parsed = manifest_totals(
+            &manifest,
+            &manifest_ref,
+            None,
+            FileSizes::of(128),
+            false,
+            &tracker,
+        );
+        assert!(matches!(parsed, Err(ReadError::Cancelled(_))), "{parsed:?}");
     }
 
     fn entry(
