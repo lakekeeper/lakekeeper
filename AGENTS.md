@@ -67,6 +67,9 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 - All crate versions use `version.workspace = true`.
 - Minimize new dependencies — justify additions.
 - Describe current behavior in comments: no "rather than", "instead of", "no longer", "previously", and no plan or task labels. Version changelogs are exempt — stating the delta is their purpose.
+- Keep comments and docs short. Fix unclear text by rewriting or cutting it; make it longer only for a rule the reader acts on.
+- Say each fact in one place and point to it from the others.
+- API doc comments may name Lakekeeper's own actions, the values of the check API, but never an authorizer's actions or relations: the authorizer is pluggable, so the API reader cannot know them.
 
 ## Docs
 
@@ -74,6 +77,9 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 
 - Readers are operators, many not native English speakers. Write plain, full sentences with common words.
 - Lead with what the feature does for the operator, then explain the mechanism roughly.
+- Say what a change gives the operator. Don't describe a useful change as a problem, and don't warn about a case no operator can reach.
+- Write only what the reader can see or do: no implementation words ("permission checks", "in-memory") and no number nobody measured.
+- A release note or upgrade note compares with the last release, never with an unreleased state. Upgrade notes go into the release notes, not onto a docs page.
 - Leave protocol detail (headers, JSON shapes, endpoint paths, error-type lists, formulas) to the API reference, unless the reader must act on it.
 - For a standard feature, link the upstream spec. Don't map which endpoint implements which part of it.
 - Never refer to something the reader can't know ("the endpoint current clients use", "the earlier meaning"). Name it or drop it.
