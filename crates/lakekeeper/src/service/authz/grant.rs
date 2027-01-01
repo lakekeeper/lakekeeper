@@ -1305,7 +1305,7 @@ pub(crate) async fn write_bootstrap_grants<C: CatalogStore, A: Authorizer>(
 /// Announces no removals. That is exact for every create except re-registering a table
 /// that keeps its id, where the drop this write follows cascaded the old grants away
 /// unannounced — as any hard delete of a resource does.
-pub(crate) fn emit_bootstrap_grants_async(
+pub fn emit_bootstrap_grants_async(
     dispatcher: &EventDispatcher,
     request_metadata: ArcRequestMetadata,
     created: Vec<GrantSpec>,
