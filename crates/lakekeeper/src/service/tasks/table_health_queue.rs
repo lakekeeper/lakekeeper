@@ -611,12 +611,9 @@ async fn run<C: CatalogStore, S: SecretStore>(
             warehouse_id,
             table_id,
             table_name,
-            "Table health `{kind}` task failed and is retried: {err}"
+            "Table health `{kind}` task failed: {err}"
         );
-        let detail = format!(
-            "The `{kind}` task failed and is retried.\nError: {}",
-            err.error
-        );
+        let detail = format!("The `{kind}` task failed.\nError: {}", err.error);
         task.record_failure::<C>(catalog_state, &detail).await;
     }
 }
