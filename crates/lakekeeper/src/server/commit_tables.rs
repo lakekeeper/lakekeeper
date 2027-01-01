@@ -1,12 +1,12 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     str::FromStr as _,
     sync::Arc,
 };
 
 use iceberg::{
     TableRequirement, TableUpdate,
-    spec::{MAIN_BRANCH, SchemaRef, TableMetadata},
+    spec::{FormatVersion, MAIN_BRANCH, SchemaRef, Snapshot, TableMetadata},
 };
 use iceberg_ext::{
     catalog::TableUpdateKind,
@@ -15,7 +15,10 @@ use iceberg_ext::{
 use lakekeeper_io::{Location, LocationParseError};
 
 use crate::{
-    server::tables::{create_table::ensure_format_version_allowed, parse_table_property_updates},
+    server::{
+        commit_times::table_commit_time_ms,
+        tables::{create_table::ensure_format_version_allowed, parse_table_property_updates},
+    },
     service::{
         AllowedFormatVersions, ErrorModel, IcebergErrorResponse, Result,
         authz::{CatalogTableAction, CommitFacts},
@@ -27,9 +30,6 @@ use crate::{
 /// Per the Iceberg spec, catalogs must ensure these properties are immutable
 /// after table creation. See: <https://iceberg.apache.org/docs/nightly/encryption/#catalog-security-requirements>
 const IMMUTABLE_TABLE_PROPERTIES: &[&str] = &["encryption.key-id"];
-
-/// Clock skew Iceberg tolerates between the times in table metadata.
-const ONE_MINUTE_MS: i64 = 60_000;
 
 /// Reject any `UpgradeFormatVersion` update whose target version is not permitted
 /// by the warehouse policy. Only the upgrade action is checked, so tightening a
@@ -210,10 +210,43 @@ impl From<FileLocationError> for IcebergErrorResponse {
     }
 }
 
+/// `updates` with the parent -1 of a new snapshot removed. Some clients send it for the first
+/// snapshot of a table, and readers expect no parent there.
+///
+/// Refused (409) if `base` has a current snapshot: the client wrote the snapshot for an empty
+/// table, and may send no requirement that says so. Without a parent, the snapshot would replace
+/// the current one.
+pub(super) fn store_parent_minus_one_as_none(
+    updates: Vec<TableUpdate>,
+    base: &TableMetadata,
+) -> Result<Vec<TableUpdate>> {
+    updates
+        .into_iter()
+        .map(|update| match update {
+            TableUpdate::AddSnapshot { snapshot } if snapshot.parent_snapshot_id() == Some(-1) => {
+                if let Some(current) = base.current_snapshot_id() {
+                    return Err(commit_failed(
+                        format!(
+                            "Cannot add snapshot {} with parent -1: the table has the current snapshot {current}. Reload the table and retry.",
+                            snapshot.snapshot_id()
+                        ),
+                        None,
+                    ));
+                }
+                Ok(TableUpdate::AddSnapshot {
+                    snapshot: snapshot.with_parent_snapshot_id(None),
+                })
+            }
+            update => Ok(update),
+        })
+        .collect()
+}
+
 /// Apply the commits to table metadata.
 ///
-/// `now_ms` is the server clock, read once per commit attempt; it becomes the new
-/// `last-updated-ms`.
+/// `now_ms` is the server clock, read once per commit attempt; [`table_commit_time_ms`] makes it
+/// the new `last-updated-ms`. The snapshot times in `updates` are stored as they are: correct them
+/// with [`place_snapshot_times`](crate::server::commit_times::place_snapshot_times) first.
 pub(super) fn apply_commit(
     metadata: TableMetadata,
     metadata_location: Option<&Location>,
@@ -248,17 +281,19 @@ pub(super) fn apply_commit(
     // commit that recycles a schema id onto different content (see `ensure_schema_content_stable`).
     let previous_schemas: Vec<SchemaRef> = metadata.schemas_iter().cloned().collect();
     let refs_to_keep = refs_not_removed_by_name(&metadata, &updates);
-    let commit_times = CommitTimes::new(&metadata, metadata_location, &updates);
+    let commit_ms = table_commit_time_ms(&metadata, now_ms);
+    let mut so_far = TableSoFar::of(&metadata);
 
     let mut builder = TableMetadataBuilder::new_from_metadata(
         metadata,
         metadata_location.map(std::string::ToString::to_string),
     )
-    .set_last_updated_ms(now_ms);
+    .set_last_updated_ms(commit_ms);
 
     // Update!
     for update in updates {
         tracing::debug!("Applying update: '{}'", TableUpdateKind::from(&update));
+        so_far.check_and_apply(&update)?;
         match &update {
             TableUpdate::AssignUuid { uuid } => {
                 if uuid != &previous_uuid {
@@ -318,8 +353,12 @@ pub(super) fn apply_commit(
     }
     let build_result = builder.build().map_err(|e| {
         tracing::debug!("Table metadata build failed: {}", e);
-        commit_times.build_error(e, now_ms)
+        // The build checks the metadata as a whole, so a commit stored since the client loaded the
+        // table can make it fail, for example through the sequence number of a snapshot without a
+        // parent.
+        commit_failed(e.message().to_string(), Some(Box::new(e)))
     })?;
+    ensure_added_snapshot_schemas_exist(&build_result)?;
     ensure_schema_content_stable(
         previous_schemas.iter(),
         build_result.metadata.schemas_iter(),
@@ -332,6 +371,57 @@ pub(super) fn apply_commit(
     Ok(build_result)
 }
 
+/// The parts of the table that the checks of a new snapshot read, as the updates applied so far
+/// leave them. [`TableSoFar::check_and_apply`] changes them the way the builder does.
+struct TableSoFar {
+    format_version: FormatVersion,
+    snapshot_ids: HashSet<i64>,
+    last_sequence_number: i64,
+}
+
+impl TableSoFar {
+    fn of(metadata: &TableMetadata) -> Self {
+        Self {
+            format_version: metadata.format_version(),
+            snapshot_ids: metadata.snapshots().map(|s| s.snapshot_id()).collect(),
+            last_sequence_number: metadata.last_sequence_number(),
+        }
+    }
+
+    /// Format version 1 has no sequence numbers: its snapshots carry 0.
+    fn next_sequence_number(&self) -> i64 {
+        match self.format_version {
+            FormatVersion::V1 => 0,
+            FormatVersion::V2 | FormatVersion::V3 => self.last_sequence_number + 1,
+        }
+    }
+
+    /// Refuse `update` if it adds a snapshot that does not continue the table, or a field the
+    /// format version does not have. Otherwise follow it.
+    fn check_and_apply(&mut self, update: &TableUpdate) -> Result<()> {
+        match update {
+            TableUpdate::UpgradeFormatVersion { format_version } => {
+                self.format_version = *format_version;
+            }
+            TableUpdate::AddEncryptionKey { .. } => {
+                ensure_format_version_3(self.format_version, "encryption keys")?;
+            }
+            TableUpdate::AddSnapshot { snapshot } => {
+                ensure_snapshot_continues_table(self, snapshot)?;
+                self.snapshot_ids.insert(snapshot.snapshot_id());
+                self.last_sequence_number = snapshot.sequence_number();
+            }
+            TableUpdate::RemoveSnapshots { snapshot_ids } => {
+                for snapshot_id in snapshot_ids {
+                    self.snapshot_ids.remove(snapshot_id);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Answer an update the builder refused.
 ///
 /// A retryable error means the update was built on outdated table metadata, for example a
@@ -339,101 +429,103 @@ pub(super) fn apply_commit(
 fn update_error(e: iceberg::Error) -> IcebergErrorResponse {
     let msg = e.message().to_string();
     if e.retryable() {
-        ErrorModel::conflict(msg, "CommitFailedException", Some(Box::new(e))).into()
+        commit_failed(msg, Some(Box::new(e)))
     } else {
         ErrorModel::bad_request(msg, "InvalidTableUpdate", Some(Box::new(e))).into()
     }
 }
 
-/// The times, in ms, that tell whether a failed build is a clock problem.
-struct CommitTimes {
-    /// The previous `last-updated-ms`, which becomes the last metadata-log entry.
-    previous_last_updated: Option<i64>,
-    /// The last snapshot-log entry before the commit.
-    last_logged: Option<i64>,
-    /// The `main` snapshot-log entries the commit appends, in order: the time of a snapshot the
-    /// commit adds, or `None` for an existing snapshot, which is logged at the server clock.
-    new_main_entries: Vec<Option<i64>>,
+/// Refuse a snapshot that does not continue the table as the updates before it leave it. The
+/// client writes the sequence number and the row ids into the manifest list, so Lakekeeper
+/// cannot assign them. The builder answers values behind the table with 409, and accepts a first
+/// row id ahead of it.
+fn ensure_snapshot_continues_table(so_far: &TableSoFar, snapshot: &Snapshot) -> Result<()> {
+    let snapshot_id = snapshot.snapshot_id();
+    if let Some(parent_id) = snapshot.parent_snapshot_id()
+        && !so_far.snapshot_ids.contains(&parent_id)
+    {
+        return Err(commit_failed(
+            format!(
+                "Cannot add snapshot {snapshot_id}: its parent snapshot {parent_id} is not a snapshot of the table. Reload the table and retry."
+            ),
+            None,
+        ));
+    }
+    if snapshot.encryption_key_id().is_some() {
+        ensure_format_version_3(so_far.format_version, "a snapshot key-id")?;
+    }
+    if snapshot.row_range().is_some() {
+        ensure_format_version_3(
+            so_far.format_version,
+            "snapshot row ranges (first-row-id, added-rows)",
+        )?;
+    }
+    ensure_sequence_number_not_ahead(snapshot, so_far)
 }
 
-impl CommitTimes {
-    fn new(
-        metadata: &TableMetadata,
-        metadata_location: Option<&Location>,
-        updates: &[TableUpdate],
-    ) -> Self {
-        let mut added = HashMap::new();
-        let mut new_main_entries = Vec::new();
-        for update in updates {
-            match update {
-                TableUpdate::AddSnapshot { snapshot } => {
-                    added.insert(snapshot.snapshot_id(), snapshot.timestamp_ms());
-                }
-                TableUpdate::SetSnapshotRef {
-                    ref_name,
-                    reference,
-                } if ref_name == MAIN_BRANCH => {
-                    new_main_entries.push(added.get(&reference.snapshot_id).copied());
-                }
-                _ => {}
-            }
-        }
-        Self {
-            previous_last_updated: metadata_location.map(|_| metadata.last_updated_ms()),
-            last_logged: metadata.history().last().map(|entry| entry.timestamp_ms),
-            new_main_entries,
-        }
+/// Refuse (400) a field a table of `format_version` does not have: `what` exists from format
+/// version 3 on. Format versions 1 and 2 do not define it, and their metadata files are written
+/// without it, so it would be lost without an error.
+fn ensure_format_version_3(format_version: FormatVersion, what: &str) -> Result<()> {
+    if format_version >= FormatVersion::V3 {
+        return Ok(());
     }
+    Err(ErrorModel::bad_request(
+        format!(
+            "Format version 3 is required for {what}, but the table has format version {}",
+            format_version as u8
+        ),
+        "UnsupportedByFormatVersion",
+        None,
+    )
+    .into())
+}
 
-    /// Answer a failed build.
-    ///
-    /// The builder refuses metadata whose logs step back by more than one minute, or whose
-    /// `last-updated-ms`, the server clock, is more than one minute before the last entry of
-    /// either log. Such a build fails until the clocks agree. Iceberg Java refuses the same
-    /// metadata with an `IllegalArgumentException`, which its reference server answers with 400.
-    /// Every other build error is a conflict.
-    fn build_error(&self, e: iceberg::Error, now_ms: i64) -> IcebergErrorResponse {
-        let message = e.message().to_string();
-        let source = Some(Box::new(e) as Box<dyn std::error::Error + Send + Sync + 'static>);
-        let main_entries = self
-            .new_main_entries
-            .iter()
-            .map(|entry| entry.unwrap_or(now_ms));
-        let ahead = self
-            .previous_last_updated
-            .into_iter()
-            .chain(self.last_logged)
-            .chain(main_entries.clone())
-            .max()
-            .filter(|latest| latest.saturating_sub(now_ms) > ONE_MINUTE_MS);
-        if let Some(latest) = ahead {
-            return ErrorModel::bad_request(
+/// Refuse (409) a snapshot the commit added whose schema is not a schema of the table. This needs
+/// the built metadata: a later update of the commit can add or remove the schema.
+fn ensure_added_snapshot_schemas_exist(built: &TableMetadataBuildResult) -> Result<()> {
+    for update in &built.changes {
+        if let TableUpdate::AddSnapshot { snapshot } = update
+            && let Some(snapshot) = built.metadata.snapshot_by_id(snapshot.snapshot_id())
+            && let Some(schema_id) = snapshot.schema_id()
+            && built.metadata.schema_by_id(schema_id).is_none()
+        {
+            return Err(commit_failed(
                 format!(
-                    "The table or this commit holds the time {latest} ms, which is more than one minute after the server clock ({now_ms} ms). Synchronize the clocks of Lakekeeper and its clients."
+                    "Cannot add snapshot {}: its schema {schema_id} is not a schema of the table. Reload the table and retry.",
+                    snapshot.snapshot_id()
                 ),
-                "TimestampAheadOfServerClock",
-                source,
-            )
-            .into();
+                None,
+            ));
         }
-        let mut latest = self.last_logged;
-        for entry in main_entries {
-            if let Some(earlier) = latest
-                && earlier.saturating_sub(entry) > ONE_MINUTE_MS
-            {
-                return ErrorModel::bad_request(
-                    format!(
-                        "The new main snapshot has the time {entry} ms, which is more than one minute before the table's snapshot log ({earlier} ms). Synchronize the clocks of Lakekeeper and its clients."
-                    ),
-                    "TimestampBeforeTableHistory",
-                    source,
-                )
-                .into();
-            }
-            latest = latest.max(Some(entry));
-        }
-        ErrorModel::conflict(message, "CommitFailedException", source).into()
     }
+    Ok(())
+}
+
+/// Refuse (400) a negative sequence number, or one above the next sequence number of the table
+/// as `so_far` leaves it.
+fn ensure_sequence_number_not_ahead(snapshot: &Snapshot, so_far: &TableSoFar) -> Result<()> {
+    let sequence_number = snapshot.sequence_number();
+    let next = so_far.next_sequence_number();
+    if (0..=next).contains(&sequence_number) {
+        return Ok(());
+    }
+    Err(ErrorModel::bad_request(
+        format!(
+            "Snapshot {} has sequence number {sequence_number}, but the next sequence number is {next}",
+            snapshot.snapshot_id()
+        ),
+        "InvalidSnapshotSequenceNumber",
+        None,
+    )
+    .into())
+}
+
+fn commit_failed(
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+) -> IcebergErrorResponse {
+    ErrorModel::conflict(message, "CommitFailedException", source).into()
 }
 
 /// Names of the refs of `metadata` that no `RemoveSnapshotRef` in `updates` removes.
@@ -466,15 +558,13 @@ fn ensure_refs_kept(refs_to_keep: Vec<String>, new_metadata: &TableMetadata) -> 
     if dropped.is_empty() {
         return Ok(());
     }
-    Err(ErrorModel::conflict(
+    Err(commit_failed(
         format!(
             "Cannot remove snapshots that the refs [{}] point to unless the commit also removes these refs. Reload the table and retry.",
             dropped.join(", ")
         ),
-        "CommitFailedException",
         None,
-    )
-    .into())
+    ))
 }
 
 /// The action to authorize for one table's commit request, built from its updates.
@@ -559,7 +649,7 @@ fn check_immutable_properties_not_removed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::{BTreeSet, HashMap},
         sync::Arc,
@@ -577,11 +667,22 @@ mod tests {
 
     use super::{
         AllowedFormatVersions, apply_commit, commit_action, ensure_format_version_upgrades_allowed,
-        ensure_schema_content_stable, refs_from_updates, update_kinds,
+        ensure_schema_content_stable, refs_from_updates, store_parent_minus_one_as_none,
+        update_kinds,
     };
-    use crate::service::authz::{CatalogTableAction, CommitFacts};
+    use crate::{
+        server::commit_times::{place_snapshot_times, tests::HOUR_MS},
+        service::authz::{CatalogTableAction, CommitFacts},
+    };
 
-    fn test_metadata_with_properties(
+    pub(crate) fn test_metadata_with_properties(
+        props: HashMap<String, String>,
+    ) -> iceberg::spec::TableMetadata {
+        table_metadata(FormatVersion::V2, props)
+    }
+
+    fn table_metadata(
+        format_version: FormatVersion,
         props: HashMap<String, String>,
     ) -> iceberg::spec::TableMetadata {
         let schema = Schema::builder()
@@ -597,7 +698,7 @@ mod tests {
             UnboundPartitionSpec::builder().build(),
             SortOrder::unsorted_order(),
             "s3://bucket/table".to_string(),
-            FormatVersion::V2,
+            format_version,
             props,
         )
         .unwrap()
@@ -610,7 +711,7 @@ mod tests {
         chrono::Utc::now().timestamp_millis()
     }
 
-    fn branch_ref(snapshot_id: i64) -> SnapshotReference {
+    pub(crate) fn branch_ref(snapshot_id: i64) -> SnapshotReference {
         SnapshotReference {
             snapshot_id,
             retention: SnapshotRetention::Branch {
@@ -1510,8 +1611,6 @@ mod tests {
         }
     }
 
-    const HOUR_MS: i64 = 60 * 60 * 1000;
-
     /// Location of the stored metadata file a commit replaces.
     fn previous_file() -> lakekeeper_io::Location {
         "s3://bucket/table/metadata/00000-previous.metadata.json"
@@ -1519,7 +1618,7 @@ mod tests {
             .unwrap()
     }
 
-    fn snapshot_at(
+    pub(crate) fn snapshot_at(
         snapshot_id: i64,
         parent: Option<i64>,
         sequence_number: i64,
@@ -1547,14 +1646,17 @@ mod tests {
         }
     }
 
-    /// Commit to a stored table with the server clock at `now`; the error's code and type.
+    /// Commit to a stored table with the server clock at `now`, with corrected snapshot times;
+    /// the error's code and type.
     fn commit_at(
         metadata: TableMetadata,
         updates: Vec<TableUpdate>,
         now: i64,
     ) -> Result<TableMetadata, (u16, String)> {
-        let previous_file = previous_file();
-        apply_commit(metadata, Some(&previous_file), &[], updates, now)
+        let updates = store_parent_minus_one_as_none(updates, &metadata)
+            .map_err(|e| (e.error.code, e.error.r#type))?;
+        let updates = place_snapshot_times(updates, &metadata, now);
+        apply_commit(metadata, Some(&previous_file()), &[], updates, now)
             .map(|result| result.metadata)
             .map_err(|e| (e.error.code, e.error.r#type))
     }
@@ -1660,12 +1762,12 @@ mod tests {
         assert_eq!(changes(vec![set_property("v")]), vec![set_property("v")]);
     }
 
-    /// A client clock two hours ahead on a branch or a staged (WAP) snapshot moves no
-    /// table time, so every following commit stores metadata that clients load.
+    /// A client clock half an hour ahead on a branch or a staged (WAP) snapshot gets the server
+    /// time, so every following commit stores metadata that clients load.
     #[test]
-    fn fast_client_on_a_branch_or_staged_snapshot_keeps_the_table_loadable() {
+    fn fast_client_on_a_branch_or_staged_snapshot_gets_the_server_time() {
         let (base, now) = table_with_main_snapshot();
-        let fast = now + 2 * HOUR_MS;
+        let fast = now + 30 * 60_000;
         let branch_b = || TableUpdate::SetSnapshotRef {
             ref_name: "b".to_string(),
             reference: branch_ref(2),
@@ -1683,7 +1785,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(on_branch.last_updated_ms(), now + 1000);
-        assert_eq!(on_branch.snapshot_by_id(2).unwrap().timestamp_ms(), fast);
+        assert_eq!(
+            on_branch.snapshot_by_id(2).unwrap().timestamp_ms(),
+            now + 1000
+        );
         let staged = commit_at(
             base,
             vec![TableUpdate::AddSnapshot {
@@ -1693,6 +1798,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(staged.last_updated_ms(), now + 1000);
+        assert_eq!(staged.snapshot_by_id(2).unwrap().timestamp_ms(), now + 1000);
 
         let remove_snapshot_2 = || TableUpdate::RemoveSnapshots {
             snapshot_ids: vec![2],
@@ -1739,54 +1845,23 @@ mod tests {
             let parent = metadata.current_snapshot_id();
             let next = commit_at(
                 metadata.clone(),
-                vec![
-                    TableUpdate::AddSnapshot {
-                        snapshot: snapshot_at(
-                            3,
-                            parent,
-                            metadata.last_sequence_number() + 1,
-                            clock - 5,
-                        ),
-                    },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: MAIN_BRANCH.to_string(),
-                        reference: branch_ref(3),
-                    },
-                ],
+                add_main_snapshot(snapshot_at(
+                    3,
+                    parent,
+                    metadata.last_sequence_number() + 1,
+                    clock - 5,
+                )),
                 clock,
             )
             .unwrap();
+            assert_eq!(
+                next.snapshot_by_id(3).unwrap().timestamp_ms(),
+                clock - 5,
+                "{case}"
+            );
+            assert_eq!(next.last_updated_ms(), clock, "{case}");
             assert_eq!(reparse(&next), next, "{case}");
         }
-    }
-
-    /// A snapshot that becomes `main`'s current one with a time more than a minute after the
-    /// server clock would log a time after `last-updated-ms`: refused with 400, as Java does.
-    #[test]
-    fn fast_client_on_main_is_refused() {
-        let (base, now) = table_with_main_snapshot();
-        let commit_main = |timestamp_ms: i64| {
-            commit_at(
-                base.clone(),
-                vec![
-                    TableUpdate::AddSnapshot {
-                        snapshot: snapshot_at(2, Some(1), 2, timestamp_ms),
-                    },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: MAIN_BRANCH.to_string(),
-                        reference: branch_ref(2),
-                    },
-                ],
-                now + 1000,
-            )
-        };
-        assert_eq!(
-            commit_main(now + 2 * HOUR_MS).unwrap_err(),
-            (400, "TimestampAheadOfServerClock".to_string())
-        );
-        let within_tolerance = commit_main(now + 1000 + 30_000).unwrap();
-        assert_eq!(within_tolerance.last_updated_ms(), now + 1000);
-        assert_eq!(reparse(&within_tolerance), within_tolerance);
     }
 
     fn add_main_snapshot(snapshot: Snapshot) -> Vec<TableUpdate> {
@@ -1800,209 +1875,49 @@ mod tests {
         ]
     }
 
-    /// Writers whose clock is behind Lakekeeper's commit as with Iceberg Java's REST catalog:
-    /// on any branch, and as the only writer on `main`.
+    /// Iceberg Java replaces a table by removing `main`, adding a snapshot without a parent and
+    /// setting `main` to it. The snapshot carries the next sequence number of the table the
+    /// client loaded. Here one other commit came first, so it is the table's last sequence
+    /// number. The snapshot keeps its client time.
     #[test]
-    fn slow_client_commits() {
+    fn table_replace_keeps_the_client_time() {
         let (base, now) = table_with_main_snapshot();
-        let behind = commit_at(
-            base.clone(),
-            add_main_snapshot(snapshot_at(2, Some(1), 2, now - 30_000)),
-            now + 1000,
-        )
-        .unwrap();
-        assert_eq!(behind.last_updated_ms(), now + 1000);
-        assert_eq!(
-            behind.snapshot_by_id(2).unwrap().timestamp_ms(),
-            now - 30_000
-        );
-        assert_eq!(reparse(&behind), behind);
-
-        // Two minutes slow on a branch, after a correct `main` snapshot, then a property change
-        // and a correct `main` snapshot.
-        let slow_ms = now + 1000 - 2 * 60_000;
-        let mut metadata = commit_at(
+        let server = now + 5 * 60_000;
+        let client = server - 2 * 60_000;
+        let metadata = commit_at(
             base,
             vec![
-                TableUpdate::AddSnapshot {
-                    snapshot: snapshot_at(2, Some(1), 2, slow_ms),
+                TableUpdate::RemoveSnapshotRef {
+                    ref_name: MAIN_BRANCH.to_string(),
                 },
-                TableUpdate::SetSnapshotRef {
-                    ref_name: "b".to_string(),
-                    reference: branch_ref(2),
-                },
+                add_snapshot(snapshot_at(2, None, 1, client)),
+                set_branch(MAIN_BRANCH, 2),
             ],
-            now + 1000,
+            server,
         )
         .unwrap();
-        assert_eq!(metadata.last_updated_ms(), now + 1000);
-        assert_eq!(reparse(&metadata), metadata);
-        metadata = commit_at(metadata, vec![set_property("v")], now + 2000).unwrap();
-        assert_eq!(reparse(&metadata), metadata);
-        metadata = commit_at(
-            metadata,
-            add_main_snapshot(snapshot_at(3, Some(1), 3, now + 2995)),
-            now + 3000,
-        )
-        .unwrap();
-        assert_eq!(reparse(&metadata), metadata);
-
-        // The only writer on `main`, always two minutes slow.
-        let created = test_metadata_with_properties(HashMap::new());
-        let clock = created.last_updated_ms() + 1000;
-        let first = commit_at(
-            created,
-            add_main_snapshot(snapshot_at(1, None, 1, clock - 2 * 60_000)),
-            clock,
-        )
-        .unwrap();
-        let second = commit_at(
-            first,
-            add_main_snapshot(snapshot_at(2, Some(1), 2, clock + 10 - 2 * 60_000)),
-            clock + 10,
-        )
-        .unwrap();
-        assert_eq!(second.last_updated_ms(), clock + 10);
+        assert_eq!(metadata.snapshot_by_id(2).unwrap().timestamp_ms(), client);
+        assert_eq!(metadata.current_snapshot_id(), Some(2));
+        assert_eq!(metadata.last_sequence_number(), 1);
         assert_eq!(
-            second.history(),
+            metadata.history(),
             &[
                 SnapshotLog {
                     snapshot_id: 1,
-                    timestamp_ms: clock - 2 * 60_000,
+                    timestamp_ms: now - 5,
                 },
                 SnapshotLog {
                     snapshot_id: 2,
-                    timestamp_ms: clock + 10 - 2 * 60_000,
+                    timestamp_ms: client,
                 },
             ]
         );
-        assert_eq!(reparse(&second), second);
-    }
-
-    /// A `main` snapshot more than a minute before the table's last snapshot-log entry would
-    /// leave the snapshot log out of order: refused with 400, as Java does.
-    #[test]
-    fn slow_client_after_a_correct_main_snapshot_is_refused() {
-        let (base, now) = table_with_main_snapshot();
-        assert_eq!(
-            commit_at(
-                base,
-                add_main_snapshot(snapshot_at(2, Some(1), 2, now + 1000 - 2 * 60_000)),
-                now + 1000,
-            )
-            .unwrap_err(),
-            (400, "TimestampBeforeTableHistory".to_string())
-        );
-    }
-
-    /// A `main` snapshot-log entry more than a minute after this replica's clock, accepted by a
-    /// replica whose clock is ahead, would log a time after `last-updated-ms`: refused with 400,
-    /// as Java does.
-    #[test]
-    fn snapshot_log_ahead_of_a_lagging_replica_is_refused() {
-        let (base, now) = table_with_main_snapshot();
-        let metadata = commit_at(
-            base,
-            add_main_snapshot(snapshot_at(2, Some(1), 2, now + 59_000)),
-            now + 1000,
-        )
-        .unwrap();
-        let lagging = now - 29_000;
-        for (commit, updates) in [
-            ("property change", vec![set_property("v")]),
-            (
-                "branch snapshot",
-                vec![
-                    TableUpdate::AddSnapshot {
-                        snapshot: snapshot_at(3, Some(2), 3, lagging),
-                    },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: "b".to_string(),
-                        reference: branch_ref(3),
-                    },
-                ],
-            ),
-            (
-                "main snapshot",
-                add_main_snapshot(snapshot_at(3, Some(2), 3, lagging)),
-            ),
-            (
-                "main rollback",
-                vec![TableUpdate::SetSnapshotRef {
-                    ref_name: MAIN_BRANCH.to_string(),
-                    reference: branch_ref(1),
-                }],
-            ),
-        ] {
-            assert_eq!(
-                commit_at(metadata.clone(), updates, lagging).unwrap_err(),
-                (400, "TimestampAheadOfServerClock".to_string()),
-                "{commit}"
-            );
-        }
-    }
-
-    /// A commit that moves `main` to an existing snapshot, logged at the server clock, and then
-    /// adds a `main` snapshot more than a minute older leaves the snapshot log out of order:
-    /// refused with 400, as Java does.
-    #[test]
-    fn main_snapshot_before_a_rollback_in_the_same_commit_is_refused() {
-        let (base, now) = table_with_main_snapshot();
-        let with_branch = commit_at(
-            base,
-            vec![
-                TableUpdate::AddSnapshot {
-                    snapshot: snapshot_at(2, Some(1), 2, now + 995),
-                },
-                TableUpdate::SetSnapshotRef {
-                    ref_name: "b".to_string(),
-                    reference: branch_ref(2),
-                },
-            ],
-            now + 1000,
-        )
-        .unwrap();
-        let clock = now + 5 * 60_000;
-        let mut updates = vec![TableUpdate::SetSnapshotRef {
-            ref_name: MAIN_BRANCH.to_string(),
-            reference: branch_ref(2),
-        }];
-        updates.extend(add_main_snapshot(snapshot_at(
-            3,
-            Some(2),
-            3,
-            clock - 2 * 60_000,
-        )));
-        assert_eq!(
-            commit_at(with_branch, updates, clock).unwrap_err(),
-            (400, "TimestampBeforeTableHistory".to_string())
-        );
-    }
-
-    /// A build error that is not about times stays a conflict, for example a parentless snapshot
-    /// below the sequence number of a retained snapshot (lakekeeper/lakekeeper#949).
-    #[test]
-    fn build_error_without_a_time_problem_is_a_conflict() {
-        let (base, now) = table_with_main_snapshot();
-        let metadata = commit_at(
-            base,
-            add_main_snapshot(snapshot_at(2, Some(1), 2, now + 995)),
-            now + 1000,
-        )
-        .unwrap();
-        assert_eq!(
-            commit_at(
-                metadata,
-                add_main_snapshot(snapshot_at(3, None, 1, now + 1995)),
-                now + 2000,
-            )
-            .unwrap_err(),
-            (409, "CommitFailedException".to_string())
-        );
+        assert_eq!(metadata.last_updated_ms(), server);
     }
 
     /// A request that adds a snapshot on another branch and moves `main` to an existing snapshot
-    /// logs the server clock for `main`, as Java 1.11 does, whatever the branch snapshot's time.
+    /// logs the server clock for `main`, as Iceberg Java 1.11 does. The branch snapshot is
+    /// placed on its own: a fast one gets the server clock, a slow one keeps its client time.
     #[test]
     fn main_moved_to_an_existing_snapshot_logs_the_server_clock() {
         let created = test_metadata_with_properties(HashMap::new());
@@ -2025,24 +1940,23 @@ mod tests {
         let now = server + 3 * 10 * 60_000;
         // The snapshot on `b` is two minutes fast, or five minutes slow.
         for offset in [2 * 60_000, -5 * 60_000] {
+            let client = now + offset;
+            let stored = client.min(now);
             let metadata = commit_at(
                 base.clone(),
                 vec![
-                    TableUpdate::AddSnapshot {
-                        snapshot: snapshot_at(3, Some(2), 3, now + offset),
-                    },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: "b".to_string(),
-                        reference: branch_ref(3),
-                    },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: MAIN_BRANCH.to_string(),
-                        reference: branch_ref(1),
-                    },
+                    add_snapshot(snapshot_at(3, Some(2), 3, client)),
+                    set_branch("b", 3),
+                    set_branch(MAIN_BRANCH, 1),
                 ],
                 now,
             )
             .unwrap();
+            assert_eq!(
+                metadata.snapshot_by_id(3).unwrap().timestamp_ms(),
+                stored,
+                "{offset}"
+            );
             assert_eq!(metadata.last_updated_ms(), now, "{offset}");
             assert_eq!(
                 metadata.history().last(),
@@ -2056,74 +1970,97 @@ mod tests {
         }
     }
 
-    /// Stored times more than a minute ahead of the server clock, for example from registered
-    /// metadata, would put a later entry in the metadata log than the new `last-updated-ms`:
-    /// refused with 400, and the stored metadata stays as it is.
+    /// A table whose times are all two hours ahead of the server clock accepts every kind of
+    /// commit from a client with a correct clock: its times continue right after the table's
+    /// history. A client that dates its snapshot right after a parent that far ahead is accepted
+    /// too.
     #[test]
-    fn table_times_ahead_of_the_server_clock_are_refused() {
+    fn table_with_all_times_ahead_of_the_server_clock_accepts_commits() {
         let base = test_metadata_with_properties(HashMap::new());
         let now = base.last_updated_ms() + 1000;
         let ahead = now + 2 * HOUR_MS;
-        let last_updated_ahead =
-            commit_at(base.clone(), vec![set_property("ahead")], ahead).unwrap();
+        let after_ahead = ahead + 1;
+
+        // Snapshot 1 on `main` and its child 2 on `b`.
         let all_times_ahead = commit_at(
-            base.clone(),
+            base,
             vec![
-                TableUpdate::AddSnapshot {
-                    snapshot: snapshot_at(1, None, 1, ahead),
-                },
-                TableUpdate::SetSnapshotRef {
-                    ref_name: MAIN_BRANCH.to_string(),
-                    reference: branch_ref(1),
-                },
+                add_snapshot(snapshot_at(1, None, 1, ahead)),
+                set_branch(MAIN_BRANCH, 1),
+                add_snapshot(snapshot_at(2, Some(1), 2, ahead)),
+                set_branch("b", 2),
             ],
             ahead,
         )
         .unwrap();
-        let commits = || {
-            vec![
-                ("property change", vec![set_property("v")]),
-                (
-                    "main snapshot",
-                    add_main_snapshot(snapshot_at(2, Some(1), 2, now - 5)),
-                ),
-                (
-                    "branch snapshot",
-                    vec![
-                        TableUpdate::AddSnapshot {
-                            snapshot: snapshot_at(2, Some(1), 2, now - 5),
-                        },
-                        TableUpdate::SetSnapshotRef {
-                            ref_name: "b".to_string(),
-                            reference: branch_ref(2),
-                        },
-                    ],
-                ),
-                (
-                    "staged snapshot",
-                    vec![TableUpdate::AddSnapshot {
-                        snapshot: snapshot_at(2, Some(1), 2, now - 5),
-                    }],
-                ),
-            ]
+        assert_eq!(all_times_ahead.last_updated_ms(), ahead);
+        let main_entry = |snapshot_id: i64, timestamp_ms: i64| SnapshotLog {
+            snapshot_id,
+            timestamp_ms,
         };
-        for (table, metadata) in [
-            ("last-updated-ms ahead", last_updated_ahead),
-            ("all times ahead", all_times_ahead),
-        ] {
-            for (commit, updates) in commits() {
-                assert_eq!(
-                    commit_at(metadata.clone(), updates, now).unwrap_err(),
-                    (400, "TimestampAheadOfServerClock".to_string()),
-                    "{table}, {commit}"
-                );
-            }
-        }
+        let cases = [
+            (
+                "property change",
+                vec![set_property("v")],
+                None,
+                main_entry(1, ahead),
+            ),
+            (
+                "main snapshot",
+                add_main_snapshot(snapshot_at(3, Some(1), 3, now - 5)),
+                Some(after_ahead),
+                main_entry(3, after_ahead),
+            ),
+            (
+                "main snapshot dated after its parent",
+                add_main_snapshot(snapshot_at(3, Some(1), 3, after_ahead)),
+                Some(after_ahead),
+                main_entry(3, after_ahead),
+            ),
+            (
+                "branch snapshot",
+                vec![
+                    add_snapshot(snapshot_at(3, Some(2), 3, now - 5)),
+                    set_branch("b", 3),
+                ],
+                Some(after_ahead),
+                main_entry(1, ahead),
+            ),
+            (
+                "staged snapshot",
+                vec![add_snapshot(snapshot_at(3, Some(1), 3, now - 5))],
+                Some(after_ahead),
+                main_entry(1, ahead),
+            ),
+            (
+                "main rollback",
+                vec![set_branch(MAIN_BRANCH, 2)],
+                None,
+                main_entry(2, after_ahead),
+            ),
+        ];
+        for (commit, updates, snapshot_3_ms, last_entry) in cases {
+            let metadata = commit_at(all_times_ahead.clone(), updates, now).unwrap();
+            assert_eq!(metadata.last_updated_ms(), after_ahead, "{commit}");
+            assert_eq!(metadata.history().last(), Some(&last_entry), "{commit}");
+            assert_eq!(
+                metadata.snapshot_by_id(3).map(|s| s.timestamp_ms()),
+                snapshot_3_ms,
+                "{commit}"
+            );
+            assert_eq!(
+                metadata.metadata_log().last(),
+                Some(&MetadataLog {
+                    metadata_file: previous_file().to_string(),
+                    timestamp_ms: ahead,
+                }),
+                "{commit}"
+            );
 
-        let within_tolerance = commit_at(base, vec![set_property("ahead")], now + 30_000).unwrap();
-        let metadata = commit_at(within_tolerance, vec![set_property("v")], now).unwrap();
-        assert_eq!(metadata.last_updated_ms(), now);
-        assert_eq!(reparse(&metadata), metadata);
+            // The next commit continues after this one.
+            let next = commit_at(metadata, vec![set_property("next")], now + 1).unwrap();
+            assert_eq!(next.last_updated_ms(), after_ahead + 1, "{commit}");
+        }
     }
 
     /// A snapshot whose time is after the table's history.
@@ -2306,6 +2243,303 @@ mod tests {
             ),
             409,
             "CommitFailedException",
+        );
+    }
+
+    /// The base has snapshots 1 -> 2 -> 3 with sequence numbers 1, 2, 3. Lakekeeper refuses a
+    /// sequence number below 0 or above the next one (400). The builder refuses a snapshot with a
+    /// parent at or below the last sequence number (409), and one without a parent only below the
+    /// sequence number of a snapshot the table keeps, so it may repeat the last one.
+    #[test]
+    fn sequence_numbers_must_continue_the_table() {
+        let cases = [
+            ("parented, next", Some(3), 4, Ok(4)),
+            (
+                "parented, last",
+                Some(3),
+                3,
+                Err((409, "CommitFailedException")),
+            ),
+            (
+                "parented, gap",
+                Some(3),
+                5,
+                Err((400, "InvalidSnapshotSequenceNumber")),
+            ),
+            (
+                "parented, negative",
+                Some(3),
+                -1,
+                Err((400, "InvalidSnapshotSequenceNumber")),
+            ),
+            ("parentless, last", None, 3, Ok(3)),
+        ];
+        let base = metadata_with_tagged_snapshot();
+        let now = base.last_updated_ms() + 10_000;
+        for (case, parent, sequence_number, expected) in cases {
+            let result = commit_at(
+                base.clone(),
+                vec![add_snapshot(snapshot_at(10, parent, sequence_number, now))],
+                now,
+            );
+            assert_eq!(
+                result.map(|metadata| metadata.last_sequence_number()),
+                expected.map_err(|(code, r#type)| (code, r#type.to_string())),
+                "{case}"
+            );
+        }
+    }
+
+    /// Fields that exist only from format version 3 on are refused on older tables.
+    #[test]
+    fn format_version_3_fields_are_refused_on_older_tables() {
+        let base = metadata_with_tagged_snapshot();
+        let now = base.last_updated_ms() + 10_000;
+        let with_key = Snapshot::builder()
+            .with_snapshot_id(10)
+            .with_parent_snapshot_id(Some(3))
+            .with_sequence_number(4)
+            .with_timestamp_ms(now)
+            .with_manifest_list("s3://bucket/table/metadata/snap-10.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_schema_id(0)
+            .with_encryption_key_id(Some("key".to_string()))
+            .build();
+        let cases: Vec<(&str, Vec<TableUpdate>)> = vec![
+            (
+                "encryption key",
+                vec![TableUpdate::AddEncryptionKey {
+                    encryption_key: iceberg::spec::EncryptedKey::builder()
+                        .key_id("key")
+                        .encrypted_key_metadata(b"key".to_vec())
+                        .build(),
+                }],
+            ),
+            (
+                "row range",
+                vec![add_snapshot(snapshot(&base, 10, Some(3), 4, Some((0, 1))))],
+            ),
+            ("key id", vec![add_snapshot(with_key)]),
+        ];
+        for (case, updates) in cases {
+            assert_eq!(
+                commit_at(base.clone(), updates, now).unwrap_err(),
+                (400, "UnsupportedByFormatVersion".to_string()),
+                "{case}"
+            );
+        }
+    }
+
+    /// The base has snapshots 1 -> 2 -> 3.
+    #[test]
+    fn parent_must_be_a_snapshot_of_the_table() {
+        let base = metadata_with_tagged_snapshot();
+        let now = base.last_updated_ms() + 10_000;
+        let cases: Vec<(&str, Vec<TableUpdate>)> = vec![
+            (
+                "unknown parent",
+                vec![add_snapshot(snapshot_at(10, Some(99), 4, now))],
+            ),
+            (
+                "own id as parent",
+                vec![add_snapshot(snapshot_at(10, Some(10), 4, now))],
+            ),
+            (
+                "parent removed earlier in the request",
+                vec![
+                    TableUpdate::RemoveSnapshots {
+                        snapshot_ids: vec![1],
+                    },
+                    add_snapshot(snapshot_at(10, Some(1), 4, now)),
+                ],
+            ),
+        ];
+        for (case, updates) in cases {
+            assert_eq!(
+                commit_at(base.clone(), updates, now).unwrap_err(),
+                (409, "CommitFailedException".to_string()),
+                "{case}"
+            );
+        }
+        // A parent added earlier in the same request is known.
+        let metadata = commit_at(
+            base,
+            vec![
+                add_snapshot(snapshot_at(8, Some(3), 4, now)),
+                add_snapshot(snapshot_at(7, Some(8), 5, now)),
+            ],
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            metadata.snapshot_by_id(7).unwrap().parent_snapshot_id(),
+            Some(8)
+        );
+    }
+
+    /// Some clients send the parent -1 with the first snapshot of a table. A second one was written
+    /// for the empty table too, so it must not replace the first.
+    #[test]
+    fn parent_minus_one_is_stored_as_no_parent_and_refused_on_a_table_with_data() {
+        for (format_version, sequence_number, row_range, next_row_range) in [
+            (FormatVersion::V1, 0, None, None),
+            (FormatVersion::V2, 1, None, None),
+            (FormatVersion::V3, 1, Some((0, 5)), Some((5, 5))),
+        ] {
+            let base = table_metadata(format_version, HashMap::new());
+            let now = base.last_updated_ms() + 1000;
+            let first_snapshot = |id, row_range| {
+                add_main_snapshot(snapshot(&base, id, Some(-1), sequence_number, row_range))
+            };
+            let first = commit_at(base.clone(), first_snapshot(1, row_range), now).unwrap();
+            let stored = first.current_snapshot().unwrap();
+            assert_eq!(stored.snapshot_id(), 1);
+            assert_eq!(stored.parent_snapshot_id(), None);
+            assert_eq!(stored.row_range(), row_range);
+            assert_eq!(
+                commit_at(first, first_snapshot(2, next_row_range), now).unwrap_err(),
+                (409, "CommitFailedException".to_string()),
+                "{format_version}"
+            );
+        }
+    }
+
+    /// Commit snapshots 1 -> 2 -> 3, each with its sequence number and row range, to a new table
+    /// of `format_version`, and set `main` to 3. Returns the last sequence number and the next
+    /// row id, or the error's code and type.
+    fn commit_chain_of_three(
+        format_version: FormatVersion,
+        snapshots: [(i64, Option<(u64, u64)>); 3],
+    ) -> Result<(i64, u64), (u16, String)> {
+        let base = table_metadata(format_version, HashMap::new());
+        let now = base.last_updated_ms() + 10_000;
+        let mut updates: Vec<TableUpdate> = (1..)
+            .zip(snapshots)
+            .map(|(id, (sequence_number, row_range))| {
+                add_snapshot(snapshot(
+                    &base,
+                    id,
+                    (id > 1).then_some(id - 1),
+                    sequence_number,
+                    row_range,
+                ))
+            })
+            .collect();
+        updates.push(set_branch(MAIN_BRANCH, 3));
+        commit_at(base, updates, now)
+            .map(|metadata| (metadata.last_sequence_number(), metadata.next_row_id()))
+    }
+
+    /// Each snapshot of a request continues the table as the snapshots before it leave it.
+    #[test]
+    fn snapshots_of_one_request_continue_each_other_on_every_format_version() {
+        let refused = |code: u16, r#type: &str| Err((code, r#type.to_string()));
+        let v1 = |third: i64| {
+            commit_chain_of_three(FormatVersion::V1, [(0, None), (0, None), (third, None)])
+        };
+        assert_eq!(v1(0), Ok((0, 0)));
+        assert_eq!(v1(1), refused(400, "InvalidSnapshotSequenceNumber"));
+
+        let v2 = |third: i64| {
+            commit_chain_of_three(FormatVersion::V2, [(1, None), (2, None), (third, None)])
+        };
+        assert_eq!(v2(3), Ok((3, 0)));
+        assert_eq!(v2(4), refused(400, "InvalidSnapshotSequenceNumber"));
+        assert_eq!(v2(2), refused(409, "CommitFailedException"));
+
+        let v3 = |third: (i64, u64)| {
+            commit_chain_of_three(
+                FormatVersion::V3,
+                [
+                    (1, Some((0, 5))),
+                    (2, Some((5, 3))),
+                    (third.0, Some((third.1, 2))),
+                ],
+            )
+        };
+        assert_eq!(v3((3, 8)), Ok((3, 10)));
+        assert_eq!(v3((4, 8)), refused(400, "InvalidSnapshotSequenceNumber"));
+        assert_eq!(v3((3, 9)), Ok((3, 11)));
+        assert_eq!(v3((3, 7)), refused(409, "CommitFailedException"));
+    }
+
+    /// After an upgrade from format version 1 to 3 in the same request, a snapshot continues the
+    /// sequence numbers after the last one, 0, and carries a row range that starts at 0 or later.
+    #[test]
+    fn a_snapshot_after_an_upgrade_from_v1_to_v3_continues_the_table() {
+        let base = table_metadata(FormatVersion::V1, HashMap::new());
+        let now = base.last_updated_ms() + 10_000;
+        let base = commit_at(base, add_main_snapshot(snapshot_at(1, None, 0, now)), now).unwrap();
+        let upgrade_and_add = |sequence_number: i64, first_row_id: u64| {
+            let mut updates = vec![TableUpdate::UpgradeFormatVersion {
+                format_version: FormatVersion::V3,
+            }];
+            updates.extend(add_main_snapshot(snapshot(
+                &base,
+                2,
+                Some(1),
+                sequence_number,
+                Some((first_row_id, 7)),
+            )));
+            commit_at(base.clone(), updates, now + 1)
+                .map(|metadata| (metadata.last_sequence_number(), metadata.next_row_id()))
+        };
+        assert_eq!(upgrade_and_add(1, 0), Ok((1, 7)));
+        assert_eq!(
+            upgrade_and_add(2, 0),
+            Err((400, "InvalidSnapshotSequenceNumber".to_string()))
+        );
+        assert_eq!(upgrade_and_add(1, 1), Ok((1, 8)));
+    }
+
+    #[test]
+    fn snapshot_schema_must_be_a_schema_of_the_table() {
+        let base = test_metadata_with_properties(HashMap::new());
+        let now = base.last_updated_ms() + 10_000;
+        let with_schema_1 = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(now)
+            .with_manifest_list("s3://bucket/table/metadata/snap-1.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_schema_id(1)
+            .build();
+        assert_eq!(
+            commit_at(base.clone(), add_main_snapshot(with_schema_1.clone()), now).unwrap_err(),
+            (409, "CommitFailedException".to_string())
+        );
+
+        let schema_1 = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", iceberg::spec::Type::Primitive(PrimitiveType::Int))
+                    .into(),
+                NestedField::optional(2, "v", iceberg::spec::Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        // A schema added earlier in the same request is known.
+        let mut updates = vec![TableUpdate::AddSchema {
+            schema: schema_1.clone(),
+        }];
+        updates.extend(add_main_snapshot(with_schema_1.clone()));
+        let metadata = commit_at(base.clone(), updates.clone(), now).unwrap();
+        assert_eq!(metadata.snapshot_by_id(1).unwrap().schema_id(), Some(1));
+
+        // A schema removed later in the same request does not count.
+        updates.push(TableUpdate::RemoveSchemas {
+            schema_ids: vec![1],
+        });
+        assert_eq!(
+            commit_at(base, updates, now).unwrap_err(),
+            (409, "CommitFailedException".to_string())
         );
     }
 }

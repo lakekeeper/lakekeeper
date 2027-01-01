@@ -44,7 +44,11 @@ use created_table_response::{CreatedTable, CreatingRoute, created_table_result};
 
 use super::{
     CatalogServer,
-    commit_tables::{apply_commit, commit_action, ensure_format_version_upgrades_allowed},
+    commit_tables::{
+        apply_commit, commit_action, ensure_format_version_upgrades_allowed,
+        store_parent_minus_one_as_none,
+    },
+    commit_times::{place_snapshot_times, warn_of_moved_times},
     io::{cleanup_in_background, delete_files, delete_on_failure, write_file},
     maybe_get_secret,
     namespace::validate_namespace_ident,
@@ -1216,7 +1220,7 @@ fn commit_tables_validate(request: &CommitTransactionRequest) -> Result<()> {
 /// This function will retry on concurrent update errors up to a maximum number of retries.
 async fn commit_tables_inner<C: CatalogStore, A: Authorizer, S: SecretStore>(
     warehouse: ArcResolvedWarehouse,
-    request: CommitTransactionRequest,
+    mut request: CommitTransactionRequest,
     event_ctx: APIEventCommitContext,
     state: ApiContext<State<A, C, S>>,
     idempotency: Option<&IdempotencyInfo>,
@@ -1239,6 +1243,12 @@ async fn commit_tables_inner<C: CatalogStore, A: Authorizer, S: SecretStore>(
 
         match result {
             Ok(CommitOutcome::Written(commits)) => {
+                // `commits` has the order of the request.
+                for (change, commit) in request.table_changes.iter_mut().zip(commits.iter()) {
+                    let table_id = commit.table_info.table_id();
+                    warn_of_moved_times(&change.updates, &commit.updates, warehouse_id, table_id);
+                    change.updates.clone_from(&commit.updates);
+                }
                 state
                     .v1_state
                     .events
@@ -1587,6 +1597,8 @@ fn apply_table_change(
     now_ms: i64,
 ) -> Result<AppliedTableChange> {
     ensure_format_version_upgrades_allowed(&change.updates, &warehouse.allowed_format_versions)?;
+    let updates = store_parent_minus_one_as_none(change.updates.clone(), &previous.table_metadata)?;
+    let updates = place_snapshot_times(updates, &previous.table_metadata, now_ms);
     let TableMetadataBuildResult {
         metadata: new_metadata,
         changes,
@@ -1595,7 +1607,7 @@ fn apply_table_change(
         previous.table_metadata.clone(),
         previous.metadata_location.as_ref(),
         &change.requirements,
-        change.updates.clone(),
+        updates.clone(),
         now_ms,
     )?;
 
@@ -1638,7 +1650,7 @@ fn apply_table_change(
             table_info,
             new_compression_codec,
             previous_metadata_location: previous.metadata_location,
-            updates: Arc::new(change.updates.clone()),
+            updates: Arc::new(updates),
             previous_metadata: Arc::new(previous.table_metadata),
             number_expired_metadata_log_entries,
             number_added_metadata_log_entries,
@@ -1803,6 +1815,7 @@ pub struct CommitContext {
     pub new_metadata_location: Location,
     pub previous_metadata: TableMetadataRef,
     pub previous_metadata_location: Option<Location>,
+    /// The updates as applied: the client's, with the stored time in each `add-snapshot`.
     pub updates: Arc<Vec<TableUpdate>>,
     pub new_compression_codec: CompressionCodec,
     pub number_expired_metadata_log_entries: usize,

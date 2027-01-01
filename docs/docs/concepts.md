@@ -146,6 +146,12 @@ Projects can contain multiple Roles, allowing Roles to be reused in all Warehous
 
 Clients such as Iceberg Java 1.11 and newer can ask whether a table changed since they last loaded it. If it did not change, Lakekeeper answers `304 Not Modified` and does not send the metadata again. If the earlier response contained vended credentials, Lakekeeper stops answering `304` well before they expire, so the client gets new credentials.
 
+## Table and View Commits
+
+Lakekeeper stores the time that a client sends for a new snapshot or view version, unless that time is ahead of Lakekeeper's clock or is not after the earlier commits of the table or view. In that case, Lakekeeper stores the nearest time that fits, so a client whose clock runs ahead cannot block other clients. When Lakekeeper moves a time by more than one minute, it logs a warning with the ID of the table or view. The commit response and the published CloudEvents carry the times that Lakekeeper chose.
+
+Lakekeeper refuses a new snapshot that does not fit the snapshot history of the table, for example one whose parent is not in the table. This keeps the history intact, so that engines can read it and add to it.
+
 ## Dropping Tables
 
 Currently all tables stored in Lakekeeper are assumed to be managed by Lakekeeper. The concept of "external" tables will follow in a later release. When managed tables are dropped, Lakekeeper defaults to setting `purgeRequested` parameter of the `dropTable` endpoint to true unless explicitly set to false. Currently most query engines do not set this flag, which defaults to enabling purge. If purge is enabled for a drop, all files of the table are removed.
