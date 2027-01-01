@@ -534,6 +534,8 @@ These examples show common policy patterns. Unless noted otherwise, they assume 
     };
     ```
 
+    The user reaches `finance.revenue` by its name. To let them browse to it from the warehouse, also permit `IncludeNamespaceInList` and `ListNamespacesInNamespace` on the namespace `finance`.
+
 ??? example "Read access to a warehouse and all its contents for a group"
 
     **Option 1 — full Role ID:**
@@ -1416,7 +1418,7 @@ when {
 
 The `CommitTable` context says what a commit changes:
 
-- `data_commit` is true when the commit changes only data: it adds snapshots, creates or moves branches and Iceberg tags, turns a branch into an Iceberg tag and back, sets their retention, or records or removes statistics. A commit that changes the schema, partitioning, sort order or properties, removes snapshots, or removes a branch or tag is not a data commit.
+- `data_commit` is true when the commit changes only data: it adds snapshots, creates or moves branches and Iceberg tags, turns a branch into an Iceberg tag and back, sets their retention, or records or removes statistics. A data commit can also roll a branch back to an earlier snapshot, and [snapshot expiry](./table-maintenance.md#expire-snapshots) follows the retention it sets. A commit that changes the schema, partitioning, sort order or properties, removes snapshots, or removes a branch or tag is not a data commit.
 - `update_kinds` names each kind of update in the commit as the [Iceberg REST API](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) spells it, for example `Lakekeeper::TableUpdateKind::"add-schema"`.
 - `target_refs` holds the names of the branches and tags that the commit creates, moves or removes, for example `"main"`.
 

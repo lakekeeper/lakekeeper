@@ -77,6 +77,9 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 
 - Readers are operators, many not native English speakers. Write plain, full sentences with common words.
 - Lead with what the feature does for the operator, then explain the mechanism roughly.
+- Say what a change gives the operator. Don't describe a useful change as a problem, and don't warn about a case no operator can reach.
+- Write only what the reader can see or do: no implementation words ("permission checks", "in-memory") and no number nobody measured.
+- A release note or upgrade note compares with the last release, never with an unreleased state. Upgrade notes go into the release notes, not onto a docs page.
 - Leave protocol detail (headers, JSON shapes, endpoint paths, error-type lists, formulas) to the API reference, unless the reader must act on it.
 - For a standard feature, link the upstream spec. Don't map which endpoint implements which part of it.
 - Never refer to something the reader can't know ("the endpoint current clients use", "the earlier meaning"). Name it or drop it.
