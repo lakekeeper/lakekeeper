@@ -27,11 +27,10 @@ use tracing::Instrument;
 use utoipa::{PartialSchema, ToSchema};
 
 use super::{
-    CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
-    RegisteredTaskQueues, RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState,
-    TaskConfig, TaskData, TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry,
-    UserConfiguration, UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat,
-    retry_backoff,
+    CancelTasksFilter, OnWarehouseDelete, QueueRegistration, QueueScope, RegisteredTaskQueues,
+    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
+    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
+    WarehouseTaskEntityId, heartbeat::with_heartbeat,
 };
 use crate::{
     CONFIG, CancellationToken, WarehouseId,
@@ -86,8 +85,6 @@ const DEFAULT_MAX_RUN_SECONDS: u64 = 900;
 /// How often a running evaluation renews its heartbeat, well within
 /// [`TableHealthQueueConfig::max_time_since_last_heartbeat`].
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-/// Longest wait before a failed task is retried.
-const MAX_RETRY_BACKOFF: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 pub type TableHealthTask =
     SpecializedTask<TableHealthQueueConfig, HealthQueuePayload, HealthExecutionDetails>;
@@ -117,17 +114,6 @@ impl TableHealthQueueConfig {
 impl TaskConfig for TableHealthQueueConfig {
     fn max_time_since_last_heartbeat() -> chrono::Duration {
         chrono::Duration::minutes(5)
-    }
-
-    /// No limit: nothing else does a failed task's work, such as evaluating a table before its
-    /// next commit.
-    fn max_retries() -> i32 {
-        i32::MAX
-    }
-
-    /// Retries after [`retry_backoff`], at most [`MAX_RETRY_BACKOFF`] apart.
-    fn retry_decision(failed: &FailedAttempt<'_>) -> RetryDecision {
-        RetryDecision::retry(retry_backoff(failed, MAX_RETRY_BACKOFF))
     }
 
     fn queue_name() -> &'static TaskQueueName {
@@ -629,12 +615,9 @@ async fn run<C: CatalogStore, S: SecretStore>(
             warehouse_id,
             table_id,
             table_name,
-            "Table health `{kind}` task failed and is retried: {err}"
+            "Table health `{kind}` task failed: {err}"
         );
-        let detail = format!(
-            "The `{kind}` task failed and is retried.\nError: {}",
-            err.error
-        );
+        let detail = format!("The `{kind}` task failed.\nError: {}", err.error);
         task.record_failure::<C>(catalog_state, &detail).await;
     }
 }
@@ -1044,10 +1027,7 @@ impl LakekeeperIoProvider for WarehouseStorage {
 
 #[cfg(test)]
 mod tests {
-    use uuid::Uuid;
-
     use super::*;
-    use crate::service::tasks::{FailureKind, RetryPolicy, TaskId};
 
     /// A manual schedule accepts only an empty payload, and stores a manual evaluation of the
     /// table.
@@ -1185,37 +1165,5 @@ mod tests {
         assert!(!fixes_or_expires(&[TableUpdate::SetProperties {
             updates: std::collections::HashMap::new(),
         }]));
-    }
-
-    /// A failed task is retried with no limit on attempts; the wait doubles from 30 s up to a day,
-    /// less up to 10% jitter.
-    #[test]
-    fn a_failed_task_is_retried_without_limit_at_most_a_day_apart() {
-        let policy = RetryPolicy::of::<TableHealthQueueConfig>();
-        assert_eq!(policy.max_retries, i32::MAX);
-
-        let task_id =
-            TaskId::from(Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8057").unwrap());
-        let delays = [1, 2, 12, 13, 1000].map(|attempt| {
-            match policy.decide(&FailedAttempt {
-                task_id,
-                attempt,
-                schedule_id: None,
-                kind: FailureKind::Error,
-                error: "",
-                resource_demand: None,
-                execution_details: None,
-            }) {
-                RetryDecision::Retry { backoff, .. } => backoff,
-                decision @ RetryDecision::GiveUp { .. } => panic!("{decision:?}"),
-            }
-        });
-        // Before shortening: 30 s, 60 s, 30 s × 2^11 = 61 440 s, then 24 h; shortened by 4.5%,
-        // 5.4%, 2.5%, 3.0% and 0.6%.
-        assert_eq!(
-            delays,
-            [28_650, 56_760, 59_904_000, 83_808_000, 85_881_600]
-                .map(chrono::Duration::milliseconds)
-        );
     }
 }
