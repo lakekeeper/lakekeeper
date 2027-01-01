@@ -107,8 +107,11 @@ pub enum TableHealthStatus {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct TableHealthFailureReason {
-    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
-    /// `metadata-too-large` or `metadata-missing`
+    /// `encrypted`, `time-limit`, `worker-lost`, `missing-file-size`, `metadata-unreadable`,
+    /// `metadata-too-large` or `metadata-missing`. `worker-lost`: the process that
+    /// evaluated the table stopped twice before there was a result, for example because it ran out
+    /// of memory or was restarted. The cause can lie outside the table. A later commit or a
+    /// manually scheduled evaluation tries again.
     pub reason: String,
     /// The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
     /// `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
@@ -771,6 +774,10 @@ mod tests {
             (
                 FailureReason::TimeLimit,
                 serde_json::json!({"reason": "time-limit"}),
+            ),
+            (
+                FailureReason::WorkerLost,
+                serde_json::json!({"reason": "worker-lost"}),
             ),
             (
                 FailureReason::MissingFileSize { path: path() },
