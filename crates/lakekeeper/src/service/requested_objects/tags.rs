@@ -166,7 +166,7 @@ impl TagsOfRequestedObjects {
 
     /// These tags together with `later`, which a later round of the same request read.
     #[must_use]
-    fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
+    pub(super) fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
         for (target, rows) in later.objects {
             self.objects.entry(target).or_insert(rows);
         }
@@ -412,7 +412,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::service::{Namespace, TableId, TagId};
+    use crate::service::{
+        Namespace, NamespaceIdentOrId, ResolvedWarehouse, TableId, TableInfo, TagId,
+        requested_objects::NamespaceDecisionScope,
+    };
 
     fn wh() -> WarehouseId {
         WarehouseId::new(Uuid::from_u128(1))
@@ -486,6 +489,53 @@ mod tests {
             namespace: level(0),
             parents: (1..ids.len()).map(level).collect(),
         }
+    }
+
+    /// The scope of a table to create holds the given tags as the table's own, and the tags of
+    /// what the table will sit in. The given tags can name the table they were copied from. A
+    /// column tag does not become a tag of the table.
+    #[test]
+    fn test_a_table_to_create_has_its_given_tags_and_inherits_the_others() {
+        let warehouse = Arc::new(ResolvedWarehouse::new_with_id(wh()));
+        let namespace = hierarchy(&[3, 4]);
+        let ancestors = tag_ancestors(&namespace);
+        let read = TagsOfRequestedObjects::from_rows(
+            &targets(&ancestors),
+            [row(namespace_target(4), "owner", "sales")],
+        );
+        let requested = NamespaceIdentOrId::Id(namespace.namespace_id());
+        let namespace =
+            NamespaceDecisionScope::new(warehouse, namespace, requested).with_tags(Arc::new(read));
+        let table = TableInfo::new_random(wh());
+        let target = TagTarget::Tabular {
+            warehouse_id: wh(),
+            tabular_id: TabularId::Table(table.tabular_id),
+        };
+
+        let scope = namespace.scope_of_table_to_create(
+            table.clone(),
+            [
+                row(self::table(), "pii", "yes"),
+                row(column(7), "masked", "yes"),
+            ],
+        );
+
+        assert_eq!(scope.tabular(), &table);
+        let mut tags: Vec<_> = scope
+            .tags()
+            .effective_tags(target, &ancestors)
+            .unwrap()
+            .into_iter()
+            .map(|tag| (tag.name, tag.value))
+            .collect();
+        tags.sort();
+        assert_eq!(
+            tags,
+            [
+                ("owner".to_string(), Some("sales".to_string())),
+                ("pii".to_string(), Some("yes".to_string())),
+            ]
+        );
     }
 
     #[test]

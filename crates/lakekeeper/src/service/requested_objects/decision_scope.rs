@@ -1,26 +1,29 @@
 //! The objects of one decision.
 //!
-//! Only the `resolve_…` functions build a decision scope: the constructors are open to code
-//! in `service` only, so a handler cannot build a scope from objects it loaded itself. A
-//! decision method takes the scope out of an
+//! The `resolve_…` functions build the decision scopes: the constructors are open to code
+//! in `service` only, so a handler cannot build a scope from objects it loaded itself. The one
+//! exception is a table that is not stored yet:
+//! [`NamespaceDecisionScope::scope_of_table_to_create`] builds its scope in a resolved namespace.
+//! A decision method takes the scope out of an
 //! [`AwaitingAuthorization`](super::AwaitingAuthorization) and hands it back once the caller
-//! may act on it. Tests outside `service` build scopes with the constructors of the
-//! `test-utils` feature: `new_for_tests` reads the tags of the scope's objects as a resolve
-//! does, with no tag on any of them, and `with_tags_for_tests` puts tags on them.
+//! may act on it. Tests outside `service` build scopes with the
+//! constructors of the `test-utils` feature: `new_for_tests` reads the tags of the scope's
+//! objects as a resolve does, with no tag on any of them, and `with_tags_for_tests` puts tags
+//! on them.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope};
+use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope, TagsOfRequestedObjects};
 #[cfg(feature = "test-utils")]
-use super::{TagsOfRequestedObjects, namespace_tag_targets, tabular_tag_targets};
+use super::{namespace_tag_targets, tabular_tag_targets};
 #[cfg(feature = "test-utils")]
-use crate::service::{BasicTabularInfo, TagTarget, TagWithName};
+use crate::service::BasicTabularInfo;
 use crate::{
     WarehouseId,
     service::{
         ArcResolvedWarehouse, GenericTableIdentOrId, GenericTabularInfo, NamespaceHierarchy,
-        NamespaceId, NamespaceIdentOrId, NamespaceWithParent, TableIdentOrId, TableInfo,
-        ViewIdentOrId, ViewInfo,
+        NamespaceId, NamespaceIdentOrId, NamespaceWithParent, TableIdentOrId, TableInfo, TabularId,
+        TagTarget, TagWithName, TagsToRead, ViewIdentOrId, ViewInfo,
     },
 };
 
@@ -120,6 +123,43 @@ impl NamespaceDecisionScope {
     #[must_use]
     pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
         Self { tags, ..self }
+    }
+
+    /// The scope of `table`, which the request is about to create in this namespace with
+    /// `direct_tags`. A decision on it counts these tags and those of the namespace, its parents
+    /// and the warehouse. For a table that is already stored, use
+    /// [`resolve_created_table`](super::resolve_created_table).
+    ///
+    /// `table` must name this namespace and warehouse. A tag in `direct_tags` that names another
+    /// table, such as the one it was copied from, counts as a tag of `table`. Column tags do not
+    /// count.
+    #[must_use]
+    pub fn scope_of_table_to_create(
+        &self,
+        table: TableInfo,
+        direct_tags: impl IntoIterator<Item = TagWithName>,
+    ) -> TableDecisionScope {
+        let target = TagTarget::Tabular {
+            warehouse_id: self.warehouse.warehouse_id,
+            tabular_id: TabularId::Table(table.tabular_id),
+        };
+        let direct_tags = direct_tags.into_iter().map(|mut row| {
+            if matches!(row.tag.target, TagTarget::Tabular { .. }) {
+                row.tag.target = target;
+            }
+            row
+        });
+        let table_tags =
+            TagsOfRequestedObjects::from_rows(&[TagsToRead::Target(target)], direct_tags);
+        let tags = Arc::new(self.tags.as_ref().clone().merged_with(table_tags));
+        let requested = TableIdentOrId::from(table.requested_ident.clone());
+        TableDecisionScope::new(
+            self.warehouse.clone(),
+            self.namespace.clone(),
+            table,
+            requested,
+        )
+        .with_tags(tags)
     }
 
     /// A scope for `namespace` in `warehouse`, named by its id, with no tag on the warehouse,

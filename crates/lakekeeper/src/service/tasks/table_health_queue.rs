@@ -278,21 +278,25 @@ pub(crate) async fn schedule_after_commit<C: CatalogStore>(
     .await
 }
 
-/// Schedule an evaluation of a created or registered table where health is on, in the
-/// transaction that creates it. A staged table is evaluated after its first commit.
+/// Schedule an evaluation of `table` where health is on, in the transaction that creates or
+/// changes it. A staged table is evaluated after its first commit. `maintenance` says that the
+/// change replaces files or removes snapshots: the evaluation then runs sooner.
+///
+/// Table commits, creates and registers schedule theirs. Call this after a write that goes to the
+/// store directly, with the table as the store returned it.
 ///
 /// # Errors
 /// Returns an error if the table's health cannot be read or scheduled.
-pub(crate) async fn schedule_new_table<C: CatalogStore>(
+pub async fn schedule_table_evaluation<C: CatalogStore>(
     project_id: &ArcProjectId,
     table: &TableInfo,
-    metadata: &TableMetadata,
+    maintenance: bool,
     transaction: &mut C::Transaction,
 ) -> Result<()> {
     if table.metadata_location.is_none() {
         return Ok(());
     }
-    let tables = vec![(table, metadata.properties(), false)];
+    let tables = vec![(table, &table.properties, maintenance)];
     schedule_evaluations_of_changed_tables::<C>(project_id, table.warehouse_id, tables, transaction)
         .await
 }

@@ -191,6 +191,12 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
         &self.table
     }
 
+    /// The open transaction, for writes that belong to the new table, such as its tags. They are
+    /// committed or rolled back with the table.
+    pub fn transaction(&mut self) -> <C::Transaction as Transaction<C::State>>::Transaction<'_> {
+        self.transaction.transaction()
+    }
+
     /// Writes the metadata file for [`TableFiles::Write`], tells the authorizer, writes the
     /// bootstrap grants, schedules the health check and commits. The grants and the health check
     /// are in the transaction; the authorizer's `create_table` hook is not. If a step fails,
@@ -259,10 +265,10 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
                 transaction.transaction(),
             )
             .await?;
-            table_health_queue::schedule_new_table::<C>(
+            table_health_queue::schedule_table_evaluation::<C>(
                 &new.warehouse.project_id,
                 &table,
-                metadata,
+                false,
                 &mut transaction,
             )
             .await?;
