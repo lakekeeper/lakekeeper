@@ -559,7 +559,7 @@ mod write {
             // Without `describe`, the table is hidden.
             assert_eq!(err.code, 404, "{err:?}");
 
-            CatalogServer::create_table(
+            let created = CatalogServer::create_table(
                 params.clone(),
                 create_table_request(Some("own".to_string()), Some(false)),
                 DataAccess::not_specified(),
@@ -568,7 +568,12 @@ mod write {
             )
             .await
             .expect("create creates tables");
-            load(&ctx, &creator_md, named_table_params(warehouse_id, "own")).await;
+            let loaded = load(&ctx, &creator_md, named_table_params(warehouse_id, "own")).await;
+            // A tag reflects the storage access a response carries, so equal tags mean the
+            // create hands the creator the same storage access as the creator's load of the
+            // table.
+            assert!(created.etag.is_some());
+            assert_eq!(created.etag, loaded.etag);
             let listed = CatalogServer::list_tables(
                 params,
                 ListTablesQuery::default(),

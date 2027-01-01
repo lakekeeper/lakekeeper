@@ -43,6 +43,10 @@ const SEQUENCE_NUMBER: SpecField = SpecField {
     name: "sequence_number",
     id: 515,
 };
+const ENTRY_SEQUENCE_NUMBER: SpecField = SpecField {
+    name: "sequence_number",
+    id: 3,
+};
 const ADDED_SNAPSHOT_ID: SpecField = SpecField {
     name: "added_snapshot_id",
     id: 503,
@@ -286,6 +290,7 @@ impl ListLayout {
 #[derive(Debug)]
 pub(crate) struct EntryLayout {
     status: Option<usize>,
+    sequence_number: Option<usize>,
     data_file: usize,
     content: Option<usize>,
     file_path: usize,
@@ -300,12 +305,13 @@ pub(crate) struct EntryLayout {
 }
 
 /// A manifest entry as [`EntryLayout::entry`] checks it. Its status and the content of its data
-/// file are parsed, and the bounds are [`Bounds`]. Each other field of its data file is borrowed
-/// from the record on its own and unwrapped from its union; `None` if missing.
+/// file are parsed, and the bounds are [`Bounds`]. Each other field is borrowed from the record on
+/// its own and unwrapped from its union; `None` if missing.
 #[derive(Debug)]
 pub(crate) struct Entry<'r> {
     /// `None` if missing or not a status the spec defines.
     pub(crate) status: Option<ManifestStatus>,
+    pub(crate) sequence_number: Option<&'r mut Value>,
     /// Data when the entry does not say; `None` if not a content the spec defines.
     pub(crate) content: Option<DataContentType>,
     pub(crate) file_path: &'r mut String,
@@ -322,7 +328,7 @@ pub(crate) struct Entry<'r> {
 impl EntryLayout {
     pub(crate) fn of(schema: &Schema) -> Result<Self, String> {
         let fields = record_fields(schema).ok_or("a manifest entry is not a record")?;
-        let fields = Fields::new(fields, &[STATUS, DATA_FILE]);
+        let fields = Fields::new(fields, &[STATUS, ENTRY_SEQUENCE_NUMBER, DATA_FILE]);
         let data_file = fields
             .position(DATA_FILE)
             .ok_or("missing field `data_file`")?;
@@ -345,6 +351,7 @@ impl EntryLayout {
         );
         Ok(Self {
             status: fields.position(STATUS),
+            sequence_number: fields.position(ENTRY_SEQUENCE_NUMBER),
             data_file,
             content: data_file_fields.position(CONTENT),
             file_path: data_file_fields
@@ -377,7 +384,10 @@ impl EntryLayout {
         let Value::Record(fields) = record else {
             return Err("a manifest entry is not a record".to_string());
         };
-        let [status, data_file] = values_mut(fields, [self.status, Some(self.data_file)]);
+        let [status, sequence_number, data_file] = values_mut(
+            fields,
+            [self.status, self.sequence_number, Some(self.data_file)],
+        );
         let status = entry_status(status.as_deref());
         let Some(Value::Record(data_file)) = data_file else {
             return Err("field `data_file` is not a record".to_string());
@@ -418,6 +428,7 @@ impl EntryLayout {
         };
         Ok(Entry {
             status,
+            sequence_number,
             content: content_type(content.as_deref()),
             file_path,
             referenced_data_file,

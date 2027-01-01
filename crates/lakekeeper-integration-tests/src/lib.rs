@@ -507,6 +507,66 @@ impl RecordedAction {
     }
 }
 
+/// Records every committed table transaction, as its `transaction_committed` event carries it.
+///
+/// Append it to `ctx.v1_state.events` after setup so only the commits under test are recorded.
+#[derive(Debug, Default)]
+pub struct CommitRecorder(std::sync::Mutex<Vec<RecordedTransaction>>);
+
+/// One committed table transaction, as its event carries it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedTransaction {
+    /// The table name of each commit, in request order.
+    pub tables: Vec<String>,
+    /// The updates of each table change of the event's request, in request order.
+    pub request_updates: Vec<Vec<iceberg::TableUpdate>>,
+    /// The updates of each commit, in request order.
+    pub commit_updates: Vec<Vec<iceberg::TableUpdate>>,
+}
+
+impl CommitRecorder {
+    /// The transactions recorded so far, in order.
+    #[must_use]
+    pub fn recorded(&self) -> Vec<RecordedTransaction> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl std::fmt::Display for CommitRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitRecorder")
+    }
+}
+
+#[lakekeeper::async_trait::async_trait]
+impl lakekeeper::service::events::EventListener for CommitRecorder {
+    async fn transaction_committed(
+        &self,
+        event: lakekeeper::service::events::CommitTransactionEvent,
+    ) -> anyhow::Result<()> {
+        let recorded = RecordedTransaction {
+            tables: event
+                .commits
+                .iter()
+                .map(|commit| commit.table_info.requested_ident.name.clone())
+                .collect(),
+            request_updates: event
+                .request
+                .table_changes
+                .iter()
+                .map(|change| change.updates.clone())
+                .collect(),
+            commit_updates: event
+                .commits
+                .iter()
+                .map(|commit| commit.updates.as_ref().clone())
+                .collect(),
+        };
+        self.0.lock().unwrap().push(recorded);
+        Ok(())
+    }
+}
+
 /// Test-only public reach into [`lakekeeper::service::post_migration_hooks`]'s
 /// `pub(crate)` backfill helper. Downstream test crates
 /// drive specific spec lists through this wrapper to

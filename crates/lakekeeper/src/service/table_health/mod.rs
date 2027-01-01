@@ -1,41 +1,43 @@
 //! Table health: the sizes of an Iceberg table and the problems found in its metadata.
 //!
-//! A measurement reads only Iceberg metadata (metadata.json, the current snapshot's manifest list
-//! and its manifests). It never lists storage and never estimates: a table that can't be measured
-//! gets a [`NotMeasurableReason`] and no sizes.
+//! An evaluation reads only Iceberg metadata (metadata.json, the current snapshot's manifest list
+//! and its manifests). It never lists storage and never estimates: a failed evaluation gets a
+//! [`FailureReason`] and no sizes.
 
+mod evaluate;
+pub mod finding_details;
 mod findings;
-mod measure;
 
 use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
+pub use evaluate::{EvaluationAborted, evaluate};
+pub use finding_details::FindingDetails;
 use lakekeeper_io::Location;
-pub use measure::{MeasureError, measure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     WarehouseId,
-    service::{ArcProjectId, TableId, tasks::TaskId},
+    service::{TableId, tasks::TaskId},
 };
 
-/// Version of the measurement code. Stored with every result and in the task's execution details.
+/// Version of the evaluation code. Stored with every result and in the task's execution details.
 ///
-/// Raise it by hand in a change that moves a stored value:
+/// Raise it by hand, at most once per release, if a stored value differs from the last release:
 /// - a size is computed differently, bug fixes included;
 /// - a finding kind is added or removed;
 /// - a finding's rule, threshold, severity or evidence shape changes;
 /// - a run fills a new value, such as a new size.
 ///
-/// Don't raise it for performance, refactoring, logging or values computed at read time. A raise
-/// enumerates the tables of every warehouse where health is on again. It is a plain number so that
-/// servers of the same release agree on it.
-pub const MEASUREMENT_VERSION: i32 = 1;
+/// Don't raise it for performance, refactoring, logging or values computed at read time. After a
+/// raise, a table is evaluated again after its next commit or in an evaluation of its warehouse.
+/// It is a plain number so that servers of the same release agree on it.
+pub const EVALUATION_VERSION: i32 = 1;
 
 /// Table property that turns health on or off for one table, whatever the warehouse switch says.
 pub const PROPERTY_HEALTH_ENABLED: &str = "lakekeeper.health.enabled";
 
-/// Whether a table is measured, see [`health_switch`].
+/// Whether a table is evaluated, see [`health_switch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthSwitch {
     On,
@@ -45,7 +47,7 @@ pub enum HealthSwitch {
     OffForWarehouse,
 }
 
-/// Whether a table is measured. Its [`PROPERTY_HEALTH_ENABLED`] wins over the warehouse switch:
+/// Whether a table is evaluated. Its [`PROPERTY_HEALTH_ENABLED`] wins over the warehouse switch:
 /// `true`, `t`, `1` and `on` in upper or lower case turn health on, any other value off. Without
 /// the property, the warehouse switch decides.
 #[must_use]
@@ -74,35 +76,6 @@ pub struct Sizes {
     pub live_metadata_bytes: i64,
 }
 
-/// Kind of a [`Finding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::Display)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub enum FindingKind {
-    /// The `manifest_length` in the manifest list differs from the bytes of the manifest, or is
-    /// missing.
-    ManifestLengthMismatch,
-    /// A total in the current snapshot's summary is missing or differs from the manifests.
-    InconsistentSnapshotSummary,
-    /// Enough small data manifests of the current partition spec that a manifest rewrite would
-    /// pack them into fewer.
-    ManifestFragmentation,
-    /// A table property that health reads has a value that health doesn't use as written.
-    TablePropertiesNotUnderstood,
-    /// Snapshots or refs that snapshot expiry would remove under the table's retention.
-    SnapshotsPastRetention,
-    /// Live equality-delete files, which every read of an older data file in their partition
-    /// applies.
-    EqualityDeletes,
-    /// Data files written under an earlier partition spec than the current partitioned one,
-    /// below the min or above the max file size, that a compaction run would re-partition: their
-    /// one rewrite group has enough files or bytes.
-    FilesToRepartition,
-    /// Data files below the min or above the max file size that a compaction run would rewrite:
-    /// at least one partition has enough of them, or enough bytes of them, for a rewrite group.
-    FilesToCompact,
-}
-
 /// Severity of a [`Finding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -112,26 +85,65 @@ pub enum Severity {
     Critical,
 }
 
-/// A problem found in the metadata of a table. It does not stop the measurement.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a [`SeverityBasis`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct Finding {
-    pub kind: FindingKind,
-    pub severity: Severity,
-    /// Kind-specific data that shows the problem.
-    pub evidence: serde_json::Value,
-    /// The values the decision used.
-    pub thresholds: serde_json::Value,
+pub enum SeverityMetric {
+    /// How many fewer files the small data files would be after a compaction, over all partitions.
+    ExcessDataFiles,
+    /// Data files below the min file size.
+    SmallDataFiles,
+    /// How many fewer manifests the small ones would be after a rewrite.
+    ExcessManifests,
+    /// Equality-delete files that apply to the data file with the most of them.
+    MaxEqualityDeleteFilesPerDataFile,
+    /// Snapshots that snapshot expiry would remove.
+    SnapshotsPastRetention,
 }
 
-/// Why a table can't be measured. The API returns every field to callers with only `describe`,
-/// so a field must not hold table data, such as a data file path with partition values.
+/// The number that decides the severity of a finding, and from which number on the finding is a
+/// `warning` or `critical`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SeverityBasis {
+    pub metric: SeverityMetric,
+    pub value: u64,
+    pub warning: u64,
+    pub critical: u64,
+}
+
+impl SeverityBasis {
+    #[must_use]
+    pub fn severity(&self) -> Severity {
+        if self.value >= self.critical {
+            Severity::Critical
+        } else if self.value >= self.warning {
+            Severity::Warning
+        } else {
+            Severity::Info
+        }
+    }
+}
+
+/// A problem found in the metadata of a table. It does not stop the evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Finding {
+    #[serde(flatten)]
+    pub details: FindingDetails,
+    pub severity: Severity,
+    /// `None` if the kind always has the same severity.
+    pub severity_basis: Option<SeverityBasis>,
+}
+
+/// Why the evaluation of a table failed. The API returns every field to callers with only
+/// `describe`, so a field must not hold table data, such as a data file path with partition values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "reason")]
-pub enum NotMeasurableReason {
+pub enum FailureReason {
     /// The table is encrypted.
     Encrypted,
-    /// The scan ran over the run time limit of the queue.
+    /// The evaluation ran over the run time limit of the queue.
     TimeLimit,
     /// An alive manifest entry or a statistics file has no valid file size. `path` is
     /// metadata.json if it has none, the statistics file if its size is negative, else the
@@ -146,36 +158,36 @@ pub enum NotMeasurableReason {
     MetadataMissing { path: String },
 }
 
-/// Result of measuring one table.
+/// Result of evaluating one table.
 #[derive(Debug, Clone, PartialEq)]
-pub enum MeasureOutcome {
-    Measured(Measurement),
-    NotMeasurable(NotMeasurableReason),
+pub enum EvaluationOutcome {
+    Evaluated(Evaluation),
+    Failed(FailureReason),
 }
 
-/// Sizes and findings of a measured table.
+/// Sizes and findings of an evaluated table.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Measurement {
+pub struct Evaluation {
     pub sizes: Sizes,
     pub findings: Vec<Finding>,
-    /// The measured snapshot. `None` for a table without a current snapshot.
+    /// The evaluated snapshot. `None` for a table without a current snapshot.
     pub snapshot_id: Option<i64>,
     /// Number of manifests read.
     pub manifests_read: u64,
 }
 
-/// The details a run stores for a table: findings, the reason the table could not be measured,
-/// and the scan.
+/// The details a run stores for a table: findings, the reason the evaluation failed, and details
+/// of the run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct HealthResult<'a> {
-    pub not_measurable: Option<&'a NotMeasurableReason>,
+    pub failure_reason: Option<&'a FailureReason>,
     pub findings: &'a [Finding],
     pub metadata_location: &'a str,
-    /// `None` if the table has no current snapshot or could not be measured.
+    /// `None` if the table has no current snapshot or the evaluation failed.
     pub snapshot_id: Option<i64>,
-    pub scan_duration_ms: i64,
-    /// `None` if the table could not be measured.
+    pub run_duration_ms: i64,
+    /// `None` if the evaluation failed.
     pub manifests_read: Option<u64>,
 }
 
@@ -184,63 +196,63 @@ pub struct HealthResult<'a> {
 pub struct TableHealthWrite {
     pub warehouse_id: WarehouseId,
     pub table_id: TableId,
-    pub measurement_version: i32,
+    pub evaluation_version: i32,
     /// Time from the end of the run to the earliest start of the next run.
     pub next_run_delay: TimeDelta,
-    pub outcome: MeasureOutcome,
-    /// The metadata location that was measured.
+    pub outcome: EvaluationOutcome,
+    /// The metadata location that was evaluated.
     pub metadata_location: Location,
-    pub scan_duration: Duration,
+    pub run_duration: Duration,
 }
 
 impl TableHealthWrite {
-    /// Highest severity of the findings. Warning for a table that could not be measured, so that
-    /// it ranks among the tables to look at.
+    /// Highest severity of the findings. Warning if the evaluation failed, so that the table ranks
+    /// among the tables to look at.
     #[must_use]
     pub fn max_severity(&self) -> Option<Severity> {
         match &self.outcome {
-            MeasureOutcome::Measured(measurement) => measurement
+            EvaluationOutcome::Evaluated(evaluation) => evaluation
                 .findings
                 .iter()
                 .map(|finding| finding.severity)
                 .max(),
-            MeasureOutcome::NotMeasurable(_) => Some(Severity::Warning),
+            EvaluationOutcome::Failed(_) => Some(Severity::Warning),
         }
     }
 
     #[must_use]
     pub fn findings(&self) -> &[Finding] {
         match &self.outcome {
-            MeasureOutcome::Measured(measurement) => &measurement.findings,
-            MeasureOutcome::NotMeasurable(_) => &[],
+            EvaluationOutcome::Evaluated(evaluation) => &evaluation.findings,
+            EvaluationOutcome::Failed(_) => &[],
         }
     }
 
-    /// `None` if the table could not be measured.
+    /// `None` if the evaluation failed.
     #[must_use]
     pub fn sizes(&self) -> Option<Sizes> {
         match &self.outcome {
-            MeasureOutcome::Measured(measurement) => Some(measurement.sizes),
-            MeasureOutcome::NotMeasurable(_) => None,
+            EvaluationOutcome::Evaluated(evaluation) => Some(evaluation.sizes),
+            EvaluationOutcome::Failed(_) => None,
         }
     }
 
     #[must_use]
     pub fn result(&self) -> HealthResult<'_> {
-        let (not_measurable, snapshot_id, manifests_read) = match &self.outcome {
-            MeasureOutcome::Measured(measurement) => (
+        let (failure_reason, snapshot_id, manifests_read) = match &self.outcome {
+            EvaluationOutcome::Evaluated(evaluation) => (
                 None,
-                measurement.snapshot_id,
-                Some(measurement.manifests_read),
+                evaluation.snapshot_id,
+                Some(evaluation.manifests_read),
             ),
-            MeasureOutcome::NotMeasurable(reason) => (Some(reason), None, None),
+            EvaluationOutcome::Failed(reason) => (Some(reason), None, None),
         };
         HealthResult {
-            not_measurable,
+            failure_reason,
             findings: self.findings(),
             metadata_location: self.metadata_location.as_str(),
             snapshot_id,
-            scan_duration_ms: i64::try_from(self.scan_duration.as_millis()).unwrap_or(i64::MAX),
+            run_duration_ms: i64::try_from(self.run_duration.as_millis()).unwrap_or(i64::MAX),
             manifests_read,
         }
     }
@@ -252,55 +264,42 @@ pub struct NextRun {
     /// The end of the run, taken after commits to the table are held off, plus
     /// [`TableHealthWrite::next_run_delay`].
     pub not_before: DateTime<Utc>,
-    /// The table's metadata location differs from the measured one: a commit changed the table
+    /// The table's metadata location differs from the evaluated one: a commit changed the table
     /// during the run.
     pub location_changed: bool,
 }
 
-/// What a commit needs to schedule the measurements of the tables it changed.
+/// What a commit needs to schedule the evaluations of the tables it changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HealthCommitState {
     /// The warehouse switch `enable-table-health`.
     pub warehouse_enabled: bool,
     /// `next_not_before` of the committed tables that have a stored result.
     pub next_not_before: HashMap<TableId, DateTime<Utc>>,
-    /// Waiting measurements of the tables that are older than the table holding the id: they
+    /// Waiting evaluations of the tables that are older than the table holding the id: they
     /// belong to an earlier table under the same id, such as the one a register with overwrite
     /// replaced. Task lists for the table leave them out.
     pub earlier_holder_tasks: Vec<TaskId>,
 }
 
-/// A waiting measurement of a table to move earlier.
+/// A waiting evaluation of a table to move earlier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EarlierMeasurement {
+pub struct EarlierEvaluation {
     pub table_id: TableId,
-    /// The time to move a later waiting measurement to.
+    /// The time to move a later waiting evaluation to.
     pub due: DateTime<Utc>,
     /// Also move a waiting retry of a failed run.
     pub retry: bool,
 }
 
-/// A table that an enumeration measures if health is on for it.
+/// A table that a `schedule-evaluations` task schedules for evaluation where health is on for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableNeedingMeasurement {
+pub struct TableToEvaluate {
     pub table_id: TableId,
     /// Namespace and table name.
     pub name: Vec<String>,
     /// The table's [`PROPERTY_HEALTH_ENABLED`], if set.
     pub health_property: Option<String>,
-}
-
-/// A warehouse whose tables were not enumerated for the current measurement version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WarehouseToEnumerate {
-    pub project_id: ArcProjectId,
-    pub warehouse_id: WarehouseId,
-    /// The warehouse switch `enable-table-health`.
-    pub warehouse_enabled: bool,
-    /// The distinct values of [`PROPERTY_HEALTH_ENABLED`] on the warehouse's tables.
-    pub health_properties: Vec<String>,
-    /// Waiting enumerations of the warehouse for an older measurement version.
-    pub older_enumerations: Vec<TaskId>,
 }
 
 /// Whether a run's result was stored.
@@ -315,7 +314,7 @@ pub enum TableHealthWriteOutcome {
     /// deleted the file. Nothing was written.
     Raced(NextRun),
     Written(NextRun),
-    /// The table's stored result comes from a newer measurement version and was kept.
+    /// The table's stored result comes from a newer evaluation version and was kept.
     NewerExists(NextRun),
 }
 

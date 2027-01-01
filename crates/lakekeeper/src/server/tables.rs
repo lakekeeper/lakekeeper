@@ -34,16 +34,21 @@ use crate::{
 };
 pub mod authorize_load;
 pub mod create_table;
+mod created_table_response;
 pub(crate) mod etag;
 pub mod load_table;
-mod register_table;
 mod rename_table;
 
 pub(crate) use authorize_load::*;
+use created_table_response::{CreatedTable, CreatingRoute, created_table_result};
 
 use super::{
     CatalogServer,
-    commit_tables::{apply_commit, commit_action, ensure_format_version_upgrades_allowed},
+    commit_tables::{
+        apply_commit, commit_action, ensure_format_version_upgrades_allowed,
+        store_parent_minus_one_as_none,
+    },
+    commit_times::{place_snapshot_times, warn_of_moved_times},
     io::{cleanup_in_background, delete_files, delete_on_failure, write_file},
     maybe_get_secret,
     namespace::validate_namespace_ident,
@@ -94,8 +99,8 @@ use crate::{
         idempotency::{IdempotencyCheck, IdempotencyInfo},
         requested_objects::{
             RequestedLoadChain, TableDecisionScope, TargetTags, WarehouseDecisionScope,
-            resolve_created_table, resolve_found_tabular_in_warehouse, resolve_load_chain,
-            resolve_table_batch_by_name, resolve_table_by_name,
+            resolve_found_tabular_in_warehouse, resolve_load_chain, resolve_table_batch_by_name,
+            resolve_table_by_name,
         },
         secrets::SecretStore,
         storage::VendEndpoint,
@@ -139,7 +144,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     data_access: DataAccessMode,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
-    replayed: ReplayedLoad,
+    replayed: CreatingRoute,
     list_flags: TabularListFlags,
 ) -> Result<LoadTableResult> {
     let load_result = load_table::load_table_with_flags::<C, A, S>(
@@ -164,31 +169,6 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
                 None,
             )
             .into())
-        }
-    }
-}
-
-/// A route whose idempotent retry is answered by [`replay_load_table`].
-#[derive(Debug, Clone, Copy)]
-enum ReplayedLoad {
-    CreateTable,
-    RegisterTable,
-}
-
-impl ReplayedLoad {
-    /// The REST operation, as a replay error names it.
-    fn operation_name(self) -> &'static str {
-        match self {
-            Self::CreateTable => "createTable",
-            Self::RegisterTable => "registerTable",
-        }
-    }
-
-    /// The route whose response the replayed load's credentials are for.
-    fn vend_endpoint(self) -> VendEndpoint {
-        match self {
-            Self::CreateTable => VendEndpoint::CreateTable,
-            Self::RegisterTable => VendEndpoint::RegisterTable,
         }
     }
 }
@@ -382,7 +362,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     data_access,
                     state,
                     request_metadata,
-                    ReplayedLoad::RegisterTable,
+                    CreatingRoute::RegisterTable,
                     TabularListFlags::active(),
                 )
                 .await;
@@ -491,7 +471,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 .build()
         });
         // Held across the register event below, which consumes the context.
-        let dispatcher = event_ctx.dispatcher().clone();
         let request_metadata = event_ctx.request_metadata_arc();
         let new_table = NewTable::builder()
             .warehouse(&warehouse)
@@ -510,7 +489,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .build();
         let table_info = InsertedTable::<C>::insert(state.v1_state.catalog.clone(), new_table)
             .await?
-            .commit(&authorizer, &dispatcher, &request_metadata)
+            .commit(&authorizer, event_ctx.dispatcher(), &request_metadata)
             .await?;
 
         // Keeps the replaced metadata file findable, so an operator can register it back.
@@ -529,7 +508,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         // Fire hooks
-        let metadata_location_str = metadata_location.to_string();
         event_ctx.emit_table_registered_async(
             Arc::new(request),
             table_metadata.clone(),
@@ -537,27 +515,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             data_access,
         );
 
-        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
-        let table = table.map_err(|error| {
-            let refusal = AuthZError::from(error);
-            register_table::record_refused_load(
-                &request_metadata,
-                &dispatcher,
-                warehouse_id,
-                &table_ident,
-                refusal,
-            )
-        })?;
-        register_table::registered_table_result(
-            register_table::RegisteredTable::builder()
-                .authorizer(&authorizer)
+        created_table_result(
+            CreatedTable::builder()
+                .route(CreatingRoute::RegisterTable)
+                .state(&state.v1_state)
                 .request_metadata(&request_metadata)
-                .dispatcher(&dispatcher)
-                .warehouse(&warehouse)
-                .table(&table)
+                .namespace(&namespace_scope)
+                .table(table_info)
                 .table_metadata(table_metadata)
-                .metadata_location(metadata_location_str)
-                .table_location(&table.tabular().location)
                 .data_access(data_access)
                 .storage_secret(storage_secret_ref)
                 .build(),
@@ -1255,7 +1220,7 @@ fn commit_tables_validate(request: &CommitTransactionRequest) -> Result<()> {
 /// This function will retry on concurrent update errors up to a maximum number of retries.
 async fn commit_tables_inner<C: CatalogStore, A: Authorizer, S: SecretStore>(
     warehouse: ArcResolvedWarehouse,
-    request: CommitTransactionRequest,
+    mut request: CommitTransactionRequest,
     event_ctx: APIEventCommitContext,
     state: ApiContext<State<A, C, S>>,
     idempotency: Option<&IdempotencyInfo>,
@@ -1278,6 +1243,12 @@ async fn commit_tables_inner<C: CatalogStore, A: Authorizer, S: SecretStore>(
 
         match result {
             Ok(CommitOutcome::Written(commits)) => {
+                // `commits` has the order of the request.
+                for (change, commit) in request.table_changes.iter_mut().zip(commits.iter()) {
+                    let table_id = commit.table_info.table_id();
+                    warn_of_moved_times(&change.updates, &commit.updates, warehouse_id, table_id);
+                    change.updates.clone_from(&commit.updates);
+                }
                 state
                     .v1_state
                     .events
@@ -1626,6 +1597,8 @@ fn apply_table_change(
     now_ms: i64,
 ) -> Result<AppliedTableChange> {
     ensure_format_version_upgrades_allowed(&change.updates, &warehouse.allowed_format_versions)?;
+    let updates = store_parent_minus_one_as_none(change.updates.clone(), &previous.table_metadata)?;
+    let updates = place_snapshot_times(updates, &previous.table_metadata, now_ms);
     let TableMetadataBuildResult {
         metadata: new_metadata,
         changes,
@@ -1634,7 +1607,7 @@ fn apply_table_change(
         previous.table_metadata.clone(),
         previous.metadata_location.as_ref(),
         &change.requirements,
-        change.updates.clone(),
+        updates.clone(),
         now_ms,
     )?;
 
@@ -1677,7 +1650,7 @@ fn apply_table_change(
             table_info,
             new_compression_codec,
             previous_metadata_location: previous.metadata_location,
-            updates: Arc::new(change.updates.clone()),
+            updates: Arc::new(updates),
             previous_metadata: Arc::new(previous.table_metadata),
             number_expired_metadata_log_entries,
             number_added_metadata_log_entries,
@@ -1842,6 +1815,7 @@ pub struct CommitContext {
     pub new_metadata_location: Location,
     pub previous_metadata: TableMetadataRef,
     pub previous_metadata_location: Option<Location>,
+    /// The updates as applied: the client's, with the stored time in each `add-snapshot`.
     pub updates: Arc<Vec<TableUpdate>>,
     pub new_compression_codec: CompressionCodec,
     pub number_expired_metadata_log_entries: usize,

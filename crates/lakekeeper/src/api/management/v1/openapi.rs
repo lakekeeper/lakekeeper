@@ -74,6 +74,7 @@ use crate::{
         super::delete_view_tag,
         super::delete_warehouse,
         super::delete_warehouse_tag,
+        super::schedule_table_health_evaluations,
         super::get_endpoint_statistics,
         super::get_namespace_actions,
         super::get_namespace_metadata,
@@ -207,6 +208,8 @@ use crate::{
         crate::api::management::v1::role_membership::RoleMemberType,
         // Referenced only through the `?orderBy=` query parameter of the table health ranking.
         crate::api::management::v1::table_health::TableHealthOrderBy,
+        // Published as one schema per kind, see `remove_table_health_finding_union`.
+        crate::service::table_health::FindingDetails,
         // No route uses `StorageConnection`. Extensions refer to it in their own
         // documents, so it is published here.
         crate::service::storage::StorageConnection,
@@ -278,8 +281,19 @@ pub fn api_doc<A: Authorizer>(
     expand_unions_composing_unions(&mut doc);
     name_anonymous_one_of_variants(&mut doc);
     hoist_and_discriminate_one_of_variants(&mut doc);
+    remove_table_health_finding_union(&mut doc);
 
     doc
+}
+
+/// Remove the union of the table health finding kinds, and keep the schema of each kind.
+///
+/// Runs after [`hoist_and_discriminate_one_of_variants`], which creates the schema of each kind.
+/// Later versions add kinds, and generated clients fail on a union member they do not know.
+fn remove_table_health_finding_union(doc: &mut utoipa::openapi::OpenApi) {
+    if let Some(components) = doc.components.as_mut() {
+        components.schemas.remove("TableHealthFindingDetails");
+    }
 }
 
 /// Flatten unions whose members compose *another* union into a single level.
@@ -2389,6 +2403,39 @@ pub mod spec_integrity {
                 ])
             );
             assert_eq!(warnings, Vec::<String>::new());
+        }
+
+        /// Each kind of a table health finding has its own schema, and no union lists them.
+        #[test]
+        fn table_health_finding_kinds_are_separate_schemas() {
+            let spec = management_spec::<AllowAllAuthorizer>();
+            let kinds = schemas(&spec)
+                .iter()
+                .filter_map(|(name, schema)| {
+                    let kind = name.strip_prefix("TableHealthFindingDetails")?;
+                    Some((kind, schema["properties"]["kind"]["enum"].clone()))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kinds,
+                [
+                    ("EqualityDeletes", "equality-deletes"),
+                    ("FilesToCompact", "files-to-compact"),
+                    ("FilesToRepartition", "files-to-repartition"),
+                    (
+                        "InconsistentSnapshotSummary",
+                        "inconsistent-snapshot-summary"
+                    ),
+                    ("ManifestFragmentation", "manifest-fragmentation"),
+                    ("ManifestLengthMismatch", "manifest-length-mismatch"),
+                    ("SnapshotsPastRetention", "snapshots-past-retention"),
+                    (
+                        "TablePropertiesNotUnderstood",
+                        "table-properties-not-understood"
+                    ),
+                ]
+                .map(|(name, kind)| (name, serde_json::json!([kind])))
+            );
         }
 
         /// The unions the passes flatten or rename still describe the wire

@@ -1650,6 +1650,7 @@
         "list_projects",
         "list_tasks",
         "revoke_subtree_grants",
+        "schedule_table_health_evaluations",
         "schedule_task",
         "search_tabulars",
         "search_users"
@@ -1659,7 +1660,8 @@
       "x-audit-descriptions": {
         "apply_grants": "Apply a set of grants and revocations to one resource.",
         "bootstrap": "Bootstrap the server: the caller becomes its first administrator.",
-        "revoke_subtree_grants": "Revoke the grants in a range beneath one resource."
+        "revoke_subtree_grants": "Revoke the grants in a range beneath one resource.",
+        "schedule_table_health_evaluations": "Schedule an evaluation of the health of every table of a warehouse where table health is on."
       }
     },
     "OperationRecord": {

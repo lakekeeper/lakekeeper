@@ -339,6 +339,7 @@ generate_endpoints! {
         UndropTabulars(POST, "/management/v1/warehouse/{warehouse_id}/deleted-tabulars/undrop"),
         ListTableHealth(GET, "/management/v1/warehouse/{warehouse_id}/table-health"),
         GetWarehouseHealthTotals(GET, "/management/v1/warehouse/{warehouse_id}/table-health/totals"),
+        ScheduleTableHealthEvaluations(POST, "/management/v1/warehouse/{warehouse_id}/table-health/schedule-evaluations"),
         GetTableHealth(GET, "/management/v1/warehouse/{warehouse_id}/table/{table_id}/health"),
         GetTableProtection(GET, "/management/v1/warehouse/{warehouse_id}/table/{table_id}/protection"),
         SetTableProtection(POST, "/management/v1/warehouse/{warehouse_id}/table/{table_id}/protection"),
@@ -1135,6 +1136,7 @@ mod test {
         "management-v1-get-table-health",
         "management-v1-update-storage-settings",
         "management-v1-get-namespace-metadata",
+        "management-v1-schedule-table-health-evaluations",
     ];
 
     #[test]

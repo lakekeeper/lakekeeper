@@ -26,6 +26,10 @@ use crate::{
 pub struct CommitViewEvent {
     pub view: Arc<ViewInfo>,
     pub warehouse: ArcResolvedWarehouse,
+    /// The request the commit applied: the client's, with the time Lakekeeper placed in each
+    /// `add-view-version`, and with a `remove-properties` update appended for the owner
+    /// properties Lakekeeper removes when the query of the view changes. A version the view
+    /// already has keeps its stored time in the new metadata.
     pub request: Arc<CommitViewRequest>,
     pub view_commit: Arc<ViewEventTransition>,
     pub data_access: DataAccessMode,

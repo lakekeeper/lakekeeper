@@ -453,7 +453,14 @@ pub(crate) async fn commit_rename_with_reparent<C: CatalogStore, A: Authorizer>(
     Ok(())
 }
 
-pub(super) fn determine_tabular_location(
+/// The location of a new tabular: `request_table_location` if the storage profile allows it.
+/// Without one, a location in the namespace's location, or in the default location of the
+/// namespace if it has none.
+///
+/// # Errors
+/// An error if the requested location is invalid or not allowed, or no default location can be
+/// built.
+pub fn determine_tabular_location(
     namespace_hierarchy: &NamespaceHierarchy,
     request_table_location: Option<String>,
     table_id: TabularId,

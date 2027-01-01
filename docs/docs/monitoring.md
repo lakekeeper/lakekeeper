@@ -208,6 +208,15 @@ With the [Cedar authorizer](./authorization-cedar.md), Lakekeeper reloads polici
 !!! tip "Alerting on policy refreshes"
     Alert on `lakekeeper_cedar_policy_source_up == 0` to catch a broken policy file or ConfigMap, and on `time() - lakekeeper_cedar_policy_last_success_timestamp_seconds > 300` to catch a tier that has stopped refreshing. Fix a broken source before the next rollout: a pod that starts with an invalid source refuses to start.
 
+### Cedar Evaluation and Stale Policy Metrics { .lkp }
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| <code class="selectable">lakekeeper_<wbr>cedar_<wbr>policy_<wbr>evaluation_<wbr>errors_total</code> | Counter | `kind`, `effect` | How often a policy failed on a request. `kind` is `entity_does_not_exist`, `attribute_does_not_exist`, `type_error`, `integer_overflow`, `extension_function_failed`, `recursion_limit` or `other`. `effect` is `permit` or `forbid` |
+| <code class="selectable">lakekeeper_<wbr>cedar_<wbr>stale_<wbr>policies_total</code> | Counter | `effect` | Stored policies found stale. Each instance counts a policy once after it starts. The counter does not go down when you fix the policy. `effect` is `permit` or `forbid` |
+
+When `lakekeeper_cedar_policy_evaluation_errors_total` rises, a policy fails on some requests. The error log names the policy, and [How it Works](./authorization-cedar.md#how-it-works) says what happens to such a request. A stale policy is logged as a warning; [Policy and Entity Management](./authorization-cedar.md#policy-and-entity-management) says how to fix it. Each Lakekeeper instance logs a policy only once.
+
 ### Admission Gate Metrics
 
 [Admission gates](./admission.md) run once per authenticated request, before any handler. The enforce-endpoint gate ships with Lakekeeper Plus.

@@ -482,7 +482,10 @@ mod tests {
         config::{MatchedEngines, TrinoEngineConfig, TrustedEngine},
         service::{
             BasicTabularInfo as _, ResolvedWarehouse, TableIdentOrId, UserId,
-            authz::tests::{HidingAuthorizer, RecordedTabularCheck},
+            authz::{
+                DecisionConsistency,
+                tests::{HidingAuthorizer, RecordedTabularCheck},
+            },
             events::{
                 AuthorizationFailureReason, AuthorizationFailureSource as _, context::EntityType,
             },
@@ -638,6 +641,7 @@ mod tests {
                 action: (*action).to_string(),
                 user: owner.map(user),
                 is_delegated_execution: owner.is_some(),
+                consistency: DecisionConsistency::Eventual,
             })
             .collect()
     }
@@ -982,6 +986,7 @@ mod tests {
                 action: action.to_string(),
                 user: None,
                 is_delegated_execution: true,
+                consistency: DecisionConsistency::Eventual,
             })
             .to_vec();
         assert_eq!(

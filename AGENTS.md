@@ -67,6 +67,9 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 - All crate versions use `version.workspace = true`.
 - Minimize new dependencies — justify additions.
 - Describe current behavior in comments: no "rather than", "instead of", "no longer", "previously", and no plan or task labels. Version changelogs are exempt — stating the delta is their purpose.
+- Keep comments and docs short. Fix unclear text by rewriting or cutting it; make it longer only for a rule the reader acts on.
+- Say each fact in one place and point to it from the others.
+- API doc comments may name Lakekeeper's own actions, the values of the check API, but never an authorizer's actions or relations: the authorizer is pluggable, so the API reader cannot know them.
 
 ## Docs
 
@@ -74,6 +77,9 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 
 - Readers are operators, many not native English speakers. Write plain, full sentences with common words.
 - Lead with what the feature does for the operator, then explain the mechanism roughly.
+- Say what a change gives the operator. Don't describe a useful change as a problem, and don't warn about a case no operator can reach.
+- Write only what the reader can see or do: no implementation words ("permission checks", "in-memory") and no number nobody measured.
+- A release note or upgrade note compares with the last release, never with an unreleased state. Upgrade notes go into the release notes, not onto a docs page.
 - Leave protocol detail (headers, JSON shapes, endpoint paths, error-type lists, formulas) to the API reference, unless the reader must act on it.
 - For a standard feature, link the upstream spec. Don't map which endpoint implements which part of it.
 - Never refer to something the reader can't know ("the endpoint current clients use", "the earlier meaning"). Name it or drop it.
@@ -126,7 +132,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 - Do not modify generated or vendored files.
 - Release versioning is managed by release-please (`release-please/`).
 - Write a clear PR description of the user-visible change; optionally add a `## Release notes` section. The docs-site Release Notes page (`site/docs/about/release-notes.md`) is summarised from PR descriptions at release; `CHANGELOG.md` (release-please) stays headlines-only. See `.github/RELEASING.md`.
-- Mark a change as breaking (`!` in the PR title and in its `BEGIN_COMMIT_OVERRIDE` lines, an entry under `## Breaking changes`) when, and only when, some users or operators must act to keep what they already use working as before. Examples: the REST APIs, the CLI, configuration, defaults, metrics, images, authorization decisions, the relations a custom OpenFGA model must define, or the audit log (a `major` fragment). Never mark a change breaking when only code that builds on the crates must adapt, for example to a Rust API change or to the actions a handler checks; list it under `## Downstream follow-up`.
+- Mark a change as breaking (`!` in the PR title and in its `BEGIN_COMMIT_OVERRIDE` lines, an entry under `## Breaking changes`) when, and only when, some users or operators must act to keep what they already use working as before. Examples: the REST APIs, the CLI, configuration, defaults, metrics, images, authorization decisions, or the audit log (a `major` fragment). Never mark a change breaking when only code that builds on the crates must adapt, for example to a Rust API change or to the actions a handler checks; list it under `## Downstream follow-up`. A new relation that custom OpenFGA models must define is not breaking either; name it in the summary.
 - Never acquire a nested database connection. If a transaction is active, all subsequent queries must use that transaction — do not check out another connection from the read or write pool. Nested connections cause pool exhaustion and deadlocks.
 - To return updated state after a write, read it back **in the same transaction** — a follow-up query may hit a lagging read replica and miss the write.
 - Stay on the default isolation level — no `REPEATABLE READ`/`SERIALIZABLE`. Read co-dependent data in ONE statement; guard a read-then-write with a version compare-and-set that reports a mismatch as retryable. Raise the level only where one statement cannot read the data together, with a comment saying why.

@@ -25,6 +25,7 @@ use crate::{
     config::MatchedEngines,
     request_metadata::RequestMetadata,
     server::{
+        commit_times::{place_view_version_times, warn_of_moved_times},
         compression_codec::CompressionCodec,
         io::{cleanup_before_response, delete_on_failure, remove_all, write_file},
         maybe_get_secret, require_warehouse_id,
@@ -162,6 +163,12 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     };
     let (result, commit, committed_request) =
         commit_with_retries::<C, A, S>(&ctx, &state, idempotency_key.as_ref()).await?;
+    warn_of_moved_times(
+        &request.updates,
+        &committed_request.updates,
+        warehouse.warehouse_id,
+        view_id,
+    );
     event_ctx.emit_view_committed_async(Arc::new(commit), data_access, committed_request);
     Ok(result)
 }
@@ -265,8 +272,9 @@ struct OwnerPropertyRules<'a> {
     engines: &'a MatchedEngines,
 }
 
-// Core commit logic that may be retried. Also returns the request the commit applied, which
-// can carry a `remove-properties` update that Lakekeeper adds.
+// Core commit logic that may be retried. Also returns the request the commit applied: the
+// client's, with corrected version times, and with a `remove-properties` update if Lakekeeper
+// adds one.
 #[allow(clippy::too_many_lines)]
 async fn try_commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     ctx: &CommitViewContext<'_>,
@@ -411,8 +419,8 @@ async fn try_commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
 /// The metadata a commit produces from the stored view, and the request it is built from.
 struct CommittedMetadata {
-    /// The client's request, with a `remove-properties` update appended if the owner property
-    /// rules remove owner properties.
+    /// The client's request, with the times of new view versions corrected, and with a
+    /// `remove-properties` update appended if the owner property rules remove owner properties.
     request: Arc<CommitViewRequest>,
     metadata: ViewMetadata,
 }
@@ -439,16 +447,20 @@ fn build_committed_metadata(
     Ok(committed)
 }
 
-/// Builds the metadata a commit produces from `previous_metadata` and applies the owner property
-/// rules of [`owner_property::check_version_change`]; `on_refusal` reports a refusal. If the
-/// rules remove owner properties, the metadata is built again from `previous_metadata`, with the
-/// removal appended to the request.
+/// Corrects the times of the new view versions in `request`, builds the metadata it produces from
+/// `previous_metadata` and applies the owner property rules of
+/// [`owner_property::check_version_change`]; `on_refusal` reports a refusal. If the rules remove
+/// owner properties, the metadata is built again from `previous_metadata`, with the removal
+/// appended to the request.
 fn apply_owner_property_rules(
     request: &Arc<CommitViewRequest>,
     previous_metadata: &ViewMetadata,
     rules: OwnerPropertyRules<'_>,
     on_refusal: impl FnOnce(owner_property::ProtectedViewVersionChange) -> ErrorModel,
 ) -> Result<CommittedMetadata> {
+    let mut request = CommitViewRequest::clone(request);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    request.updates = place_view_version_times(request.updates, previous_metadata, now_ms);
     let metadata = build_new_metadata(&request.updates, previous_metadata.clone())?;
     let stale_owner_properties = owner_property::check_version_change(
         previous_metadata,
@@ -460,12 +472,11 @@ fn apply_owner_property_rules(
     .map_err(on_refusal)?;
     if stale_owner_properties.is_empty() {
         return Ok(CommittedMetadata {
-            request: request.clone(),
+            request: Arc::new(request),
             metadata,
         });
     }
 
-    let mut request = CommitViewRequest::clone(request);
     request.updates.push(ViewUpdate::RemoveProperties {
         removals: stale_owner_properties,
     });
@@ -719,6 +730,80 @@ mod tests {
     use lakekeeper_io::Location;
 
     use super::{build_new_metadata, is_move};
+    use crate::server::commit_times::place_view_version_times;
+
+    fn version(sql: &str, timestamp_ms: i64) -> ViewVersion {
+        ViewVersion::builder()
+            .with_schema_id(0)
+            .with_timestamp_ms(timestamp_ms)
+            .with_default_namespace(NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap())
+            .with_representations(
+                ViewRepresentations::builder()
+                    .add_representation(ViewRepresentation::Sql(SqlViewRepresentation {
+                        sql: sql.to_string(),
+                        dialect: "ansi".to_string(),
+                    }))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+    }
+
+    /// `base` after a commit at `now` that makes a new version dated `client` current.
+    fn with_new_version(base: ViewMetadata, sql: &str, client: i64, now: i64) -> ViewMetadata {
+        let updates = vec![
+            ViewUpdate::AddViewVersion {
+                view_version: version(sql, client),
+            },
+            ViewUpdate::SetCurrentViewVersion {
+                view_version_id: -1,
+            },
+        ];
+        let updates = place_view_version_times(updates, &base, now);
+        build_new_metadata(&updates, base).unwrap()
+    }
+
+    #[test]
+    fn a_version_ahead_of_the_server_clock_gets_the_server_time() {
+        let history_end = 1_000_000;
+        let now = history_end + 10_000;
+        let base = with_new_version(
+            view_metadata("s3://bucket/view"),
+            "select 2",
+            history_end,
+            history_end,
+        );
+        let metadata = with_new_version(base, "select 3", now + 30 * 60_000, now);
+        assert_eq!(metadata.current_version().timestamp_ms(), now);
+        assert_eq!(metadata.history().last().unwrap().timestamp_ms(), now);
+    }
+
+    /// New versions come after the latest entry of the version log, which need not be its last
+    /// entry: here version 2 became current again after version 3, logged at its first time.
+    #[test]
+    fn a_version_comes_after_the_latest_entry_of_the_version_log() {
+        let t1 = 1_000_000;
+        let t2 = t1 + 10 * 60_000;
+        let now = t2 + 10 * 60_000;
+        let base = with_new_version(view_metadata("s3://bucket/view"), "select 2", t1, t1);
+        let base = with_new_version(base, "select 3", t2, t2);
+        let mut json = serde_json::to_value(&base).unwrap();
+        json["version-log"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"version-id": 2, "timestamp-ms": t1}));
+        json["current-version-id"] = serde_json::json!(2);
+        let base: ViewMetadata = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            base.history()
+                .iter()
+                .map(|entry| (entry.version_id(), entry.timestamp_ms()))
+                .collect::<Vec<_>>(),
+            [(1, 0), (2, t1), (3, t2), (2, t1)]
+        );
+        let metadata = with_new_version(base, "select 4", t1 + 60_000, now);
+        assert_eq!(metadata.current_version().timestamp_ms(), t2 + 1);
+    }
 
     fn view_metadata(location: &str) -> ViewMetadata {
         let schema = Schema::builder()

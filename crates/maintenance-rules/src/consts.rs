@@ -1,4 +1,4 @@
-//! Maintenance limits that table health findings and Plus maintenance share.
+//! Limits of table health findings and Plus maintenance.
 
 /// Default target output file size: 512 `MiB`.
 pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 512 * 1024 * 1024;

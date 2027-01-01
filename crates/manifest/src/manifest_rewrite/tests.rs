@@ -245,7 +245,9 @@ async fn rewrites_the_paths_and_sizes_in_the_manifest_lists_of_every_format_vers
             let rewritten = rewrite_manifest_list::<ParseError>(&bytes, LIST_PATH, |entry| {
                 seen.push((entry.manifest_path().to_string(), entry.manifest_length()));
                 move_path(entry.manifest_path_mut());
-                entry.set_manifest_length(entry.manifest_length().unwrap() + 100)
+                entry.set_manifest_length(
+                    u64::try_from(entry.manifest_length().unwrap()).unwrap() + 100,
+                )
             })
             .unwrap();
 
@@ -293,7 +295,9 @@ async fn rewrites_the_paths_and_sizes_in_every_kind_of_manifest() {
                     if let Some(referenced) = entry.referenced_data_file_mut()? {
                         move_path(referenced);
                     }
-                    entry.set_file_size_in_bytes(entry.file_size_in_bytes().unwrap() + 1)
+                    entry.set_file_size_in_bytes(
+                        u64::try_from(entry.file_size_in_bytes().unwrap()).unwrap() + 1,
+                    )
                 })
                 .unwrap();
 
@@ -743,16 +747,22 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
         )
     );
 
-    let list = avro_file(
-        r#"{"type": "record", "name": "manifest_file", "fields": [
-            {"name": "manifest_path", "type": "string", "field-id": 500},
-            {"name": "manifest_length", "type": "int", "field-id": 501}
-        ]}"#,
-        &[&[
-            ("manifest_path", "s3://b/m0.avro".into()),
-            ("manifest_length", Value::Int(7)),
-        ]],
-    );
+    let list_with_length = |length_type: &str, length: Value| {
+        let schema = format!(
+            r#"{{"type": "record", "name": "manifest_file", "fields": [
+                {{"name": "manifest_path", "type": "string", "field-id": 500}},
+                {{"name": "manifest_length", "type": "{length_type}", "field-id": 501}}
+            ]}}"#
+        );
+        avro_file(
+            &schema,
+            &[&[
+                ("manifest_path", "s3://b/m0.avro".into()),
+                ("manifest_length", length),
+            ]],
+        )
+    };
+    let list = list_with_length("int", Value::Int(7));
     let too_large =
         rewrite_manifest_list(&list, LIST_PATH, |entry| entry.set_manifest_length(1 << 31));
     assert_eq!(
@@ -765,7 +775,7 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
     );
     let resized = rewrite_manifest_list::<ParseError>(&list, LIST_PATH, |entry| {
         assert_eq!(entry.manifest_length(), Some(7));
-        entry.set_manifest_length(i32::MAX.into())
+        entry.set_manifest_length(i32::MAX.unsigned_abs().into())
     })
     .unwrap();
     assert_eq!(
@@ -774,6 +784,20 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
             ("manifest_path", "s3://b/m0.avro".into()),
             ("manifest_length", Value::Int(i32::MAX)),
         ])]
+    );
+
+    let too_large = rewrite_manifest_list(
+        &list_with_length("long", Value::Long(7)),
+        LIST_PATH,
+        |entry| entry.set_manifest_length(1 << 63),
+    );
+    assert_eq!(
+        parts(&too_large.unwrap_err()),
+        error(
+            "Manifest List",
+            "field `manifest_length` is a long, which cannot hold 9223372036854775808",
+            LIST_PATH
+        )
     );
 
     let size_field = r#"{"name": "file_size_in_bytes", "type": "int", "field-id": 104}"#;

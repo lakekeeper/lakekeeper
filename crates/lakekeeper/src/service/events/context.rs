@@ -754,6 +754,8 @@ pub enum ManagementAction {
     RevokeSubtreeGrants,
     /// Bootstrap the server: the caller becomes its first administrator.
     Bootstrap,
+    /// Schedule an evaluation of the health of every table of a warehouse where table health is on.
+    ScheduleTableHealthEvaluations,
 }
 
 /// The actions the authentication layer checks.
@@ -808,6 +810,18 @@ impl APIEventActions for WarehouseActionSearchTabulars {
         vec![
             ActionDescriptor::builder()
                 .action_name(ManagementAction::SearchTabulars.as_wire())
+                .build(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WarehouseActionScheduleTableHealthEvaluations {}
+impl APIEventActions for WarehouseActionScheduleTableHealthEvaluations {
+    fn event_actions(&self) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::builder()
+                .action_name(ManagementAction::ScheduleTableHealthEvaluations.as_wire())
                 .build(),
         ]
     }
@@ -1667,6 +1681,6 @@ pub(crate) fn synthesise_authorizations(
 /// The per-entry `allowed` value when synthesising a default `authorizations[]` list for a
 /// failed event: `false` for a definitive denial, and `None` where the system never reached a
 /// verdict, so a backend failure is not recorded as an explicit deny.
-fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
+pub(crate) fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
     reason.is_definitive().then_some(false)
 }

@@ -1,5 +1,5 @@
-//! A response without vended credentials writes no vend record, and so does a request that
-//! vends but fails before its response goes out.
+//! A response without vended credentials writes no vend record, and neither does a request that
+//! fails.
 
 mod s3_compat_integration_tests {
     use std::{
@@ -111,6 +111,55 @@ mod s3_compat_integration_tests {
         fixture.vend_records_exactly(0).await;
     }
 
+    /// A caller who may create a table but not read its data gets no credentials for it.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_create_by_a_caller_without_storage_permissions_writes_no_record(pool: PgPool) {
+        let authorizer = HidingAuthorizer::new();
+        let fixture = Fixture::new(pool, authorizer.clone()).await;
+        authorizer.block_action(&format!("table:{:?}", CatalogTableAction::ReadData));
+        authorizer.block_action(&format!("table:{:?}", CatalogTableAction::WriteData));
+
+        let created = CatalogServer::create_table(
+            fixture.namespace(),
+            create_table_request(Some("orders".to_string()), Some(false)),
+            vended_credentials(),
+            fixture.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("create table");
+        assert_eq!(created.storage_credentials, None);
+
+        fixture.vend_records_exactly(0).await;
+    }
+
+    /// The decision on the created table sees the table's properties: a caller whom a property
+    /// of the new table denies every table action gets no credentials, and the create succeeds.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_create_whose_table_properties_deny_the_caller_writes_no_record(pool: PgPool) {
+        let authorizer = HidingAuthorizer::new();
+        let fixture = Fixture::new(pool, authorizer.clone()).await;
+        authorizer.deny_when_table_property("test.restricted");
+        let mut request = create_table_request(Some("orders".to_string()), Some(false));
+        request.properties = Some(HashMap::from([(
+            "test.restricted".to_string(),
+            "yes".to_string(),
+        )]));
+
+        let created = CatalogServer::create_table(
+            fixture.namespace(),
+            request,
+            vended_credentials(),
+            fixture.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("create table");
+        assert_eq!(created.storage_credentials, None);
+
+        fixture.vend_records_exactly(0).await;
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn remote_signing_only_writes_no_record(pool: PgPool) {
         let fixture = Fixture::new(pool, AllowAllAuthorizer::default()).await;
@@ -204,8 +253,8 @@ mod s3_compat_integration_tests {
         fixture.vend_records_exactly(0).await;
     }
 
-    /// The authorizer refuses the new table after its credentials are vended, so the create
-    /// fails and the credentials never go out.
+    /// The authorizer's create hook rejects the new table during the commit, so the create fails
+    /// and hands out nothing.
     #[lakekeeper_storage_postgres::db_test]
     async fn a_create_the_authorizer_refuses_writes_no_record(pool: PgPool) {
         let authorizer = HidingAuthorizer::new().with_create_table_rejection("TableRefused");
@@ -228,9 +277,9 @@ mod s3_compat_integration_tests {
         fixture.vend_records_exactly(0).await;
     }
 
-    /// Postgres commits the new table, but its reply never reaches the server. The commit is
-    /// the last step before the credentials go out, so the client gets the
-    /// commit-state-unknown error and no credentials.
+    /// Postgres commits the new table, but its reply never reaches the server. Credentials are
+    /// vended only after the commit, so the client gets the commit-state-unknown error and no
+    /// credentials.
     #[lakekeeper_storage_postgres::db_test]
     async fn a_create_whose_commit_reply_is_lost_writes_no_record(pool: PgPool) {
         let (proxied_pool, reply_rx) = proxied_pool(&pool, Fault::DropCommitReply).await;

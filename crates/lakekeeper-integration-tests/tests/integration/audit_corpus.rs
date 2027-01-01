@@ -79,6 +79,7 @@ use lakekeeper::{
             namespace::NamespaceManagementService as _,
             role::Service as _,
             server::{BootstrapRequest, Service as _},
+            table_health::TableHealthService as _,
             warehouse::{
                 Service as _, UpdateWarehouseCredentialRequest, UpdateWarehouseStorageRequest,
             },
@@ -114,7 +115,7 @@ use sqlx::PgPool;
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 43;
+const EXPECTED_RECORDS: usize = 44;
 
 #[lakekeeper_storage_postgres::db_test]
 async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: PgPool) {
@@ -617,6 +618,15 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
         BootstrapRequest::builder().accept_terms_of_use().build(),
     )
     .await;
+
+    // Scheduling an evaluation of every table of the warehouse records `schedule_table_health_evaluations`.
+    lakekeeper::api::management::v1::ApiServer::schedule_table_health_evaluations(
+        warehouse_response.warehouse_id,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .expect("starting an evaluation of the warehouse");
 
     // Finally a lookup of something absent, so a genuine denial is in the corpus too.
     let _ = CatalogServer::namespace_exists(

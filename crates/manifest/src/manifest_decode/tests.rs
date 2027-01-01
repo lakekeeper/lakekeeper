@@ -1657,6 +1657,17 @@ pub(crate) fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
     Ok(rows)
 }
 
+/// `partition` with its `int` values as `long`.
+fn widened(partition: &Struct) -> Struct {
+    partition
+        .iter()
+        .map(|value| match value {
+            Some(Literal::Primitive(PrimitiveLiteral::Int(v))) => Some(Literal::long(*v)),
+            value => value.cloned(),
+        })
+        .collect()
+}
+
 /// The sizes of a manifest's entries as iceberg-rust parses it whole.
 fn parsed_stats(bytes: &[u8]) -> Vec<(bool, StatsRow)> {
     let (_metadata, entries) = Manifest::try_from_avro_bytes(bytes, None).unwrap();
@@ -1675,7 +1686,7 @@ fn parsed_stats(bytes: &[u8]) -> Vec<(bool, StatsRow)> {
                     data_file.referenced_data_file(),
                     data_file.content_offset(),
                     data_file.content_size_in_bytes(),
-                    Some(data_file.partition().clone()),
+                    Some(widened(data_file.partition())),
                 ),
             )
         })
@@ -1898,6 +1909,19 @@ fn reads_sizes_written_as_int_and_found_by_field_id() {
 }
 
 #[test]
+fn a_partition_value_is_the_same_after_its_column_was_promoted() {
+    assert_eq!(partition_field(Value::Int(-7)), Ok(Some(Literal::long(-7))));
+    assert_eq!(
+        partition_field(Value::Int(-7)),
+        partition_field(Value::Long(-7))
+    );
+    assert_eq!(
+        partition_field(Value::Float(0.1)),
+        partition_field(Value::Double(f64::from(0.1_f32)))
+    );
+}
+
+#[test]
 fn reads_a_null_partition_field_and_no_partition_from_a_value_no_transform_produces() {
     let schema = entry_schema(
         "",
@@ -1945,7 +1969,10 @@ fn reads_a_null_partition_field_and_no_partition_from_a_value_no_transform_produ
 
     assert_eq!(
         partitions,
-        [Some(Struct::from_iter([None, Some(Literal::int(3))])), None]
+        [
+            Some(Struct::from_iter([None, Some(Literal::long(3))])),
+            None
+        ]
     );
 }
 
@@ -1979,5 +2006,79 @@ fn an_unknown_status_is_no_status_and_keeps_the_file_alive() {
             (false, Some(ManifestStatus::Deleted)),
             (true, None),
         ]
+    );
+}
+
+/// The entries of [`manifest`]. Format version 1 has no sequence numbers.
+#[tokio::test]
+async fn reads_the_sequence_numbers_of_every_format_version() {
+    let file_io = FileIO::new_with_memory();
+    for (version, expected) in [
+        (FormatVersion::V1, [None, None, None]),
+        (FormatVersion::V2, [Some(5), Some(4), Some(3)]),
+        (FormatVersion::V3, [Some(5), Some(4), Some(3)]),
+    ] {
+        let bytes = manifest(
+            &file_io,
+            version,
+            DataContentType::Data,
+            Partitioning::Unpartitioned,
+            3,
+        )
+        .await;
+
+        let mut read = Vec::new();
+        visit_manifest_stats(&bytes, MANIFEST_PATH, |entry| {
+            read.push(entry.written_sequence_number);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(read, expected, "{version}");
+    }
+}
+
+#[test]
+fn only_an_added_entry_or_one_of_format_version_1_inherits_the_sequence_number() {
+    let sequence_number = |status, written, of_manifest| {
+        ManifestEntryStats {
+            alive: true,
+            status: Some(status),
+            written_sequence_number: written,
+            content: DataContentType::Data,
+            file_path: "f",
+            file_size_in_bytes: None,
+            record_count: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+            partition: None,
+        }
+        .data_sequence_number(of_manifest)
+    };
+
+    assert_eq!(
+        sequence_number(ManifestStatus::Added, None, Some(5)),
+        Some(5)
+    );
+    assert_eq!(
+        sequence_number(ManifestStatus::Added, Some(3), Some(5)),
+        Some(3)
+    );
+    assert_eq!(
+        sequence_number(ManifestStatus::Existing, Some(3), Some(5)),
+        Some(3)
+    );
+    assert_eq!(
+        sequence_number(ManifestStatus::Existing, None, Some(5)),
+        None
+    );
+    assert_eq!(
+        sequence_number(ManifestStatus::Existing, None, Some(0)),
+        Some(0)
+    );
+    assert_eq!(
+        sequence_number(ManifestStatus::Existing, None, None),
+        Some(0)
     );
 }

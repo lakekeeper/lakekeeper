@@ -1,4 +1,5 @@
 pub(crate) mod commit_tables;
+pub(crate) mod commit_times;
 pub(crate) mod compression_codec;
 mod config;
 pub mod generic_tables;
@@ -22,6 +23,7 @@ use iceberg::spec::{TableMetadata, ViewMetadata};
 use iceberg_ext::catalog::rest::IcebergErrorResponse;
 use itertools::{FoldWhile, Itertools};
 pub use namespace::{MAX_NAMESPACE_DEPTH, NAMESPACE_ID_PROPERTY, UNSUPPORTED_NAMESPACE_PROPERTIES};
+pub use tabular::determine_tabular_location;
 
 use crate::{
     CONFIG, WarehouseId,

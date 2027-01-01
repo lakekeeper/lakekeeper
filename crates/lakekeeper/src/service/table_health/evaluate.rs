@@ -24,74 +24,73 @@ use lakekeeper_manifest::{
 };
 
 use super::{
-    Finding, MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
+    Evaluation, EvaluationOutcome, FailureReason, Finding, Sizes,
+    finding_details::ManifestWithWrongLength,
     findings::{
-        EqualityDeleteFiles, FileSizes, FilesToCompact, FilesToRepartition, LengthMismatch,
-        ScannedTotals, equality_deletes, files_to_compact, files_to_repartition,
-        inconsistent_snapshot_summary, manifest_fragmentation, manifest_length_mismatch,
-        snapshots_past_retention, table_properties_not_understood,
+        CountedTotals, EqualityDeleteFiles, FileSizes, FilesToCompact, FilesToRepartition,
+        equality_deletes, files_to_compact, files_to_repartition, inconsistent_snapshot_summary,
+        manifest_fragmentation, manifest_length_mismatch, snapshots_past_retention,
+        table_properties_not_understood,
     },
 };
 use crate::server::commit_tables::check_file_below_table_location;
 
-/// Error that ends a measurement without an outcome.
+/// Error that ends an evaluation without an outcome.
 #[derive(Debug, thiserror::Error)]
-pub enum MeasureError {
+pub enum EvaluationAborted {
     /// The progress tracker was cancelled.
-    #[error("The measurement was cancelled")]
+    #[error("The evaluation was cancelled")]
     Cancelled,
     /// Reading a file failed after the reader's retries. A later attempt may succeed.
     #[error("Failed to read table metadata: {0}")]
     Read(ReadError),
 }
 
-/// Measure the current snapshot of a table from its metadata.
+/// Evaluate the current snapshot of a table from its metadata.
 ///
 /// Reads the size of `metadata_location`, the current snapshot's manifest list and its manifests
 /// through `reader`. Never lists storage. An encrypted table, an alive file without a size, a
 /// file that can't be parsed and a file that doesn't exist end as
-/// [`MeasureOutcome::NotMeasurable`]. The findings judge the table by its properties, then by
+/// [`EvaluationOutcome::Failed`]. The findings judge the table by its properties, then by
 /// `targets`. Snapshot retention is checked at `now_ms`.
 ///
 /// # Errors
-/// [`MeasureError::Cancelled`] once `tracker` is cancelled; [`MeasureError::Read`] for storage
-/// errors that remain after the reader's retries.
-pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
+/// [`EvaluationAborted::Cancelled`] once `tracker` is cancelled; [`EvaluationAborted::Read`] for
+/// storage errors that remain after the reader's retries.
+pub async fn evaluate<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
     targets: &TableHealthTargets,
     now_ms: i64,
-) -> Result<MeasureOutcome, MeasureError> {
+) -> Result<EvaluationOutcome, EvaluationAborted> {
     if is_encrypted(metadata) {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::Encrypted,
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::Encrypted));
     }
     let manifest_list = metadata.current_snapshot().map(|s| s.manifest_list());
     if let Some(outcome) = outside_table_location(metadata, manifest_list) {
         return Ok(outcome);
     }
-    match scan(metadata, metadata_location, reader, tracker, targets).await {
-        Ok(MeasureOutcome::Measured(mut measurement)) => {
-            measurement
+    match evaluate_snapshot(metadata, metadata_location, reader, tracker, targets).await {
+        Ok(EvaluationOutcome::Evaluated(mut evaluation)) => {
+            evaluation
                 .findings
                 .extend(table_properties_not_understood(metadata.properties()));
-            measurement
+            evaluation
                 .findings
                 .extend(snapshots_past_retention(metadata, targets, now_ms));
-            Ok(MeasureOutcome::Measured(measurement))
+            Ok(EvaluationOutcome::Evaluated(evaluation))
         }
         Ok(outcome) => Ok(outcome),
-        Err(ManifestReaderError::Cancelled(_)) => Err(MeasureError::Cancelled),
+        Err(ManifestReaderError::Cancelled(_)) => Err(EvaluationAborted::Cancelled),
         Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => {
             // The outcome holds only the path: the error can quote the file's content.
             tracing::warn!("Table health can't read a metadata file: {e}");
             let path = e.path;
-            Ok(MeasureOutcome::NotMeasurable(match e.kind {
-                ParseErrorKind::Invalid => NotMeasurableReason::MetadataUnreadable { path },
-                ParseErrorKind::TooLarge => NotMeasurableReason::MetadataTooLarge { path },
+            Ok(EvaluationOutcome::Failed(match e.kind {
+                ParseErrorKind::Invalid => FailureReason::MetadataUnreadable { path },
+                ParseErrorKind::TooLarge => FailureReason::MetadataTooLarge { path },
             }))
         }
         // The reader names the file it read as the error's location.
@@ -99,15 +98,13 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
             if e.kind() == ErrorKind::NotFound =>
         {
             match e.location() {
-                Some(path) => Ok(MeasureOutcome::NotMeasurable(
-                    NotMeasurableReason::MetadataMissing {
-                        path: path.to_string(),
-                    },
-                )),
-                None => Err(MeasureError::Read(e.into())),
+                Some(path) => Ok(EvaluationOutcome::Failed(FailureReason::MetadataMissing {
+                    path: path.to_string(),
+                })),
+                None => Err(EvaluationAborted::Read(e.into())),
             }
         }
-        Err(ManifestReaderError::ReadFailed(e)) => Err(MeasureError::Read(e)),
+        Err(ManifestReaderError::ReadFailed(e)) => Err(EvaluationAborted::Read(e)),
     }
 }
 
@@ -121,26 +118,24 @@ fn is_encrypted(metadata: &TableMetadata) -> bool {
         || metadata.encryption_keys_iter().len() > 0
 }
 
-async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
+async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
     targets: &TableHealthTargets,
-) -> Result<MeasureOutcome, ManifestReaderError> {
+) -> Result<EvaluationOutcome, ManifestReaderError> {
     let Some(metadata_file_bytes) =
         file_size(reader.table_operations(), metadata_location, tracker).await?
     else {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::MissingFileSize {
-                path: metadata_location.to_string(),
-            },
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+            path: metadata_location.to_string(),
+        }));
     };
     let metadata_file_bytes = to_i64(metadata_file_bytes);
 
     let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(MeasureOutcome::Measured(Measurement {
+        return Ok(EvaluationOutcome::Evaluated(Evaluation {
             sizes: Sizes {
                 live_metadata_bytes: metadata_file_bytes,
                 ..Sizes::default()
@@ -153,11 +148,12 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     let snapshot_id = snapshot.snapshot_id();
 
     let list = read_manifest_list(snapshot, reader, tracker).await?;
-    let (manifests, mut rewritable, groupings) = manifest_refs(list.value, metadata);
+    let has_delete_manifests = has_delete_manifests(&list.value);
+    let (manifests, mut rewritable, listed_by_path) = manifest_refs(list.value, metadata);
     if let Some(outcome) = outside_table_location(metadata, manifests.iter().map(|m| &*m.path)) {
         return Ok(outcome);
     }
-    let groupings = std::sync::Arc::new(groupings);
+    let listed_by_path = std::sync::Arc::new(listed_by_path);
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
     let target_manifest_bytes =
         table_target_size_bytes(metadata.properties()).unwrap_or(targets.manifest_size_bytes);
@@ -173,12 +169,15 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     let mut reads = std::pin::pin!(reader.visit_manifests(
         manifests,
         tracker.clone(),
-        move |bytes, manifest| manifest_totals(bytes, manifest, &groupings, file_sizes),
+        move |bytes, manifest| {
+            let listed = listed_by_path.get(&manifest.path).copied();
+            manifest_totals(bytes, manifest, listed, file_sizes, has_delete_manifests)
+        },
     ));
     while let Some(read) = reads.next().await {
         let (manifest, read) = read?;
         manifest_bytes = manifest_bytes.saturating_add(read.actual_length);
-        length_mismatches.extend(LengthMismatch::of(
+        length_mismatches.extend(ManifestWithWrongLength::of(
             &manifest.path,
             manifest.length,
             read.actual_length,
@@ -195,16 +194,16 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     }
 
     if let Some(path) = missing_file_size {
-        return Ok(MeasureOutcome::NotMeasurable(
-            NotMeasurableReason::MissingFileSize { path },
-        ));
+        return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+            path,
+        }));
     }
     let statistics_bytes = match statistics_bytes(metadata, snapshot_id) {
         Ok(bytes) => bytes,
         Err(path) => {
-            return Ok(MeasureOutcome::NotMeasurable(
-                NotMeasurableReason::MissingFileSize { path },
-            ));
+            return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
+                path,
+            }));
         }
     };
 
@@ -213,13 +212,13 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         .saturating_add(to_i64(manifest_bytes))
         .saturating_add(statistics_bytes);
 
-    Ok(MeasureOutcome::Measured(Measurement {
+    Ok(EvaluationOutcome::Evaluated(Evaluation {
         sizes: Sizes {
             live_data_bytes: totals.data_bytes,
             live_delete_bytes: totals.delete_bytes(),
             live_metadata_bytes,
         },
-        findings: scan_findings(
+        findings: snapshot_findings(
             metadata,
             &totals,
             length_mismatches,
@@ -258,30 +257,30 @@ async fn read_manifest_list<P: LakekeeperIoProvider + Clone + 'static>(
     Ok(list)
 }
 
-/// Not measurable if one of `paths` isn't below the table location. The scan reads files with the
-/// warehouse's storage credentials, so a file of another table must not be read.
+/// A failed outcome if one of `paths` isn't below the table location. An evaluation reads files
+/// with the warehouse's storage credentials, so a file of another table must not be read.
 fn outside_table_location<'a>(
     metadata: &TableMetadata,
     paths: impl IntoIterator<Item = &'a str>,
-) -> Option<MeasureOutcome> {
+) -> Option<EvaluationOutcome> {
     let table_location = metadata.location().parse::<Location>().ok();
     let path = paths.into_iter().find(|path| {
         table_location.as_ref().is_none_or(|location| {
             check_file_below_table_location("manifest", path, location).is_err()
         })
     })?;
-    Some(MeasureOutcome::NotMeasurable(
-        NotMeasurableReason::MetadataUnreadable {
+    Some(EvaluationOutcome::Failed(
+        FailureReason::MetadataUnreadable {
             path: path.to_string(),
         },
     ))
 }
 
-/// The findings of a scan of the current snapshot.
-fn scan_findings(
+/// The findings of an evaluation of the current snapshot.
+fn snapshot_findings(
     metadata: &TableMetadata,
     totals: &ManifestTotals,
-    length_mismatches: Vec<LengthMismatch>,
+    length_mismatches: Vec<ManifestWithWrongLength>,
     small_manifests: Vec<(String, u64)>,
     target_manifest_bytes: u64,
     file_sizes: FileSizes,
@@ -293,7 +292,7 @@ fn scan_findings(
             small_manifests,
             target_manifest_bytes,
         ))
-        .chain(equality_deletes(metadata, &totals.equality_deletes))
+        .chain(equality_deletes(&totals.equality_deletes))
         .chain(files_to_repartition(
             &totals.files_to_repartition,
             file_sizes,
@@ -309,21 +308,42 @@ fn target_file_bytes(metadata: &TableMetadata, targets: &TableHealthTargets) -> 
         .unwrap_or(targets.file_size_bytes)
 }
 
-/// The data manifests with the [`Grouping`] of their files and their spec ids.
-type Groupings = HashMap<String, (Grouping, Option<i32>)>;
+/// What the manifest list says about a manifest, as its entries need it.
+#[derive(Debug, Clone, Copy)]
+struct ListedManifest {
+    spec_id: Option<i32>,
+    /// False if the spec is unknown.
+    is_unpartitioned: bool,
+    /// How compaction groups data files of the spec.
+    grouping: Grouping,
+    sequence_number: Option<i64>,
+}
 
-/// The [`ManifestTotals`] of `manifest`, with the candidates for compaction at `file_sizes`.
-/// `groupings` maps the data manifests to the [`Grouping`] of their files and their spec ids.
+impl ListedManifest {
+    fn of(metadata: &TableMetadata, entry: &ManifestListEntryFull) -> Self {
+        let spec_id = entry.partition_spec_id;
+        Self {
+            spec_id,
+            is_unpartitioned: spec_id
+                .and_then(|id| metadata.partition_spec_by_id(id))
+                .is_some_and(|spec| spec.is_unpartitioned()),
+            grouping: grouping(metadata, spec_id),
+            sequence_number: entry.sequence_number,
+        }
+    }
+}
+
+/// The [`ManifestTotals`] of `manifest`, see [`ManifestTotals::add`].
 fn manifest_totals(
     bytes: &[u8],
     manifest: &ManifestRef,
-    groupings: &Groupings,
+    listed: Option<ListedManifest>,
     file_sizes: FileSizes,
+    has_delete_manifests: bool,
 ) -> Result<ManifestTotals, ReadError> {
-    let grouping = groupings.get(&manifest.path).copied();
     let mut totals = ManifestTotals::default();
     visit_manifest_stats(bytes, &manifest.path, |entry| {
-        totals.add(&entry, file_sizes, grouping);
+        totals.add(&entry, listed, file_sizes, has_delete_manifests);
         Ok(())
     })?;
     Ok(totals)
@@ -363,15 +383,25 @@ fn manifest_list_entries(
     Ok(entries)
 }
 
-/// The manifests to read, the paths of those a manifest rewrite considers, and the data manifests
-/// with the [`Grouping`] of their files and their spec ids.
+fn has_delete_manifests(entries: &[ManifestListEntryFull]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.content == ManifestContentType::Deletes)
+}
+
+/// The manifests to read, the paths of those a manifest rewrite considers, and what the
+/// manifest list says about each manifest by path.
 fn manifest_refs(
     entries: Vec<ManifestListEntryFull>,
     metadata: &TableMetadata,
-) -> (Vec<ManifestRef>, HashSet<String>, Groupings) {
+) -> (
+    Vec<ManifestRef>,
+    HashSet<String>,
+    HashMap<String, ListedManifest>,
+) {
     let default_spec_id = metadata.default_partition_spec_id();
     let mut rewritable = HashSet::new();
-    let mut groupings = HashMap::new();
+    let mut listed_by_path = HashMap::new();
     let manifests = entries
         .into_iter()
         .map(|entry| {
@@ -382,22 +412,17 @@ fn manifest_refs(
             }) {
                 rewritable.insert(entry.manifest_path.clone());
             }
-            if entry.content == ManifestContentType::Data {
-                groupings.insert(
-                    entry.manifest_path.clone(),
-                    (
-                        grouping(metadata, entry.partition_spec_id),
-                        entry.partition_spec_id,
-                    ),
-                );
-            }
+            listed_by_path.insert(
+                entry.manifest_path.clone(),
+                ListedManifest::of(metadata, &entry),
+            );
             ManifestRef {
                 path: entry.manifest_path,
                 length: entry.manifest_length,
             }
         })
         .collect();
-    (manifests, rewritable, groupings)
+    (manifests, rewritable, listed_by_path)
 }
 
 /// Size of the file at `location` from its storage metadata, without reading it. `None` if the
@@ -441,7 +466,7 @@ struct ManifestTotals {
     /// Whether an alive entry has no valid file size.
     missing_file_size: bool,
     /// The snapshot summary's totals as the alive entries give them.
-    summary: ScannedTotals,
+    summary: CountedTotals,
     equality_deletes: EqualityDeleteFiles,
     files_to_repartition: FilesToRepartition,
     files_to_compact: FilesToCompact,
@@ -449,12 +474,14 @@ struct ManifestTotals {
 
 impl ManifestTotals {
     /// Count `entry`, a candidate for compaction if a data file of a size `file_sizes` selects.
-    /// `grouping` is the [`Grouping`] of the data files of the entry's manifest and its spec id.
+    /// `listed` is the entry's manifest. The sequence number of a data file is noted only if the
+    /// snapshot `has_delete_manifests`.
     fn add(
         &mut self,
         entry: &ManifestEntryStats<'_>,
+        listed: Option<ListedManifest>,
         file_sizes: FileSizes,
-        grouping: Option<(Grouping, Option<i32>)>,
+        has_delete_manifests: bool,
     ) {
         if !entry.alive {
             return;
@@ -464,22 +491,31 @@ impl ManifestTotals {
             return;
         };
         self.summary.add(entry, size);
+        let spec_id = listed.and_then(|manifest| manifest.spec_id);
+        let sequence_number =
+            entry.data_sequence_number(listed.and_then(|manifest| manifest.sequence_number));
         match entry.content {
             DataContentType::Data => {
                 self.data_bytes = self.data_bytes.saturating_add(size);
-                let Some((grouping, spec_id)) = grouping.filter(|_| file_sizes.is_candidate(size))
-                else {
+                if has_delete_manifests {
+                    self.equality_deletes
+                        .add_data_file(entry.partition, sequence_number, spec_id);
+                }
+                let Some(manifest) = listed.filter(|_| file_sizes.is_candidate(size)) else {
                     return;
                 };
-                match (grouping, entry.partition) {
-                    (Grouping::Single, _) => self.files_to_compact.add(&Struct::empty(), size),
+                match (manifest.grouping, entry.partition) {
+                    (Grouping::Single, _) => {
+                        self.files_to_compact
+                            .add(&Struct::empty(), size, file_sizes);
+                    }
                     (Grouping::ByPartition, Some(partition)) => {
-                        self.files_to_compact.add(partition, size);
+                        self.files_to_compact.add(partition, size, file_sizes);
                     }
                     // Compaction re-partitions a file of the current spec without a partition
                     // value too.
                     (Grouping::ByPartition, None) | (Grouping::Repartition, _) => {
-                        self.files_to_repartition.add(size, spec_id);
+                        self.files_to_repartition.add(size, spec_id, file_sizes);
                     }
                 }
             }
@@ -492,7 +528,13 @@ impl ManifestTotals {
             }
             DataContentType::EqualityDeletes => {
                 self.delete_file_bytes = self.delete_file_bytes.saturating_add(size);
-                self.equality_deletes.add(entry, size);
+                self.equality_deletes.add(
+                    entry,
+                    size,
+                    sequence_number,
+                    spec_id,
+                    listed.is_some_and(|manifest| manifest.is_unpartitioned),
+                );
             }
         }
     }
@@ -534,9 +576,12 @@ mod tests {
         },
     };
     use lakekeeper_io::memory::MemoryStorage;
+    use serde_json::json;
 
     use super::*;
-    use crate::service::table_health::{Finding, FindingKind, Severity};
+    use crate::service::table_health::{
+        Finding, FindingDetails, Severity, finding_details::ManifestLengthMismatchEvidence,
+    };
 
     const METADATA_PATH: &str = "memory://t/metadata/v1.metadata.json";
     const LIST_PATH: &str = "memory://t/metadata/snap-1.avro";
@@ -783,21 +828,21 @@ mod tests {
         storage
     }
 
-    async fn measured(
+    async fn evaluated(
         metadata: &TableMetadata,
         storage: MemoryStorage,
         tracker: &ProgressTracker,
-    ) -> Result<MeasureOutcome, MeasureError> {
-        measured_at(metadata, storage, tracker, &TableHealthTargets::default()).await
+    ) -> Result<EvaluationOutcome, EvaluationAborted> {
+        evaluated_with(metadata, storage, tracker, &TableHealthTargets::default()).await
     }
 
-    async fn measured_at(
+    async fn evaluated_with(
         metadata: &TableMetadata,
         storage: MemoryStorage,
         tracker: &ProgressTracker,
         targets: &TableHealthTargets,
-    ) -> Result<MeasureOutcome, MeasureError> {
-        measure(
+    ) -> Result<EvaluationOutcome, EvaluationAborted> {
+        evaluate(
             metadata,
             &METADATA_PATH.parse().unwrap(),
             &ManifestReader::new(
@@ -825,7 +870,7 @@ mod tests {
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
         // The deletion vectors count at their 40 bytes of content in `total-files-size`.
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 5, 20, 3420, 40, 10]))),
             storage,
             &ProgressTracker::new(),
@@ -837,23 +882,13 @@ mod tests {
             i64::try_from(METADATA_FILE_BYTES + list_bytes + manifest_bytes).unwrap() + 77 + 33;
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 3000,
                     live_delete_bytes: 420,
                     live_metadata_bytes: expected_metadata_bytes,
                 },
-                findings: vec![Finding {
-                    kind: FindingKind::EqualityDeletes,
-                    severity: Severity::Info,
-                    evidence: serde_json::json!({
-                        "count": 1,
-                        "records": 10,
-                        "bytes": 200,
-                        "delete-commits": 1,
-                    }),
-                    thresholds: serde_json::json!({"delete-file-threshold": 3}),
-                }],
+                findings: vec![],
                 snapshot_id: Some(SNAPSHOT_ID),
                 manifests_read: 2,
             })
@@ -862,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_table_without_a_snapshot_has_only_its_metadata_file() {
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), false),
             storage().await,
             &ProgressTracker::new(),
@@ -872,7 +907,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 0,
                     live_delete_bytes: 0,
@@ -910,7 +945,7 @@ mod tests {
         copy(&file_io, &storage, OTHER_MANIFEST_PATH).await;
         copy(&file_io, &storage, LIST_PATH).await;
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -920,21 +955,21 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+            EvaluationOutcome::Failed(FailureReason::MetadataUnreadable {
                 path: OTHER_MANIFEST_PATH.to_string(),
             })
         );
     }
 
     #[tokio::test]
-    async fn an_encrypted_table_is_not_measured() {
+    async fn an_encrypted_table_fails_its_evaluation() {
         let properties = HashMap::from([(
             TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
             "key-1".to_string(),
         )]);
 
         // No files are written: an encrypted table is not read.
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(properties, true),
             MemoryStorage::new_isolated(),
             &ProgressTracker::new(),
@@ -942,10 +977,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::Encrypted)
-        );
+        assert_eq!(outcome, EvaluationOutcome::Failed(FailureReason::Encrypted));
     }
 
     #[tokio::test]
@@ -959,7 +991,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -969,7 +1001,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+            EvaluationOutcome::Failed(FailureReason::MetadataUnreadable {
                 path: DATA_MANIFEST_PATH.to_string(),
             })
         );
@@ -994,7 +1026,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
             &ProgressTracker::new(),
@@ -1004,16 +1036,16 @@ mod tests {
 
         assert_eq!(
             outcome,
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataTooLarge {
+            EvaluationOutcome::Failed(FailureReason::MetadataTooLarge {
                 path: DATA_MANIFEST_PATH.to_string(),
             })
         );
     }
 
-    /// metadata.json, the manifest list or a manifest that doesn't exist makes the table not
-    /// measurable, with the missing file's path.
+    /// metadata.json, the manifest list or a manifest that doesn't exist fails the evaluation, with
+    /// the missing file's path.
     #[tokio::test]
-    async fn a_missing_metadata_file_makes_the_table_not_measurable() {
+    async fn a_missing_metadata_file_fails_the_evaluation() {
         let file_io = FileIO::new_with_memory();
         manifest_list(&file_io, vec![data_manifest(&file_io).await]).await;
         let no_metadata_file = MemoryStorage::new_isolated();
@@ -1026,7 +1058,7 @@ mod tests {
             (no_list, LIST_PATH),
             (no_manifest, DATA_MANIFEST_PATH),
         ] {
-            let outcome = measured(
+            let outcome = evaluated(
                 &metadata(HashMap::new(), true),
                 storage,
                 &ProgressTracker::new(),
@@ -1036,7 +1068,7 @@ mod tests {
 
             assert_eq!(
                 outcome,
-                MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataMissing {
+                EvaluationOutcome::Failed(FailureReason::MetadataMissing {
                     path: path.to_string(),
                 }),
             );
@@ -1044,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wrong_manifest_length_is_a_finding_and_the_table_is_still_measured() {
+    async fn a_wrong_manifest_length_is_a_finding_and_the_table_is_still_evaluated() {
         let file_io = FileIO::new_with_memory();
         let storage = storage().await;
         let mut manifest = data_manifest(&file_io).await;
@@ -1053,7 +1085,7 @@ mod tests {
         let manifest_bytes = copy(&file_io, &storage, DATA_MANIFEST_PATH).await.len();
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
-        let outcome = measured(
+        let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 0, 20, 3000, 0, 0]))),
             storage,
             &ProgressTracker::new(),
@@ -1065,24 +1097,25 @@ mod tests {
             i64::try_from(METADATA_FILE_BYTES + list_bytes + manifest_bytes).unwrap() + 77 + 33;
         assert_eq!(
             outcome,
-            MeasureOutcome::Measured(Measurement {
+            EvaluationOutcome::Evaluated(Evaluation {
                 sizes: Sizes {
                     live_data_bytes: 3000,
                     live_delete_bytes: 0,
                     live_metadata_bytes: expected_metadata_bytes,
                 },
                 findings: vec![Finding {
-                    kind: FindingKind::ManifestLengthMismatch,
+                    details: FindingDetails::ManifestLengthMismatch {
+                        evidence: ManifestLengthMismatchEvidence {
+                            count: 1,
+                            examples: vec![ManifestWithWrongLength {
+                                path: DATA_MANIFEST_PATH.to_string(),
+                                recorded: Some(10),
+                                actual: u64::try_from(manifest_bytes).unwrap()
+                            }]
+                        }
+                    },
                     severity: Severity::Warning,
-                    evidence: serde_json::json!({
-                        "count": 1,
-                        "examples": [{
-                            "path": DATA_MANIFEST_PATH,
-                            "recorded": 10,
-                            "actual": manifest_bytes,
-                        }],
-                    }),
-                    thresholds: serde_json::json!({}),
+                    severity_basis: None
                 }],
                 snapshot_id: Some(SNAPSHOT_ID),
                 manifests_read: 1,
@@ -1126,7 +1159,7 @@ mod tests {
             let bytes = copy(&file_io, &storage, &manifest.manifest_path)
                 .await
                 .len();
-            examples.push(serde_json::json!({"path": manifest.manifest_path, "bytes": bytes}));
+            examples.push(json!({"path": manifest.manifest_path, "bytes": bytes}));
         }
         (storage, examples)
     }
@@ -1144,14 +1177,14 @@ mod tests {
             "1000".to_string(),
         )]);
 
-        let default_target = measured(
+        let default_target = evaluated(
             &metadata_with_summary(HashMap::new(), summary.clone()),
             storage.clone(),
             &ProgressTracker::new(),
         )
         .await
         .unwrap();
-        let table_target = measured(
+        let table_target = evaluated(
             &metadata_with_summary(target_property.clone(), summary.clone()),
             storage.clone(),
             &ProgressTracker::new(),
@@ -1163,7 +1196,7 @@ mod tests {
                 manifest_size_bytes,
                 ..TableHealthTargets::default()
             };
-            measured_at(
+            evaluated_with(
                 &metadata_with_summary(properties, summary.clone()),
                 storage.clone(),
                 &ProgressTracker::new(),
@@ -1177,50 +1210,64 @@ mod tests {
         let table_over_warehouse = at_manifest_target(target_property, 16 * MIB).await;
 
         let findings = |outcome| match outcome {
-            MeasureOutcome::Measured(measurement) => measurement.findings,
-            MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+            EvaluationOutcome::Evaluated(evaluation) => json!(evaluation.findings),
+            EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
         };
-        let small_files = Finding {
-            kind: FindingKind::FilesToCompact,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
-                "groups": 1,
-                "files": 5,
+        let small_files = json!({
+            "kind": "files-to-compact",
+            "severity": "info",
+            "severity-basis": {
+                "metric": "excess-data-files",
+                "value": 4,
+                "warning": 1_000,
+                "critical": 10_000,
+            },
+            "evidence": {
+                "partitions": 1,
+                "count": 5,
                 "bytes": 5000,
-                "examples": [{"files": 5, "bytes": 5000}],
-            }),
-            thresholds: serde_json::json!({
+                "examples": [{"count": 5, "bytes": 5000}],
+            },
+            "thresholds": {
                 "target-file-size-bytes": 512 * 1024 * 1024,
                 "min-file-size-bytes": 384 * 1024 * 1024,
                 "max-file-size-bytes": 966_367_641,
                 "min-files": 5,
-            }),
-        };
-        let fragmentation = |target: u64| Finding {
-            kind: FindingKind::ManifestFragmentation,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
-                "count": 5,
-                "bytes": bytes,
-                "manifests-after-rewrite": 1,
-                "examples": examples,
-            }),
-            thresholds: serde_json::json!({
-                "target-manifest-size-bytes": target,
-                "min-manifests": 5,
-            }),
+            },
+        });
+        let fragmentation = |target: u64| {
+            json!({
+                "kind": "manifest-fragmentation",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-manifests",
+                    "value": 4,
+                    "warning": 100,
+                    "critical": 5_000,
+                },
+                "evidence": {
+                    "count": 5,
+                    "bytes": bytes,
+                    "manifests-after-rewrite": 1,
+                    "examples": examples,
+                },
+                "thresholds": {
+                    "target-manifest-size-bytes": target,
+                    "min-manifests": 5,
+                },
+            })
         };
         assert_eq!(
             findings(default_target),
-            vec![fragmentation(8 * MIB), small_files.clone()]
+            json!([fragmentation(8 * MIB), small_files])
         );
         assert_eq!(
             findings(large_warehouse_target),
-            vec![fragmentation(16 * MIB), small_files.clone()]
+            json!([fragmentation(16 * MIB), small_files])
         );
-        assert_eq!(findings(table_target), vec![small_files.clone()]);
-        assert_eq!(findings(small_warehouse_target), vec![small_files.clone()]);
-        assert_eq!(findings(table_over_warehouse), vec![small_files]);
+        assert_eq!(findings(table_target), json!([small_files]));
+        assert_eq!(findings(small_warehouse_target), json!([small_files]));
+        assert_eq!(findings(table_over_warehouse), json!([small_files]));
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -1276,7 +1323,7 @@ mod tests {
                 file_size_bytes,
                 ..TableHealthTargets::default()
             };
-            let outcome = measured_at(
+            let outcome = evaluated_with(
                 &metadata_with_summary(properties, Some(summary([6, 0, 60, bytes, 0, 0]))),
                 storage.clone(),
                 &ProgressTracker::new(),
@@ -1285,31 +1332,37 @@ mod tests {
             .await
             .unwrap();
             match outcome {
-                MeasureOutcome::Measured(measurement) => measurement.findings,
-                MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+                EvaluationOutcome::Evaluated(evaluation) => json!(evaluation.findings),
+                EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
             }
         };
-        let small_at_512_mib = vec![Finding {
-            kind: FindingKind::FilesToCompact,
-            severity: Severity::Info,
-            evidence: serde_json::json!({
-                "groups": 1,
-                "files": 6,
+        let small_at_512_mib = json!([{
+            "kind": "files-to-compact",
+            "severity": "info",
+            "severity-basis": {
+                "metric": "excess-data-files",
+                "value": 4,
+                "warning": 1_000,
+                "critical": 10_000,
+            },
+            "evidence": {
+                "partitions": 1,
+                "count": 6,
                 "bytes": bytes,
-                "examples": [{"files": 6, "bytes": bytes}],
-            }),
-            thresholds: serde_json::json!({
+                "examples": [{"count": 6, "bytes": bytes}],
+            },
+            "thresholds": {
                 "target-file-size-bytes": 512 * MIB,
                 "min-file-size-bytes": 384 * MIB,
                 "max-file-size-bytes": 966_367_641,
                 "min-files": 5,
-            }),
-        }];
+            },
+        }]);
 
         assert_eq!(findings(None, 512 * MIB).await, small_at_512_mib);
-        assert_eq!(findings(None, 128 * MIB).await, []);
+        assert_eq!(findings(None, 128 * MIB).await, json!([]));
         assert_eq!(findings(Some(512 * MIB), 128 * MIB).await, small_at_512_mib);
-        assert_eq!(findings(Some(128 * MIB), 512 * MIB).await, []);
+        assert_eq!(findings(Some(128 * MIB), 512 * MIB).await, json!([]));
     }
 
     /// The findings of a table whose current spec 1 partitions by `id`, with data files of
@@ -1344,13 +1397,114 @@ mod tests {
         .unwrap()
         .metadata;
 
-        match measured(&metadata, storage, &ProgressTracker::new())
+        match evaluated(&metadata, storage, &ProgressTracker::new())
             .await
             .unwrap()
         {
-            MeasureOutcome::Measured(measurement) => measurement.findings,
-            MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+            EvaluationOutcome::Evaluated(evaluation) => evaluation.findings,
+            EvaluationOutcome::Failed(reason) => panic!("evaluation failed: {reason:?}"),
         }
+    }
+
+    /// Partition 7 of spec 1 has 2 newer equality-delete files and partition 7 of spec 2 has 3. The
+    /// one of the unpartitioned spec 0 applies to both. Partition 8 was compacted after its 9 files.
+    /// The data file of spec 2 has the target size, so compaction does not select it for its size.
+    #[tokio::test]
+    async fn equality_deletes_are_counted_by_spec_and_partition() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        let mut metadata = metadata_with_summary(
+            HashMap::new(),
+            Some(summary([3, 15, 30, 1700 + 512 * 1024 * 1024, 0, 150])),
+        );
+        for transform in [Transform::Identity, Transform::Truncate(1)] {
+            let spec = PartitionSpec::builder(schema())
+                .add_partition_field("id", "id_part", transform)
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_unbound();
+            metadata = metadata
+                .into_builder(None)
+                .add_default_partition_spec(spec)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+        }
+        let partition = |id| Struct::from_iter([Some(Literal::long(id))]);
+        let mut manifests = Vec::new();
+        for (content, sequence_number, spec_id, partition, files, size) in [
+            (DataContentType::Data, 3, 1, partition(7), 1, 100),
+            (DataContentType::Data, 3, 2, partition(7), 1, 512 * MIB),
+            (
+                DataContentType::EqualityDeletes,
+                5,
+                0,
+                Struct::empty(),
+                1,
+                100,
+            ),
+            (DataContentType::EqualityDeletes, 5, 1, partition(7), 2, 100),
+            (DataContentType::EqualityDeletes, 5, 2, partition(7), 3, 100),
+            (DataContentType::EqualityDeletes, 5, 1, partition(8), 9, 100),
+            (DataContentType::Data, 6, 1, partition(8), 1, 100),
+        ] {
+            let path = format!("memory://t/metadata/m{}.avro", manifests.len());
+            let writer = ManifestWriterBuilder::new(
+                file_io.new_output(&path).unwrap(),
+                Some(SNAPSHOT_ID),
+                Arc::new(schema()),
+                PartitionSpec::clone(metadata.partition_spec_by_id(spec_id).unwrap()),
+            );
+            let mut writer = match content {
+                DataContentType::Data => writer.build_v2_data(),
+                _ => writer.build_v2_deletes(),
+            };
+            for i in 0..files {
+                let file = file(
+                    content,
+                    &format!("memory://t/data/{}-{i}.parquet", manifests.len()),
+                    size,
+                )
+                .partition(partition.clone())
+                .partition_spec_id(spec_id)
+                .build()
+                .unwrap();
+                // Written without a sequence number, so that it inherits that of the manifest.
+                writer.add_file(file, -1).unwrap();
+            }
+            let mut manifest = writer.write_manifest_file().await.unwrap();
+            manifest.sequence_number = sequence_number;
+            manifests.push(manifest);
+            copy(&file_io, &storage, &path).await;
+        }
+        manifest_list(&file_io, manifests).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+
+        let EvaluationOutcome::Evaluated(evaluation) =
+            evaluated(&metadata, storage, &ProgressTracker::new())
+                .await
+                .unwrap()
+        else {
+            panic!("evaluation failed");
+        };
+
+        assert_eq!(
+            json!(evaluation.findings),
+            json!([{
+                "kind": "equality-deletes",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "max-equality-delete-files-per-data-file",
+                    "value": 4,
+                    "warning": 100,
+                    "critical": 1_000,
+                },
+                "evidence": {"count": 15, "records": 150, "bytes": 1500},
+                "thresholds": {"min-delete-files": 3},
+            }])
+        );
     }
 
     /// Two small files are no rewrite group compaction rewrites: not 5 files, not over the target.
@@ -1368,23 +1522,29 @@ mod tests {
             findings_of_earlier_spec_files(&[300 * MIB, 400 * MIB, 1024 * MIB, 4096 * MIB]).await;
 
         assert_eq!(
-            findings,
-            vec![Finding {
-                kind: FindingKind::FilesToRepartition,
-                severity: Severity::Info,
-                evidence: serde_json::json!({
+            json!(findings),
+            json!([{
+                "kind": "files-to-repartition",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "small-data-files",
+                    "value": 1,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
                     "count": 2,
                     "bytes": 1324 * MIB,
                     "spec-ids": [0],
-                }),
-                thresholds: serde_json::json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 512 * MIB,
                     "min-file-size-bytes": 384 * MIB,
                     "max-file-size-bytes": 966_367_641,
                     "min-files": 5,
                     "max-sorted-file-size-bytes": 3 * 1024 * MIB,
-                }),
-            }]
+                },
+            }])
         );
     }
 
@@ -1445,39 +1605,45 @@ mod tests {
         .unwrap()
         .metadata;
 
-        let outcome = measured(&metadata, storage, &ProgressTracker::new())
+        let outcome = evaluated(&metadata, storage, &ProgressTracker::new())
             .await
             .unwrap();
 
-        let MeasureOutcome::Measured(measurement) = outcome else {
-            panic!("not measured: {outcome:?}");
+        let EvaluationOutcome::Evaluated(evaluation) = outcome else {
+            panic!("evaluation failed: {outcome:?}");
         };
         assert_eq!(
-            measurement.findings,
-            vec![Finding {
-                kind: FindingKind::FilesToCompact,
-                severity: Severity::Info,
-                evidence: serde_json::json!({
-                    "groups": 3,
-                    "files": 8,
+            json!(evaluation.findings),
+            json!([{
+                "kind": "files-to-compact",
+                "severity": "info",
+                "severity-basis": {
+                    "metric": "excess-data-files",
+                    "value": 4,
+                    "warning": 1_000,
+                    "critical": 10_000,
+                },
+                "evidence": {
+                    "partitions": 3,
+                    "count": 8,
                     "bytes": 1624 * MIB + 5000,
                     "examples": [
-                        {"files": 1, "bytes": 1024 * MIB},
-                        {"files": 2, "bytes": 600 * MIB},
-                        {"files": 5, "bytes": 5000},
+                        {"count": 1, "bytes": 1024 * MIB},
+                        {"count": 2, "bytes": 600 * MIB},
+                        {"count": 5, "bytes": 5000},
                     ],
-                }),
-                thresholds: serde_json::json!({
+                },
+                "thresholds": {
                     "target-file-size-bytes": 512 * MIB,
                     "min-file-size-bytes": 384 * MIB,
                     "max-file-size-bytes": 966_367_641,
                     "min-files": 5,
-                }),
-            }]
+                },
+            }])
         );
     }
 
-    /// A negative statistics file size would break the stored size, so the table is not measurable.
+    /// A negative statistics file size would break the stored size, so the evaluation fails.
     #[test]
     fn a_negative_statistics_file_size_is_reported() {
         let metadata = metadata(HashMap::new(), true);
@@ -1499,13 +1665,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_tracker_ends_the_measurement() {
+    async fn a_cancelled_tracker_ends_the_evaluation() {
         let tracker = ProgressTracker::new();
         tracker.cancel();
 
-        let result = measured(&metadata(HashMap::new(), true), storage().await, &tracker).await;
+        let result = evaluated(&metadata(HashMap::new(), true), storage().await, &tracker).await;
 
-        assert!(matches!(result, Err(MeasureError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(result, Err(EvaluationAborted::Cancelled)),
+            "{result:?}"
+        );
     }
 
     fn entry(
@@ -1517,6 +1686,7 @@ mod tests {
         ManifestEntryStats {
             alive: status != ManifestStatus::Deleted,
             status: Some(status),
+            written_sequence_number: None,
             content,
             file_path: path,
             file_size_in_bytes: size,
@@ -1538,8 +1708,9 @@ mod tests {
                 "deleted",
                 None,
             ),
-            FileSizes::of(128),
             None,
+            FileSizes::of(128),
+            true,
         );
         assert!(!totals.missing_file_size);
 
@@ -1550,8 +1721,9 @@ mod tests {
                 "negative",
                 Some(-1),
             ),
-            FileSizes::of(128),
             None,
+            FileSizes::of(128),
+            true,
         );
         totals.add(
             &entry(
@@ -1560,8 +1732,9 @@ mod tests {
                 "missing",
                 None,
             ),
-            FileSizes::of(128),
             None,
+            FileSizes::of(128),
+            true,
         );
 
         assert!(totals.missing_file_size);
@@ -1580,9 +1753,9 @@ mod tests {
             )
         };
         let mut first = ManifestTotals::default();
-        first.add(&deletion_vector(4), FileSizes::of(128), None);
+        first.add(&deletion_vector(4), None, FileSizes::of(128), true);
         let mut second = ManifestTotals::default();
-        second.add(&deletion_vector(44), FileSizes::of(128), None);
+        second.add(&deletion_vector(44), None, FileSizes::of(128), true);
         second.add(
             &entry(
                 ManifestStatus::Added,
@@ -1590,8 +1763,9 @@ mod tests {
                 "e.parquet",
                 Some(200),
             ),
-            FileSizes::of(128),
             None,
+            FileSizes::of(128),
+            true,
         );
 
         first.merge(second);

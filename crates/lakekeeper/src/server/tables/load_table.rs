@@ -471,9 +471,8 @@ async fn refetch_warehouse<C: CatalogStore, A: Authorizer>(
 /// are policy-scoped per permission level, so a read-scoped body must not answer a
 /// request from a caller who can now write.
 ///
-/// Named rather than inlined at its one call site so a test can drive the mapping
-/// directly: inlined, the `None` arm was reachable only through a full request and
-/// nothing pinned which variant it produced.
+/// A load and the response of a create or a register all build their tag from it, so
+/// equal storage access gives equal tags. The tests below drive the mapping directly.
 pub(super) fn storage_access_for(
     storage_permissions: Option<StoragePermissions>,
     delegation: DataAccessMode,
@@ -1040,8 +1039,6 @@ mod etag_tests {
     fn no_304_across_storage_permission_levels() {
         // Vended credentials are policy-scoped per level, so a body built for a
         // read-only caller must not answer a request from one who can now write.
-        // `create_table`/`register_table` always scope to ReadWriteDelete, so
-        // without this a read-only caller's load could match a create tag.
         let read = shape_of(
             SnapshotsQuery::All,
             delegated(false, false),

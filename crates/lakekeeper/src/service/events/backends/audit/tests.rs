@@ -41,7 +41,7 @@ use crate::{
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
                 FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_WAREHOUSE_ID, HandlerContextKey,
                 UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations,
+                UserProvidedView, synthesise_authorizations, synthesised_allowed_for_failure,
             },
         },
         idempotency::IdempotencyKey,
@@ -546,6 +546,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_register_view",
     "authz_failed_register_view_owner_property",
     "authz_failed_cannot_see_registered_table",
+    "authz_failed_backend_error_on_created_table",
     "authz_failed_namespace_in_missing_warehouse",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
@@ -562,6 +563,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
     "authz_succeeded_update_storage_settings",
+    "authz_succeeded_schedule_table_health_evaluations",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -974,6 +976,28 @@ fn fixture_authz_succeeded_update_storage_settings() {
     );
 }
 
+/// An evaluation of the table health of a warehouse, as the handler builds it.
+#[test]
+fn fixture_authz_succeeded_schedule_table_health_evaluations() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::service::events::context::WarehouseActionScheduleTableHealthEvaluations {}
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_schedule_table_health_evaluations",
+        &contract_fields(record),
+    );
+}
+
 /// A request that asked for nothing: a commit that changed nothing, and a drop that forced
 /// nothing.
 ///
@@ -1238,13 +1262,13 @@ fn refusal_record_for(
 ) -> serde_json::Value {
     let entities = Arc::new(entities);
     let actions = Arc::new(actions);
+    let failure_reason = refusal.to_failure_reason();
     let authorizations = Arc::new(synthesise_authorizations(
         &entities,
         &actions,
         for_principal,
-        Some(false),
+        synthesised_allowed_for_failure(&failure_reason),
     ));
-    let failure_reason = refusal.to_failure_reason();
     let failure_entity_type = refusal.failure_entity_type();
     let error = crate::service::events::AuthorizationError {
         error_id: FIXTURE_ERROR_ID.to_string(),
@@ -1513,6 +1537,43 @@ fn fixture_authz_failed_cannot_see_registered_table() {
 
     assert_matches_fixture(
         "authz_failed_cannot_see_registered_table",
+        &contract_fields(record),
+    );
+}
+
+/// A create or register whose decision on the table it created fails because the authorizer is
+/// unavailable: recorded on the table by name, as `get_metadata`. A failure is no verdict, so
+/// its `authorizations` entry carries no `allowed`.
+#[test]
+fn fixture_authz_failed_backend_error_on_created_table() {
+    let warehouse_id = crate::service::WarehouseId::new(
+        FIXTURE_WAREHOUSE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let table = TableIdent::new(
+        NamespaceIdent::new("sales".to_string()),
+        "orders".to_string(),
+    );
+    let unavailable = crate::service::authz::AuthorizationBackendUnavailable::new(
+        std::io::Error::other("authorizer unreachable"),
+    );
+    let record = refusal_record(
+        UserProvidedTable {
+            warehouse_id,
+            table: table.into(),
+        }
+        .event_entities(),
+        CatalogTableAction::GetMetadata.event_actions(),
+        crate::service::authz::AuthZError::from(
+            crate::service::authz::RequireTableActionError::from(
+                crate::service::authz::IsAllowedActionError::from(unavailable),
+            ),
+        ),
+    );
+
+    assert_matches_fixture(
+        "authz_failed_backend_error_on_created_table",
         &contract_fields(record),
     );
 }
