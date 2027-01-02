@@ -4,6 +4,16 @@ description: "Release notes for Lakekeeper+, the commercial distribution, coveri
 
 # Lakekeeper+ Release Notes
 
+## Unreleased
+
+### Upgrade Notes
+
+- **Cedar: users find what they have access to.** A user with a grant on a table, view or namespace now sees the namespaces, the warehouse and the project above it. If you hide a namespace with a `forbid` on its tables, add `NamespaceActions` to that `forbid` before you upgrade; to hide a warehouse, also `WarehouseActions`; to hide a project, also `ProjectActions`. A `forbid` with `resource is Lakekeeper::Table` matches tables only, so write a second `forbid` for the object you hide. See [Navigation from grants](https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#navigation-from-grants).
+- **Cedar: `ProjectDescribeActions` shows who holds which role.** The group now includes `ReadUserRoleAssignments`, as the `describe` grant already did. If one of your own policies permits this group, or `ProjectCreateActions`, `ProjectManageActions` or `ProjectActions`, the users it permits can now see which roles other users hold in the project, and a `forbid` on one of these groups now also stops it. To keep it from them, list the actions you mean in that policy and leave the group out. The members of each role stay visible in the role listings.
+- **Cedar: a `forbid` that fails on a request denies that request.** Before you upgrade, search the server log for "Error during Cedar authorization evaluation". Each line names a policy by its id. Correct these policies first.
+- **Cedar: new predefined policies start switched off** in a project or warehouse where you have switched a predefined policy on or off. This includes the policies for navigation from grants. Switch them on when every replica runs 0.16.
+- **Cedar: if you set `LAKEKEEPER__CEDAR__SCHEMA_FILE`,** take the 0.16 schema, make your changes in it again and deploy that file together with the new image. This release does not start with a file made from the 0.15 schema.
+
 ## v0.15.3 (2026-12-11)
 
 _Based on Lakekeeper OSS v0.15.2._
