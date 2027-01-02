@@ -57,6 +57,7 @@ nav:
   - Home: index.md
   - Getting Started: getting-started.md
   - Production: production.md
+  - Academy: https://academy.vakamo.com
   # `versions/` is the docs-branch worktree, deliberately outside docs_dir — see
   # dev/common.sh. Public URLs come from each unit's `site_name` (`docs/<version>`),
   # not from this path, so they are unaffected by where the worktree lives.
@@ -83,7 +84,6 @@ nav:
       - License: about/license.md
       - Code of Conduct: about/code-of-conduct.md
       - Logos: about/logos.md
-  - Learn: /#learn
 
 markdown_extensions:
   - toc:

@@ -40,6 +40,21 @@
     }
   }
 
+  /* Hero buttons: two rows of two, all the same width. */
+  #homepage .lk-hero-btns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 232px));
+    gap: 14px 20px;
+  }
+  #homepage .lk-hero-btns .cs_btn span {
+    width: 100%;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  @media (max-width: 480px) {
+    #homepage .lk-hero-btns { grid-template-columns: 1fr; }
+  }
+
   /* Constrain width of the homepage counter/stats row */
   @media (min-width: 1200px) {
     .cs_counter_area .cs_counter_1_wrap {
@@ -132,8 +147,11 @@
           built with Rust and available under the Apache License. Enterprise-ready with
           Lakekeeper+, built and supported by Vakamo.
         </p>
-        <div class="cs_hero_btns">
+        <div class="cs_hero_btns lk-hero-btns">
           <a target="_blank" rel="noopener" href="/getting-started/" class="cs_btn cs_style_1"><span>Get Started</span></a>
+          <a target="_blank" rel="noopener noreferrer" href="https://academy.vakamo.com" class="cs_btn cs_style_1 cs_type_1"
+             data-goatcounter-click="home-hero-academy"
+             data-goatcounter-title="Home hero — Academy"><span>Academy</span></a>
           <a target="_blank" rel="noopener" href="/production/" class="cs_btn cs_style_1 cs_type_1"
              data-goatcounter-click="home-hero-production"
              data-goatcounter-title="Home hero — Lakekeeper+"><span>Lakekeeper+</span></a>
@@ -170,19 +188,19 @@
         </div>
         <div class="cs_counter cs_style_1">
           <div class="cs_counter_number cs_semibold">
-            <span data-count-to="1300" class="odometer"></span>+
+            <span data-count-to="1600" class="odometer"></span>+
           </div>
           <p class="cs_counter_title mb-0">Stars</p>
         </div>
         <div class="cs_counter cs_style_1">
           <div class="cs_counter_number cs_semibold">
-            <span data-count-to="1800" class="odometer" id="pull-requests-counter"></span>+
+            <span data-count-to="2000" class="odometer" id="pull-requests-counter"></span>+
           </div>
           <p class="cs_counter_title mb-0">Pull Requests</p>
         </div>
         <div class="cs_counter cs_style_1">
           <div class="cs_counter_number cs_semibold">
-            <span data-count-to="130" class="odometer"></span>+
+            <span data-count-to="200" class="odometer"></span>+
           </div>
           <p class="cs_counter_title mb-0">Forks</p>
         </div>
@@ -488,38 +506,6 @@
     <div class="cs_height_80 cs_height_lg_60"></div>
   </section>
   <!-- End Production / Lakekeeper+ Section -->
-
-  <!-- Start Blog Section -->
-  <section class="cs_shape_wrap cs_blog_shapes_1 position-relative">
-    <div class="cs_height_120 cs_height_lg_80"></div>
-    <div class="container">
-      <div class="cs_section_heading cs_style_1 text-center wow fadeInUp" data-wow-duration="1s" data-wow-delay="0.2s">
-        <h2 id="learn" class="cs_section_title mb-0">Learn More</h2>
-      </div>
-      <div class="cs_height_20 cs_height_lg_20"></div>
-      <div class="row justify-content-center wow fadeIn" data-wow-duration="1s" data-wow-delay="0.25s">
-        <div class="col-lg-8 text-center">
-          <p class="mb-0">
-            New to Lakekeeper? Start with the
-            <a target="_blank" rel="noopener" href="/getting-started/">Getting Started guide</a>, spin up a
-            <a target="_blank" rel="noopener noreferrer" href="https://github.com/lakekeeper/lakekeeper/tree/main/examples">ready-to-run example</a>,
-            or browse talks, demos and
-            <a target="_blank" rel="noopener noreferrer" href="https://vakamo.com/resources"
-               data-goatcounter-click="vakamo-resources-learn-intro"
-               data-goatcounter-title="Learn More — Vakamo resources (intro)">more guides &amp; resources</a>.
-          </p>
-        </div>
-      </div>
-      <div class="cs_height_30 cs_height_lg_20"></div>
-      <div class="text-center wow fadeIn" data-wow-duration="1s" data-wow-delay="0.3s">
-        <a target="_blank" rel="noopener noreferrer" href="https://vakamo.com/resources" class="cs_btn cs_style_1"
-           data-goatcounter-click="vakamo-resources-learn"
-           data-goatcounter-title="Learn More — Vakamo resources"><span>More Guides &amp; Resources</span></a>
-      </div>
-    </div>
-    <div class="cs_height_120 cs_height_lg_80"></div>
-  </section>
-  <!-- End Blog Section -->
 
   <!-- Start Footer Section -->
   <footer class="cs_footer cs_bg_filed cs_shape_wrap cs_footer_shapes_1">
