@@ -153,10 +153,9 @@ async fn resolve_namespace_reads_the_namespace_with_its_warehouse(pool: PgPool) 
     }
 }
 
-/// A resolve that names a namespace reads the warehouse above it through the cache, also
-/// when its cache policy skips the cache for the namespace.
+/// A resolve that names a namespace applies its cache policy to the warehouse above it too.
 #[lakekeeper_storage_postgres::db_test]
-async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
+async fn resolve_namespace_reads_its_warehouse_with_the_cache_policy(pool: PgPool) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
@@ -196,6 +195,25 @@ async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
         .unwrap();
     transaction.commit_as_another_instance().await.unwrap();
 
+    let by_id_cached = resolve_namespace_by_id(state, CachePolicy::Use, warehouse_id, namespace_id)
+        .await
+        .unwrap();
+    let by_name_cached = resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, &ident)
+        .await
+        .unwrap();
+    let in_project_cached = resolve_namespace_by_id_in_project(
+        state,
+        CachePolicy::Use,
+        &warehouse.project_id,
+        warehouse_id,
+        namespace_id,
+    )
+    .await
+    .unwrap();
+    for resolved in [by_id_cached, by_name_cached, in_project_cached] {
+        assert_eq!(warehouse_name(resolved).await, warehouse.warehouse_name);
+    }
+
     let by_id = resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id)
         .await
         .unwrap();
@@ -212,7 +230,7 @@ async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
     .await
     .unwrap();
     for resolved in [by_id, by_name, in_project] {
-        assert_eq!(warehouse_name(resolved).await, warehouse.warehouse_name);
+        assert_eq!(warehouse_name(resolved).await, "renamed");
     }
 }
 

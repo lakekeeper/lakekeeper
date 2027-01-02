@@ -76,6 +76,7 @@ use lakekeeper::{
                 check_internal,
             },
             grant::{ApplyGrantsRequest, GrantEntry, ListGrantsQuery, Service as _},
+            namespace::NamespaceManagementService as _,
             role::Service as _,
             server::{BootstrapRequest, Service as _},
             table_health::TableHealthService as _,
@@ -85,9 +86,9 @@ use lakekeeper::{
         },
     },
     audit::capture::CapturedLogs,
-    server::CatalogServer,
+    server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        RoleId, UserId,
+        NamespaceId, RoleId, UserId,
         authn::Actor,
         authz::AllowAllAuthorizer,
         events::backends::audit::AuditEventListener,
@@ -114,7 +115,7 @@ use sqlx::PgPool;
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 42;
+const EXPECTED_RECORDS: usize = 44;
 
 #[lakekeeper_storage_postgres::db_test]
 async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: PgPool) {
@@ -143,7 +144,7 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
 
     // A create that succeeds, then a lookup of something absent so a genuine denial or
     // not-found path is exercised too.
-    let _ = CatalogServer::create_namespace(
+    let created_namespace = CatalogServer::create_namespace(
         Some(warehouse.clone().into()),
         iceberg_ext::catalog::rest::CreateNamespaceRequest {
             namespace: namespace.clone(),
@@ -152,6 +153,27 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
                 "audit-corpus".to_string(),
             )])),
         },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .expect("create the namespace");
+    let namespace_id = NamespaceId::new(
+        created_namespace.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY]
+            .parse::<uuid::Uuid>()
+            .expect("namespace id is a uuid"),
+    );
+
+    // Reading namespace metadata by id: a success on the namespace id alone, and the same
+    // request for an id that does not exist.
+    let _ = lakekeeper::api::management::v1::ApiServer::get_namespace_metadata(
+        namespace_id,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await;
+    let _ = lakekeeper::api::management::v1::ApiServer::get_namespace_metadata(
+        NamespaceId::new_random(),
         ctx.clone(),
         random_request_metadata(),
     )

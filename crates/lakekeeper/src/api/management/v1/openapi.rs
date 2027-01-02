@@ -77,6 +77,7 @@ use crate::{
         super::schedule_table_health_evaluations,
         super::get_endpoint_statistics,
         super::get_namespace_actions,
+        super::get_namespace_metadata,
         super::get_namespace_protection,
         super::get_project_actions,
         super::get_project_by_id_deprecated,

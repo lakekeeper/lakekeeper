@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT n.warehouse_id as \"warehouse_id!\"\n        FROM namespace n\n        WHERE n.namespace_id = $1\n        LIMIT 2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warehouse_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "warehouse_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e95aeb16efd2c34beabc257a5d5b2fe36bb1ff3d60447fe21b52e36848877411"
+}

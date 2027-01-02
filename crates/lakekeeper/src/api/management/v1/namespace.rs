@@ -11,16 +11,20 @@ use crate::{
         namespace::validate_namespace_ident_creation, tabular::destination_namespace_changed,
     },
     service::{
-        ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogNamespaceOps,
-        CatalogStore, MovedNamespace, NamespaceHierarchy, NamespaceId, NamespaceIdent,
-        ResolvedWarehouse, SecretStore, State, WriteTransaction,
+        ArcProjectId, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy,
+        CatalogNamespaceOps, CatalogStore, MovedNamespace, NamespaceHierarchy, NamespaceId,
+        NamespaceIdent, ResolvedWarehouse, SecretStore, State, WriteTransaction,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            DecidedNamespaceDestination, NamespaceParent, require_namespace_move,
+            AuthZError, AuthZNamespaceActionForbiddenById, Authorizer, AuthzNamespaceOps,
+            CatalogNamespaceAction, DecidedNamespaceDestination, NamespaceParent,
+            require_namespace_move,
         },
         events::{APIEventContext, DecidedAuthorization, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
-        requested_objects::{resolve_namespace_by_id, resolve_namespace_by_name},
+        requested_objects::{
+            ensure_namespace_exists_by_id, resolve_existing_namespace_by_id,
+            resolve_namespace_by_id, resolve_namespace_by_name,
+        },
     },
 };
 
@@ -247,6 +251,33 @@ pub struct MoveNamespaceResponse {
 }
 
 impl axum::response::IntoResponse for MoveNamespaceResponse {
+    fn into_response(self) -> axum::response::Response {
+        (http::StatusCode::OK, axum::Json(self)).into_response()
+    }
+}
+
+/// Metadata of a namespace named by its id, across warehouses.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct NamespaceMetadata {
+    /// Globally unique UUID identifier
+    #[cfg_attr(feature = "open-api", schema(value_type = uuid::Uuid))]
+    pub id: NamespaceId,
+    /// Full namespace path as stored in the catalog.
+    #[cfg_attr(feature = "open-api", schema(value_type = Vec<String>))]
+    pub namespace: NamespaceIdent,
+    /// Warehouse containing the namespace.
+    #[cfg_attr(feature = "open-api", schema(value_type = uuid::Uuid))]
+    pub warehouse_id: WarehouseId,
+    /// Project containing the warehouse.
+    #[cfg_attr(feature = "open-api", schema(value_type = String))]
+    pub project_id: ArcProjectId,
+    /// Whether the namespace is protected from deletion.
+    pub protected: bool,
+}
+
+impl axum::response::IntoResponse for NamespaceMetadata {
     fn into_response(self) -> axum::response::Response {
         (http::StatusCode::OK, axum::Json(self)).into_response()
     }
@@ -505,6 +536,62 @@ where
         event_ctx.emit_namespace_moved_async(moved);
 
         Ok(response)
+    }
+
+    /// Metadata of the namespace `namespace_id`. A namespace that does not exist, or whose
+    /// warehouse is not active, answers 404 (`NoSuchNamespaceException`). A namespace the
+    /// caller may not see answers 403 (`NamespaceActionForbidden`).
+    async fn get_namespace_metadata(
+        namespace_id: NamespaceId,
+        state: ApiContext<State<A, C, S>>,
+        request_metadata: RequestMetadata,
+    ) -> Result<NamespaceMetadata> {
+        // ------------------- AUTHZ -------------------
+        let event_ctx = APIEventContext::for_namespace_only_id(
+            Arc::new(request_metadata),
+            state.v1_state.events.clone(),
+            namespace_id,
+            CatalogNamespaceAction::GetMetadata,
+        );
+
+        let authz_result = async {
+            let warehouse_id =
+                ensure_namespace_exists_by_id::<C>(namespace_id, state.v1_state.catalog.clone())
+                    .await?;
+            let scope = resolve_existing_namespace_by_id(
+                &state.v1_state,
+                CachePolicy::Skip,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
+            let action = CatalogNamespaceAction::GetMetadata;
+            let [allowed] = state
+                .v1_state
+                .authz
+                .are_allowed_namespace_actions_arr(
+                    event_ctx.request_metadata(),
+                    None,
+                    &scope,
+                    [action.clone()],
+                )
+                .await?
+                .into_inner();
+            if !allowed {
+                return Err(AuthZNamespaceActionForbiddenById::new(namespace_id, &action).into());
+            }
+            Ok::<_, AuthZError>(NamespaceMetadata {
+                id: namespace_id,
+                namespace: scope.namespace().canonical_ident().clone(),
+                warehouse_id: scope.warehouse().warehouse_id,
+                project_id: scope.warehouse().project_id.clone(),
+                protected: scope.namespace().is_protected(),
+            })
+        }
+        .await;
+        let (event_ctx, metadata) = event_ctx.record_authorization_result(authz_result)?;
+        let event_ctx = event_ctx.resolve(metadata);
+        Ok(event_ctx.resolved().clone())
     }
 
     async fn get_namespace_protection(
