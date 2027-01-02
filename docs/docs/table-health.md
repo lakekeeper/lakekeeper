@@ -56,7 +56,7 @@ If Lakekeeper cannot evaluate a table, it stores the status `evaluation-failed` 
 - `worker-lost`: the worker stopped twice while it evaluated the table. Often the process ran out of memory. A restart of the pod, a long database outage or another table evaluated at the same time can also be the cause.
 - `missing-file-size`: a file in the metadata has no valid file size.
 - `metadata-unreadable`: Lakekeeper cannot parse a manifest list or a manifest, or one of them is outside the table location. Lakekeeper reads only files inside the table location.
-- `metadata-too-large`: a manifest list or a manifest contains a part, such as its schema, that is larger than Lakekeeper accepts. This does not mean that the file is broken.
+- `metadata-too-large`: a manifest list or a manifest, or a part of it such as its schema, is larger or nested deeper than Lakekeeper accepts. This does not mean that the file is broken.
 - `metadata-missing`: the metadata file, the manifest list or a manifest does not exist.
 
 Lakekeeper does not try again by itself after such a failure. It evaluates the table again after a later commit, or when you [start an evaluation](#evaluate-a-table-now), for example after you raise `max-run-seconds` or restore a missing file. After `worker-lost`, first check whether the pods were killed for lack of memory.
