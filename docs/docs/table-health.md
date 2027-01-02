@@ -1,152 +1,141 @@
 ---
-description: "Lakekeeper table health shows the size of each Iceberg table and finds problems in its metadata, such as small files, small manifests and old snapshots."
+description: "Lakekeeper table health shows which Iceberg tables need maintenance, and why: too many small files, delete files that slow down reads, small manifests and old snapshots."
 ---
 
 # Table Health
 
-Table health shows how large the current snapshot of each Iceberg table is, and which tables need maintenance. Lakekeeper evaluates each table in the background after it changes. For each table, it stores three sizes and a list of findings. A finding is a problem in the table's metadata, for example too many small data files or snapshots that are past their retention.
+Table health shows you which Iceberg tables need maintenance, and why. Over time, tables collect small files, delete files and old snapshots. These make queries slower and storage more expensive.
 
-Table health is on for warehouses that you create with Lakekeeper 0.16.0 or later. For older warehouses, turn it on as described in [Turn Table Health On or Off](#turn-table-health-on-or-off).
+Lakekeeper checks each table in the background after it changes. It reports each problem as a finding with a severity. It also shows the size of each table. Table health reads only Iceberg metadata and never changes a table.
 
-## What Lakekeeper Evaluates
+Table health is on for warehouses that you create with Lakekeeper 0.16.0 or later. For older warehouses, [turn it on](#turn-table-health-on-or-off).
 
-An evaluation reads only Iceberg metadata: the metadata file, and the manifest list and the manifests of the current snapshot. It does not list files in storage, does not read data files, and does not estimate sizes.
+## View Table Health
 
-Lakekeeper stores these sizes, in bytes, of the files that the current snapshot references (the live files):
+The Management API shows the results:
 
-- **Live data bytes**: the data files.
-- **Live delete bytes**: the position-delete, equality-delete and deletion-vector files. A Puffin file that holds several deletion vectors counts once.
-- **Live metadata bytes**: the metadata file, the manifest list, the manifests, and the statistics and partition statistics files.
+- **List Table Health**: the tables of a warehouse, those with the highest severity first. Tables with the same severity are sorted by the size of their data. Tables whose [evaluation failed](#failed-evaluations) come between the tables with `warning` and those with `info`. Start here to find the tables that need maintenance.
+- **Get Table Health**: the findings and sizes of one table, and the state of its next evaluation.
+- **Get Warehouse Health Totals**: the sum of the table sizes in a warehouse, and how many tables were evaluated.
 
-The sizes do not include files of older snapshots or files that no snapshot references.
+A table that Lakekeeper has not evaluated yet has the status `not-evaluated`. It is missing from the list and from the sums, so an empty list does not mean that all tables are healthy.
 
-The sizes and findings, or the reason why the evaluation failed, are the result of an evaluation. Lakekeeper keeps only the latest result of each table.
+The [Management API reference](./api/management.md) describes the requests and responses. The **health** tab of a table in the UI does not show these results. It runs its own checks.
+
+The sizes are those of the data files, the delete files and the metadata files of the current snapshot, in bytes. They do not include files that only older snapshots use, or that no snapshot uses. A table can therefore use more storage.
 
 ## Findings
 
-Each finding has a severity: `info`, `warning` or `critical`. For most findings, the severity grows with the problem, so that the tables that need maintenance most come first in the list. A finding also shows the numbers that Lakekeeper found, for example the number of small files, and the thresholds that it compared them with.
+The severity tells you how urgent a finding is:
 
-The findings compare the table with targets from these table properties. For a property that the table does not set, Lakekeeper uses the Iceberg default:
+- `critical`: maintain these tables first.
+- `warning`: plan a fix soon.
+- `info`: the problem is small. You do not need to act now.
 
-- `write.target-file-size-bytes`: the target size of data files, by default 512 MiB. Lakekeeper uses at least 32 MiB and at most 2 GiB.
-- `commit.manifest.target-size-bytes`: the target size of manifests, by default 8 MiB.
-- `history.expire.max-snapshot-age-ms`, `history.expire.min-snapshots-to-keep` and `history.expire.max-ref-age-ms`: the retention of snapshots, branches and tags. By default, a snapshot is past retention after 5 days, and at least 1 snapshot stays. A retention below 24 hours counts as 24 hours, unless the table sets `lakekeeper.history.expire.disable-min-age-check=true`.
+Lakekeeper reports these findings. For the exact limits, see [Thresholds](#thresholds).
 
-In Lakekeeper Plus<span class="lkp"></span>, the warehouse settings of [Optimize](./optimize.md) and [Expire Snapshots](./table-maintenance.md#expire-snapshots) replace these defaults, even if both are turned off.
-
-| Finding | Severity | What it means |
+| Finding | What it means | How to fix it |
 |---|---|---|
-| `files-to-compact` | `info`, `warning` or `critical` | Data files are smaller than 75% or larger than 180% of the target file size. At least one partition has enough of them for a compaction to rewrite them. The severity is `warning` if compaction would merge the small files into at least 1,000 fewer files, and `critical` from 10,000. |
-| `files-to-repartition` | `info`, `warning` or `critical` | Data files use a partition spec other than the current one and are smaller than 75% or larger than 180% of the target file size. There are enough of them for a compaction to write them again with the current spec. The severity is `warning` from 1,000 small files, and `critical` from 10,000. |
-| `equality-deletes` | `info`, `warning` or `critical` | At least 3 equality-delete files apply to the same data file, which makes reads of it slower. An equality-delete file applies to older data files in the same partition, or to all older data files if it is not partitioned. The severity is `warning` when 100 or more of these files apply to one data file, and `critical` from 1,000. Some query engines skip delete files that cannot match any row of the data file, but Lakekeeper counts them too. |
-| `manifest-fragmentation` | `info`, `warning` or `critical` | At least 5 data manifests of the current partition spec are smaller than half the target manifest size, and a manifest rewrite would merge them into fewer manifests. The severity is `warning` if it would leave at least 100 fewer manifests, and `critical` from 5,000. |
-| `snapshots-past-retention` | `info`, `warning` or `critical` | Snapshot expiry would remove snapshots, branches or tags under the retention properties of the table. The severity is `warning` when 20 or more snapshots are past retention, and `critical` from 5,000. The table property `lakekeeper.history.expire.min-snapshots-to-expire` changes the number for `warning`, and in Lakekeeper Plus the Expire Snapshots settings of the warehouse do too. If it is above 5,000, `critical` starts at the same number. Lakekeeper does not report this finding for a table with `gc.enabled=false` or `lakekeeper.history.expire.enabled=false`, or if a retention property has an invalid value. In that case, `table-properties-not-understood` names the property. |
-| `table-properties-not-understood` | `warning` | A table property that table health reads has a value that Lakekeeper does not use as written. For example, `commit.manifest.target-size-bytes=8MB` is not a positive whole number, so Lakekeeper uses the default. |
-| `inconsistent-snapshot-summary` | `info` | A total in the summary of the current snapshot is missing or is different from the manifests. |
-| `manifest-length-mismatch` | `warning` | The manifest list records no size for a manifest, or a size that is different from the size of the file. |
+| `files-to-compact` | Many data files are too small or too large. Queries open more files than they need to. | Compact the table. |
+| `files-to-repartition` | After a change of the partitioning, data files that are too small or too large still use the old partitioning. | Compact the table. This writes the files again with the current partitioning. |
+| `equality-deletes` | Several equality-delete files apply to the same data file. Each of them makes reads of it slower. | Compact the table, so that the deletes are applied to the data files. In Spark, set the option `delete-file-threshold` to `3`, because by default Spark skips data files of a good size. |
+| `manifest-fragmentation` | The table has many small manifests, which makes query planning slower. | Rewrite the manifests. |
+| `snapshots-past-retention` | The table has snapshots, branches or tags that are older than their retention. They keep old files in storage. | Expire snapshots. |
+| `table-properties-not-understood` | Lakekeeper cannot use the value of a table property as written, for example `commit.manifest.target-size-bytes=8MB`, which is not a whole number. | Correct the property. |
+| `manifest-length-mismatch` | The manifest list contains a wrong size for a manifest, or none. The usual cause is a bug in the program that wrote it. The data is not affected, but some readers rely on the size and can fail. | Update the program that writes the table, then rewrite the manifests. |
+| `inconsistent-snapshot-summary` | Totals in the summary of the current snapshot, such as the number of records, are wrong or missing. The data is not affected. | No maintenance is needed. Update the engine that writes the table. The finding can stay, because new snapshots build on the old totals. |
 
-Compaction fixes `files-to-compact` and `files-to-repartition`, and compaction that applies delete files fixes `equality-deletes`. A manifest rewrite fixes `manifest-fragmentation`, and snapshot expiry fixes `snapshots-past-retention`. In Lakekeeper Plus, Optimize and Expire Snapshots run these operations. Both are off by default. Without Lakekeeper Plus, run them with your query engine. To fix `table-properties-not-understood`, correct the property.
-
-### Failed Evaluations
-
-If Lakekeeper cannot evaluate a table, it stores the status `evaluation-failed` with a reason, and no sizes. The reasons are:
-
-- `encrypted`: the table uses Iceberg native encryption, so Lakekeeper cannot read its manifests.
-- `time-limit`: the evaluation took longer than `max-run-seconds` (see [Warehouse Settings](#warehouse-settings)).
-- `worker-lost`: the worker stopped twice while it evaluated the table. Often the process ran out of memory. A restart of the pod, a long database outage or another table evaluated at the same time can also be the cause.
-- `missing-file-size`: a file in the metadata has no valid file size.
-- `metadata-unreadable`: Lakekeeper cannot parse a manifest list or a manifest, or one of them is outside the table location. Lakekeeper reads only files inside the table location.
-- `metadata-too-large`: a manifest list or a manifest, or a part of it such as its schema, is larger or nested deeper than Lakekeeper accepts. This does not mean that the file is broken.
-- `metadata-missing`: the metadata file, the manifest list or a manifest does not exist.
-
-Lakekeeper does not try again by itself after such a failure. It evaluates the table again after a later commit, or when you [start an evaluation](#evaluate-a-table-now), for example after you raise `max-run-seconds` or restore a missing file. After `worker-lost`, first check whether the pods were killed for lack of memory.
+In Lakekeeper Plus<span class="lkp"></span>, [Optimize](./optimize.md) compacts tables and rewrites manifests, and [Expire Snapshots](./table-maintenance.md#expire-snapshots) removes old snapshots. Both are off by default. Without Lakekeeper Plus, run the maintenance with your query engine, for example with the [Spark procedures](https://iceberg.apache.org/docs/latest/spark-procedures/) `rewrite_data_files`, `rewrite_manifests` and `expire_snapshots`.
 
 ## Turn Table Health On or Off
 
-A warehouse switch and a table property control table health:
-
-- **Warehouse switch**: `enable-table-health` in the table health settings of the warehouse (see [Warehouse Settings](#warehouse-settings)).
-- **Table property**: `lakekeeper.health.enabled`. If a table has this property, it decides for that table, and Lakekeeper ignores the warehouse switch. The values `true`, `t`, `1` and `on`, in upper or lower case, turn table health on. All other values turn it off.
-
-If you turn the warehouse switch off, Lakekeeper keeps the stored results but evaluates only the tables that set `lakekeeper.health.enabled` to on, so the other results get older. After you turn it on again, Lakekeeper evaluates all tables of the warehouse where table health is on. If you set `lakekeeper.health.enabled=false` on a table, Lakekeeper deletes the stored result of that table.
-
-There is no switch for the whole server. Lakekeeper turns the warehouse switch on in every warehouse that it creates. To turn table health off everywhere, turn the warehouse switch off in each warehouse, also in new ones, and remove `lakekeeper.health.enabled` from tables that turn it on.
-
-### Warehouse Settings
-
-Read and change the warehouse settings with these Management API endpoints:
+Turn table health on for a warehouse with the Management API:
 
 - **GET** `/management/v1/warehouse/{warehouse_id}/task-queue/table_health/config`
 - **POST** `/management/v1/warehouse/{warehouse_id}/task-queue/table_health/config`
 
-For example, send `{"queue-config": {"enable-table-health": true, "max-run-seconds": 900}}` to the POST endpoint. The POST replaces the whole `queue-config`, and a field that it leaves out gets its default. So a POST without `enable-table-health` turns table health off for the warehouse. With OpenFGA, changing the settings needs the `modify` grant on the warehouse or on its project. With Cedar<span class="lkp"></span>, it needs `ModifyTaskQueueConfig` and `UseWarehouse`.
+Send this to the POST endpoint:
+
+```json
+{"queue-config": {"enable-table-health": true, "max-run-seconds": 900}}
+```
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `enable-table-health` | boolean | `false` | Evaluate the tables of the warehouse. Lakekeeper sets it to `true` when it creates a warehouse. A table can override it with `lakekeeper.health.enabled`. |
-| `max-run-seconds` | integer | `900` | The maximum time of one evaluation, in seconds. If an evaluation takes longer, Lakekeeper stops it, and it fails with the reason `time-limit`. |
+| `enable-table-health` | boolean | `false` | Evaluate the tables of the warehouse. In new warehouses, Lakekeeper sets it to `true`. |
+| `max-run-seconds` | integer | `900` | Maximum time of one evaluation, in seconds. |
+
+!!! warning
+    The POST replaces all settings. If you leave out `enable-table-health`, table health is turned off for the warehouse.
+
+After you turn table health on, Lakekeeper evaluates all tables of the warehouse. The evaluations start within 1 hour.
+
+To turn table health on or off for one table, set the table property `lakekeeper.health.enabled` to `true` or `false`. It overrides the setting of the warehouse. With `false`, Lakekeeper also deletes the stored result of the table.
+
+If you turn table health off for a warehouse, Lakekeeper keeps the stored results but does not update them. There is no switch for the whole server. To turn table health off everywhere, turn it off in each warehouse, also in new ones.
 
 ## When Lakekeeper Evaluates a Table
 
-Lakekeeper evaluates a table in these cases:
+- **New tables**: immediately after you create or register the table.
+- **After a commit**: when 1 to 24 hours have passed since the last evaluation. The wait is longer for tables that take longer to evaluate.
+- **After maintenance**: within 1 hour after compaction, a manifest rewrite or snapshot expiry.
 
-- **After you create or register a table.** Lakekeeper evaluates the table immediately.
-- **After a commit.** Lakekeeper evaluates the table again as soon as 1 to 24 hours have passed since its last evaluation, depending on how long that evaluation took (see below). All commits during this wait lead to one evaluation. If the table has no result yet, Lakekeeper evaluates it immediately, unless an earlier try failed and waits to run again.
-- **After maintenance.** A commit that rewrites files without changing the data (the Iceberg operation `replace`) or that removes snapshots leads to an evaluation within 1 hour, also during the wait. Compaction and snapshot expiry make such commits.
-- **After you turn the warehouse switch on.** Lakekeeper evaluates all tables of the warehouse where table health is on. It spreads the start of these evaluations over 1 hour.
-- **When you start an evaluation yourself.** You can [evaluate one table](#evaluate-a-table-now) or [all tables of a warehouse](#evaluate-all-tables-of-a-warehouse).
+Lakekeeper does not evaluate tables on a fixed schedule. In a table that does not change, snapshots can pass their retention without a new finding. To check such a table, or to see the effect of a corrected table property sooner, [evaluate it now](#evaluate-a-table-now).
 
-The wait after an evaluation grows with the time the evaluation took: from 1 hour after an evaluation of 10 seconds or less to 24 hours after an evaluation of 4 minutes or more. Thus, Lakekeeper evaluates a large table less often than a small one. After an evaluation that failed with `time-limit` or `worker-lost`, the wait is 24 hours.
-
-Lakekeeper does not evaluate tables on a fixed schedule. A table that does not change keeps its last result, even if its snapshots are past their retention by now. To check such a table, [evaluate it now](#evaluate-a-table-now).
-
-If an evaluation stops with an error that is not one of the [reasons above](#failed-evaluations), for example because Lakekeeper cannot reach the storage, the table keeps its last result. Lakekeeper tries up to 10 times, over about 3 hours. A commit does not shorten the wait between two tries, unless it is maintenance (see above). After the last try, Lakekeeper evaluates the table again after the next commit or when you [start an evaluation](#evaluate-a-table-now).
-
-Lakekeeper skips evaluations that come due while a warehouse is deactivated. After you activate the warehouse again, [evaluate all its tables](#evaluate-all-tables-of-a-warehouse).
+If an evaluation stops with a temporary error, for example because Lakekeeper cannot reach the storage, the table keeps its last result, and **Get Table Health** shows that the last try failed. Lakekeeper tries up to 10 times, over about 3 hours. After that, it evaluates the table again after the next commit.
 
 ### Evaluate a Table Now
 
-To evaluate a table now, send this to **POST** `/management/v1/warehouse/{warehouse_id}/task-queue/table_health/schedule`, with the table's UUID (`table-uuid` in its metadata). Table health must be on for the table.
+Send the UUID of the table to **POST** `/management/v1/warehouse/{warehouse_id}/task-queue/table_health/schedule`. Table health must be on for the table.
 
 ```json
 {"entity": {"type": "table", "table-id": "<table uuid>"}}
 ```
 
-Each evaluation is a task. If a task for the table already waits or runs, the call fails with status `409`. The error message and [Get Table Health](#view-table-health) show its ID. To run a waiting task now, send this to **POST** `/management/v1/warehouse/{warehouse_id}/task/control`:
+If an evaluation of the table already waits or runs, the call fails with status `409`, and the error message contains the task ID. To start a waiting evaluation now, send its ID to **POST** `/management/v1/warehouse/{warehouse_id}/task/control`:
 
 ```json
 {"action": {"action-type": "run-now"}, "task-ids": ["<task id>"]}
 ```
 
-With OpenFGA, both calls need the `modify` grant on the table or on an object that contains it. With Cedar<span class="lkp"></span>, they need `UseWarehouse`, and either `ControlAllTasks` on the warehouse or `ControlTableTasks` and `GetTableMetadata` on the table.
-
 ### Evaluate All Tables of a Warehouse
 
-To refresh the results of a whole warehouse, for example after an upgrade that adds findings or after you fix the storage credentials, send a request without a body to **POST** `/management/v1/warehouse/{warehouse_id}/table-health/schedule-evaluations`. Lakekeeper evaluates every table of the warehouse where table health is on, also tables that did not change since their last evaluation.
+Send a request without a body to **POST** `/management/v1/warehouse/{warehouse_id}/table-health/schedule-evaluations`. Do this, for example, after you fix the storage credentials, after an upgrade that adds findings, or after you activate a warehouse that was deactivated.
 
-The evaluations start at random times during the next hour, and evaluations that already wait for a later time move into this hour. In a large warehouse, it can take longer than an hour until all of them have run. Evaluations of other warehouses can wait during this time, because all warehouses share the workers. More [workers](#workers) make this faster.
+The evaluations start at random times during the next hour. In a large warehouse, it can take longer until all of them have run. More [workers](#workers) make this faster. A table has a new result when its `evaluated-at` is later than your request.
 
-The response contains the ID of the task that schedules the evaluations. The task ends when all evaluations are scheduled, not when they have run. To see whether a table has a new result, compare `evaluated-at` in [Get Table Health](#view-table-health) with the time of your request. If such a task already waits or runs for the warehouse, the response contains the ID of that task.
+## Failed Evaluations
 
-With OpenFGA, this needs the `modify` grant on the warehouse or on its project. With Cedar<span class="lkp"></span>, it needs `ControlAllTasks` and `UseWarehouse` (see [Warehouse Actions](./authorization-cedar.md#warehouse-actions)).
+If Lakekeeper cannot evaluate a table, it shows the status `evaluation-failed` with a reason, and no sizes or findings. It evaluates the table again after a later commit, or when you [start an evaluation](#evaluate-a-table-now). If the problem is in a metadata file, the result contains its path.
 
-## View Table Health
+| Reason | What it means | What to do |
+|---|---|---|
+| `time-limit` | The evaluation took longer than `max-run-seconds`. | Raise `max-run-seconds` and start an evaluation. |
+| `worker-lost` | The worker stopped twice while it evaluated the table. Often the process ran out of memory. A restart of the pod, a long database outage or another table evaluated at the same time can also be the cause. | Check whether the pods were killed for lack of memory, and give the [workers](#workers) more memory if needed. Then start an evaluation. If the table stops the workers again and again, turn table health off for it. |
+| `metadata-missing` | The metadata file, the manifest list or a manifest does not exist. | Restore the file in the storage, then start an evaluation. |
+| `metadata-unreadable` | Lakekeeper cannot parse a manifest list or a manifest, or the file is outside the table location. Lakekeeper reads only files inside the table location. | Check whether the file is damaged and whether it is in the table location. |
+| `metadata-too-large` | A manifest list or a manifest, or a part of it such as its schema, is larger or nested deeper than Lakekeeper accepts. The file can still be valid. | If you do not expect such a large file, check the program that wrote it. |
+| `missing-file-size` | The metadata contains a file without a valid size. | Update the program that wrote the metadata. The evaluation fails as long as the table uses the wrong entry. |
+| `encrypted` | The table uses Iceberg native encryption, so Lakekeeper cannot read its manifests. | Turn table health off for the table. |
 
-The Management API has three endpoints to view table health. The [Management API reference](./api/management.md) describes their requests and responses.
+## Permissions
 
-- **List Table Health**: the tables of a warehouse that have a result. By default, the list shows the highest severity first, then the most live data bytes. A table whose evaluation failed comes after the tables with `warning` findings. The list leaves out soft-deleted tables unless you set `includeSoftDeleted=true`.
-- **Get Warehouse Health Totals**: the number of tables and the sums of their sizes, including soft-deleted tables. The totals also show the number of tables with no sizes, and the state of the warehouse switch.
-- **Get Table Health**: the sizes and findings of one table, the reason if its evaluation failed, and the earliest time at which a commit leads to its next evaluation. For a user who may see the tasks of the table, it also shows the evaluation task, for example whether its last try failed.
+| To do this | With OpenFGA | With Cedar<span class="lkp"></span> |
+|---|---|---|
+| View one table | `describe` on the table or on an object that contains it | `GetTableHealth` and `GetTableMetadata` |
+| List the tables of a warehouse | `describe` on the warehouse or its project | `ListWarehouseTableHealth` and `UseWarehouse`. The list shows only the tables with `GetTableHealth`, unless the user has `ListEverythingInWarehouse`. |
+| View the totals of a warehouse | `describe` on the warehouse or its project | `GetWarehouseTableHealthTotals`, `ListEverythingInWarehouse` and `UseWarehouse` |
+| Evaluate one table now | `modify` on the table or on an object that contains it | `UseWarehouse`, and either `ControlAllTasks` on the warehouse or `ControlTableTasks` and `GetTableMetadata` on the table |
+| Evaluate all tables of a warehouse | `modify` on the warehouse or its project | `ControlAllTasks` and `UseWarehouse` |
+| Change the settings | `modify` on the warehouse or its project | `ModifyTaskQueueConfig` and `UseWarehouse` |
 
-Findings contain no table data, such as partition values or the paths of data files. With OpenFGA, a user needs the `describe` grant on the table to see its health, and the `describe` grant on the warehouse or on its project to see the list and the totals. A `describe` grant on a namespace is not enough for the list or the totals. See [Describe](./authorization-openfga.md#describe).
-
-With Cedar<span class="lkp"></span>, a user needs `GetTableHealth` and `GetTableMetadata` to see the health of one table (see [Table Actions](./authorization-cedar.md#table-actions)). The list needs `ListWarehouseTableHealth` and `UseWarehouse`, and it shows only the tables with `GetTableHealth` unless the user also has `ListEverythingInWarehouse`. The totals need `GetWarehouseTableHealthTotals`, `ListEverythingInWarehouse` and `UseWarehouse` (see [Warehouse Actions](./authorization-cedar.md#warehouse-actions)).
+Findings contain no table data, such as partition values or the paths of data files.
 
 ## Workers
 
-Each Lakekeeper process runs 2 table health workers by default. Set [`LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS`](./configuration.md#task-queues) to change the number. With `0`, the process evaluates no tables. If no process has table health workers, the evaluations wait and never run, so turn table health off as described in [Turn Table Health On or Off](#turn-table-health-on-or-off).
+Each Lakekeeper process runs 2 table health workers by default. Set [`LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS`](./configuration.md#task-queues) to change the number. At least one process needs table health workers, otherwise the evaluations wait and never run. If you do not want evaluations, [turn table health off](#turn-table-health-on-or-off).
 
-Evaluations read manifests and use CPU and memory. To keep this load off the API pods, run the evaluations in separate worker pods. With the Lakekeeper Helm chart, add a group with the queue `table_health`, for example:
+Evaluations use CPU and memory. To keep this load off the API pods, run the evaluations in separate worker pods. With the Lakekeeper Helm chart, add a group with the queue `table_health`, for example:
 
 ```yaml
 taskWorkers:
@@ -159,8 +148,37 @@ taskWorkers:
       keda: { maxJobs: 2 }
 ```
 
-With `mode: keda`, KEDA starts the worker pods only when there is work. With `mode: standing`, they always run, and you do not need KEDA. Set `standing: { replicas: 1 }` in place of `keda` then. In both modes, the API pods stop evaluating tables.
+The API pods then stop evaluating tables. With `mode: keda`, [KEDA](./task-workers.md) starts the worker pods only when there is work. To run the workers all the time and without KEDA, use `mode: standing` and `standing: { replicas: 1 }` in place of `keda`.
 
-Without the Helm chart, run headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`) and set `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS` to `0` on the API pods. To start these workers with KEDA, see [Task Workers on Kubernetes](./task-workers.md).
+Without the Helm chart, see [Task Workers on Kubernetes](./task-workers.md).
 
-If a Lakekeeper process stops during an evaluation, for example because it runs out of memory, the metric `lakekeeper_task_queue_timed_out_attempts_total` with `queue_name="table_health"` counts it. The next worker of the queue also writes the log line "Task attempt timed out" with the ID and the name of the table (see [Task Queue Metrics](./monitoring.md#task-queue-metrics)). If the same table stops the process again and again, set `lakekeeper.health.enabled=false` on that table.
+For alerts on workers that stop during an evaluation, see [Task Queue Metrics](./monitoring.md#task-queue-metrics), or [Alerting](./task-workers.md#alerting) for workers that KEDA starts.
+
+## Thresholds
+
+The severity of the following findings grows with the problem. A data file is too small below 75% of the target size and too large above 180% of it.
+
+| Finding | Reported from | The severity depends on | `warning` from | `critical` from |
+|---|---|---|---|---|
+| `files-to-compact` | 5 files of the wrong size in one partition. Fewer are enough if together they are larger than the target size. | Number of files that compaction would save | 1,000 | 10,000 |
+| `files-to-repartition` | 5 files of the wrong size with the old partitioning. Fewer are enough if together they are larger than the target size. | Number of files that are too small | 1,000 | 10,000 |
+| `equality-deletes` | 3 files that apply to one data file | Largest number of such files for one data file | 100 | 1,000 |
+| `manifest-fragmentation` | 5 data manifests of the current partition spec that are smaller than half the target size | Number of manifests that a rewrite would save | 100 | 5,000 |
+| `snapshots-past-retention` | 1 snapshot, branch or tag | Number of snapshots past retention | 20 | 5,000 |
+
+`table-properties-not-understood` and `manifest-length-mismatch` are always `warning`, and `inconsistent-snapshot-summary` is always `info`.
+
+These table properties set the targets. If a table does not set a property, Lakekeeper uses the default:
+
+| Table property | Default | Used for |
+|---|---|---|
+| `write.target-file-size-bytes` | 512 MiB | Target size of data files. Lakekeeper uses at least 32 MiB and at most 2 GiB, and reports other values as `table-properties-not-understood`. |
+| `commit.manifest.target-size-bytes` | 8 MiB | Target size of manifests |
+| `history.expire.max-snapshot-age-ms` | 5 days | Retention of snapshots. Less than 24 hours counts as 24 hours, unless the table sets `lakekeeper.history.expire.disable-min-age-check=true`. |
+| `history.expire.min-snapshots-to-keep` | 1 | Number of snapshots that always stay on each branch |
+| `history.expire.max-ref-age-ms` | No limit | Retention of branches and tags except `main`, with the same minimum of 24 hours |
+| `lakekeeper.history.expire.min-snapshots-to-expire` | 20 | Number of snapshots past retention for `warning` |
+
+In Lakekeeper Plus<span class="lkp"></span>, the warehouse settings of Optimize and Expire Snapshots replace these defaults, even while Optimize and Expire Snapshots are turned off.
+
+Lakekeeper does not report `snapshots-past-retention` for a table with `gc.enabled=false` or `lakekeeper.history.expire.enabled=false`, for a table that Apache Paimon mirrors, or if a retention property has an invalid value.
