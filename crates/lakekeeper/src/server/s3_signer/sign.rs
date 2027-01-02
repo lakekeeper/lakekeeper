@@ -52,6 +52,9 @@ const UNSIGNED_HEADERS: &[&str] = &[
     // AWS SDK v2's successor of `amz-sdk-retry`: carries the attempt number,
     // so it changes on every retry of a request that reuses a cached signature.
     "amz-sdk-request",
+    // A proxy answers `100 Continue` and strips `Expect` before the store sees
+    // the request; AWS SDKs leave `expect` out of their signatures too.
+    "expect",
 ];
 
 /// Whether a request header stays out of the signature. HTTP field names are
@@ -2678,6 +2681,9 @@ mod test {
             "amz-sdk-retry",
             "amz-sdk-request",
             "Amz-Sdk-Request",
+            "expect",
+            "Expect",
+            "EXPECT",
         ] {
             assert!(is_unsigned_header(name), "{name} must stay unsigned");
         }
@@ -2687,8 +2693,41 @@ mod test {
             "x-amz-content-sha256",
             "content-type",
             "ranges",
+            "expires",
+            "Expires",
         ] {
             assert!(!is_unsigned_header(name), "{name} must be signed");
+        }
+    }
+
+    /// AWS SDK Java v2 sends `Expect: 100-continue` on `PutObject` and `UploadPart`. A proxy
+    /// that answers `100 Continue` strips the header before the store sees the request,
+    /// so the store computes a different signature when `expect` is signed.
+    #[tokio::test]
+    async fn test_expect_stays_out_of_the_signature() {
+        for spelling in ["expect", "Expect", "EXPECT"] {
+            let headers = sign_put(&[(spelling, "100-continue")]).await;
+            let authorization = named(&headers, "authorization");
+            assert_eq!(authorization.len(), 1, "{spelling}: {authorization:?}");
+            let authorization = &authorization[0].1[0];
+            let signed_headers = authorization
+                .split(',')
+                .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
+                .unwrap_or_else(|| panic!("{spelling}: no SignedHeaders in {authorization}"));
+            let signed_headers = signed_headers.split(';').collect::<Vec<_>>();
+            assert!(
+                !signed_headers.contains(&"expect"),
+                "{spelling}: the signature covers expect: {authorization}"
+            );
+            assert!(
+                signed_headers.contains(&"host"),
+                "{spelling}: the signature must cover host: {authorization}"
+            );
+            assert_eq!(
+                named(&headers, "expect"),
+                [(spelling, ["100-continue".to_string()].as_slice())],
+                "{spelling}: the client still receives its header back"
+            );
         }
     }
 
