@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use lakekeeper::{
     WarehouseId,
@@ -7,6 +10,22 @@ use lakekeeper::{
 };
 
 use super::{PostgresBackend, dbutils::DBErrorHandler as _};
+
+/// What an idempotency key check calls in place of spawning a cleanup of expired records. See
+/// [`set_cleanup_hook`].
+static CLEANUP_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Makes an idempotency key check that would spawn a cleanup of expired records call `hook`
+/// instead, for a program that runs [`PostgresBackend::cleanup_expired_idempotency_records`]
+/// itself.
+pub fn set_cleanup_hook(hook: fn()) {
+    let _ = CLEANUP_HOOK.set(hook);
+}
+
+/// Calls the hook [`set_cleanup_hook`] set, and returns whether there was one.
+fn cleanup_hooked() -> bool {
+    CLEANUP_HOOK.get().map(|hook| hook()).is_some()
+}
 
 /// Epoch second when the last cleanup started. 0 = idle.
 /// If a cleanup is running, stores the start time. If it's been more than
@@ -90,58 +109,12 @@ impl PostgresBackend {
         // Probabilistic inline cleanup: ~1% of check calls spawn a fire-and-forget
         // cleanup task. A global mutex inside the task ensures only one runs at a
         // time per process — if another is already running, the task exits
-        // immediately. Self-recovers on poison.
-        if fastrand::f32() < 0.01 {
-            let pool = state.write_pool();
-            tokio::spawn(async move {
-                // Unreachable: `lifetime` and `grace_period` parse from ISO-8601
-                // with years and months refused, so each is at most `u32::MAX`
-                // weeks and their sum stays under chrono's i64-millisecond
-                // ceiling. Skipping this run is nonetheless the right failure —
-                // retention has no upper bound to violate, whereas a shorter
-                // substitute would delete records inside their advertised
-                // lifetime, and a retry that finds its record gone re-executes
-                // the mutation. Computed before the claim so it cannot leak the
-                // slot.
-                let max_age = lakekeeper::CONFIG.idempotency.total_retention();
-                let Ok(max_age) = chrono::Duration::from_std(max_age) else {
-                    tracing::error!(
-                        max_age_secs = max_age.as_secs(),
-                        "Idempotency retention exceeds the representable range; skipping cleanup"
-                    );
-                    return;
-                };
-
-                let Some(claimed_at) = try_claim_cleanup() else {
-                    return; // Another cleanup is already running
-                };
-
-                let cutoff = chrono::Utc::now() - max_age;
-                match sqlx::query!(
-                    r#"
-                    DELETE FROM ONLY idempotency_record
-                    WHERE ctid IN (
-                        SELECT ctid FROM idempotency_record
-                        WHERE created_at < $1
-                        LIMIT 1000
-                    )
-                    "#,
-                    cutoff,
-                )
-                .execute(&pool)
-                .await
-                .map(|r| r.rows_affected())
-                {
-                    Ok(0) => {}
-                    Ok(count) => {
-                        tracing::debug!(count, "Cleaned up expired idempotency records");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Failed to clean up idempotency records");
-                    }
-                }
-                release_cleanup(claimed_at);
-            });
+        // immediately. Self-recovers on poison. A hook set by [`set_cleanup_hook`]
+        // runs in place of the task.
+        if fastrand::f32() < 0.01 && !cleanup_hooked() {
+            tokio::spawn(Self::cleanup_expired_idempotency_records(
+                state.write_pool(),
+            ));
         }
 
         let Some(record) = record else {
@@ -186,6 +159,58 @@ impl PostgresBackend {
         }
     }
 
+    /// Deletes up to 1000 idempotency records past their retention, unless another cleanup in
+    /// this process is running.
+    pub async fn cleanup_expired_idempotency_records(pool: sqlx::PgPool) {
+        // Unreachable: `lifetime` and `grace_period` parse from ISO-8601
+        // with years and months refused, so each is at most `u32::MAX`
+        // weeks and their sum stays under chrono's i64-millisecond
+        // ceiling. Skipping this run is nonetheless the right failure —
+        // retention has no upper bound to violate, whereas a shorter
+        // substitute would delete records inside their advertised
+        // lifetime, and a retry that finds its record gone re-executes
+        // the mutation. Computed before the claim so it cannot leak the
+        // slot.
+        let max_age = lakekeeper::CONFIG.idempotency.total_retention();
+        let Ok(max_age) = chrono::Duration::from_std(max_age) else {
+            tracing::error!(
+                max_age_secs = max_age.as_secs(),
+                "Idempotency retention exceeds the representable range; skipping cleanup"
+            );
+            return;
+        };
+
+        let Some(claimed_at) = try_claim_cleanup() else {
+            return; // Another cleanup is already running
+        };
+
+        let cutoff = chrono::Utc::now() - max_age;
+        match sqlx::query!(
+            r#"
+                    DELETE FROM ONLY idempotency_record
+                    WHERE ctid IN (
+                        SELECT ctid FROM idempotency_record
+                        WHERE created_at < $1
+                        LIMIT 1000
+                    )
+                    "#,
+            cutoff,
+        )
+        .execute(&pool)
+        .await
+        .map(|r| r.rows_affected())
+        {
+            Ok(0) => {}
+            Ok(count) => {
+                tracing::debug!(count, "Cleaned up expired idempotency records");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to clean up idempotency records");
+            }
+        }
+        release_cleanup(claimed_at);
+    }
+
     pub(crate) async fn try_insert_idempotency_key_impl(
         warehouse_id: WarehouseId,
         info: &lakekeeper::service::idempotency::IdempotencyInfo,
@@ -217,6 +242,17 @@ impl PostgresBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_hook_runs_in_place_of_the_cleanup_task() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        assert!(!cleanup_hooked());
+        set_cleanup_hook(|| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(cleanup_hooked());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
 
     /// The claim protocol, end to end. Deliberately **one** test: it drives a
     /// process-global static, and `cargo test` shares one process across a

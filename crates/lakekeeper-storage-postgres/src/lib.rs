@@ -41,6 +41,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 pub use dbutils::DBErrorHandler;
 pub use endpoint_statistics::sink::PostgresStatisticsSink;
+pub use idempotency::set_cleanup_hook;
 use lakekeeper::{
     api::{ErrorModel, Result},
     service::{

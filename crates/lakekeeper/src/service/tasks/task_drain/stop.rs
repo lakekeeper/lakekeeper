@@ -23,13 +23,13 @@ impl TaskRunnerControl {
 
 /// How a process stops its task workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DrainSettings {
+pub struct DrainSettings {
     /// How long a drain started by a signal waits for running tasks.
-    pub(crate) drain_timeout: Duration,
+    pub drain_timeout: Duration,
     /// Drain and exit after this long without a running or picked task.
-    pub(crate) idle_exit_after: Option<Duration>,
+    pub idle_exit_after: Option<Duration>,
     /// Drain and exit after this long.
-    pub(crate) max_lifetime: Option<Duration>,
+    pub max_lifetime: Option<Duration>,
 }
 
 impl DrainSettings {
@@ -44,7 +44,7 @@ impl DrainSettings {
 
 /// What ended a process's work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopReason {
+pub enum StopReason {
     /// SIGTERM, SIGINT or Ctrl+C.
     Signal,
     /// [`DrainSettings::idle_exit_after`] passed without a task.
@@ -99,7 +99,7 @@ pub(crate) fn stop_signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
 /// picking and this returns at once. A drain after a timer waits without a deadline until a
 /// signal caps it at `drain_timeout` from then. A second signal or a cancellation of
 /// `cancellation_token` returns at once.
-pub(crate) async fn wait_for_stop_and_drain(
+pub async fn wait_for_stop_and_drain(
     control: &TaskRunnerControl,
     settings: DrainSettings,
     signals: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
