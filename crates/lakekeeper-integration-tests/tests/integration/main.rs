@@ -30,6 +30,7 @@ mod namespace_storage_cleanup;
 mod openfga_drop_namespace;
 mod openfga_grant_ops;
 mod openfga_move_namespace;
+mod openfga_project_check;
 mod openfga_register;
 mod openfga_rename_tabular;
 mod openfga_role_membership;
