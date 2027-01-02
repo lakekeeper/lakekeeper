@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pgp_sym_decrypt($1, $2, 'cipher-algo=aes256') AS \"plaintext!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "plaintext!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8ba6e7e62706d9189be499d83fdb8e2251afbfe1caafbe4e81d6c193c33c7268"
+}

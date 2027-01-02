@@ -1,13 +1,18 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT \n                pgp_sym_decrypt(secret, $2, 'cipher-algo=aes256') as secret,\n                created_at,\n                updated_at\n            FROM secret\n            WHERE secret_id = $1\n            ",
+  "query": "\n            SELECT secret, created_at, updated_at\n            FROM secret\n            WHERE secret_id = $1\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
         "name": "secret",
-        "type_info": "Text",
-        "origin": "Expression"
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "secret",
+            "name": "secret"
+          }
+        }
       },
       {
         "ordinal": 1,
@@ -34,15 +39,14 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
-      null,
+      false,
       false,
       true
     ]
   },
-  "hash": "81a5b11c053d23d4717e45bdc70c9d4a19716a40c994cfe952d78e30bccf53bb"
+  "hash": "3600371af26ec08138f0d78bbeb85510b8a17e57b6a2a408469966196d2d7e34"
 }

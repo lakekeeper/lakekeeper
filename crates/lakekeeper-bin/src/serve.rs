@@ -3,7 +3,7 @@ use std::sync::Arc;
 use lakekeeper::{
     SecretBackend,
     limes::Authenticator,
-    serve::{ServeConfiguration, serve},
+    serve::{RegisterBackgroundServiceFn, ServeConfiguration, serve},
     service::{
         CatalogStore, SecretStore,
         authn::{BuiltInAuthenticators, get_default_authenticator_from_config},
@@ -34,23 +34,81 @@ pub(crate) async fn serve_default(bind_addr: std::net::SocketAddr) -> anyhow::Re
     let events = EventDispatcher::new(vec![]);
     let authorizer = AuthorizerEnum::init_from_env(server_id).await?;
     let stats = vec![stats];
+    let reencrypt_secrets = match &secrets {
+        SecretsEnum::Postgres(pg)
+            if should_reencrypt_secrets(&lakekeeper_storage_postgres::config::CONFIG) =>
+        {
+            Some(pg.clone())
+        }
+        _ => None,
+    };
+    let resources = ServeResources {
+        stats,
+        events,
+        reencrypt_secrets,
+    };
 
     match authorizer {
         AuthorizerEnum::AllowAll(authz) => {
             tracing::info!("Using AllowAll authorizer");
-            serve_with_authn::<PostgresBackend, _, _>(
-                bind_addr, secrets, catalog, authz, stats, events,
-            )
-            .await
+            serve_with_authn::<PostgresBackend, _, _>(bind_addr, secrets, catalog, authz, resources)
+                .await
         }
         AuthorizerEnum::OpenFGA(authz) => {
             tracing::info!("Using OpenFGA authorizer");
             serve_with_authn::<PostgresBackend, _, _>(
-                bind_addr, secrets, catalog, *authz, stats, events,
+                bind_addr, secrets, catalog, *authz, resources,
             )
             .await
         }
     }
+}
+
+struct ServeResources {
+    stats: Vec<Arc<dyn EndpointStatisticsSink + 'static>>,
+    events: EventDispatcher,
+    reencrypt_secrets: Option<PgSecretsState>,
+}
+
+fn should_reencrypt_secrets(pg: &lakekeeper_storage_postgres::config::DynAppConfig) -> bool {
+    pg.pg_encryption_key_previous
+        .as_deref()
+        .is_some_and(|key| !key.is_empty())
+}
+
+fn reencrypt_previous_key_service<A, C, S>(
+    secrets: PgSecretsState,
+) -> RegisterBackgroundServiceFn<A, C, S>
+where
+    A: Authorizer,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    Box::new(move |service_futures, cancellation_token, _state| {
+        Box::pin(async move {
+            let handle = service_futures.spawn(async move {
+                match secrets.reencrypt_secrets_with_previous_key().await {
+                    Ok(Some(report)) => {
+                        tracing::debug!(?report, "Secret re-encryption pass completed");
+                    }
+                    Ok(None) => {
+                        tracing::info!(
+                            "Secret re-encryption pass skipped: another Lakekeeper instance holds the lock"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "Secret re-encryption pass failed; secrets stored with the previous key remain readable"
+                        );
+                    }
+                }
+                cancellation_token.cancelled().await;
+                Ok(())
+            });
+            Ok(vec![("Secret Re-encryption".to_string(), handle)])
+        })
+    })
 }
 
 async fn serve_with_authn<C: CatalogStore, S: SecretStore, A: Authorizer>(
@@ -58,8 +116,7 @@ async fn serve_with_authn<C: CatalogStore, S: SecretStore, A: Authorizer>(
     secret: S,
     catalog: C::State,
     authz: A,
-    stats: Vec<Arc<dyn EndpointStatisticsSink + 'static>>,
-    events: EventDispatcher,
+    resources: ServeResources,
 ) -> anyhow::Result<()> {
     // A headless worker (serve_http_api disabled) serves no authenticated
     // requests, so it skips the authenticator. It still uses the configured
@@ -81,8 +138,7 @@ async fn serve_with_authn<C: CatalogStore, S: SecretStore, A: Authorizer>(
         catalog,
         authz,
         authentication,
-        stats,
-        events,
+        resources,
     )
     .await
 }
@@ -93,10 +149,18 @@ async fn serve_inner<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authenti
     catalog: C::State,
     authorizer: A,
     authenticator: Option<N>,
-    stats: Vec<Arc<dyn EndpointStatisticsSink + 'static>>,
-    events: EventDispatcher,
+    resources: ServeResources,
 ) -> anyhow::Result<()> {
+    let ServeResources {
+        stats,
+        events,
+        reencrypt_secrets,
+    } = resources;
     let cloud_event_sinks = get_default_cloud_event_backends_from_config().await?;
+    let mut background_services: Vec<RegisterBackgroundServiceFn<A, C, S>> = Vec::new();
+    if let Some(pg_secrets) = reencrypt_secrets {
+        background_services.push(reencrypt_previous_key_service(pg_secrets));
+    }
 
     let config = ServeConfiguration::<C, _, _, _>::builder()
         .bind_addr(bind)
@@ -108,6 +172,7 @@ async fn serve_inner<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authenti
         .modify_router_fn(Some(add_ui_routes))
         .cloud_event_sinks(cloud_event_sinks)
         .event_dispatcher(Some(events))
+        .register_additional_background_services_fn(background_services)
         .build();
 
     serve(config).await
@@ -178,4 +243,21 @@ async fn get_default_catalog_from_config() -> anyhow::Result<(
     ));
 
     Ok((catalog_state, secrets_state, stats_sink))
+}
+
+#[cfg(test)]
+mod tests {
+    use lakekeeper_storage_postgres::config::DynAppConfig;
+
+    use super::*;
+
+    #[test]
+    fn test_should_reencrypt_secrets_only_with_previous_key() {
+        let mut config = DynAppConfig::default();
+        assert!(!should_reencrypt_secrets(&config));
+        config.pg_encryption_key_previous = Some(String::new());
+        assert!(!should_reencrypt_secrets(&config));
+        config.pg_encryption_key_previous = Some("old-key".to_string());
+        assert!(should_reencrypt_secrets(&config));
+    }
 }

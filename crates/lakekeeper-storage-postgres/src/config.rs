@@ -14,6 +14,10 @@ pub static CONFIG: LazyLock<DynAppConfig> = LazyLock::new(get_config);
 pub struct DynAppConfig {
     /// Encryption key used to encrypt secrets at rest in postgres.
     pub pg_encryption_key: String,
+    /// Previous key accepted for decrypting stored secrets. Unset or empty
+    /// disables it.
+    #[serde(default, deserialize_with = "deserialize_non_empty_previous_key")]
+    pub pg_encryption_key_previous: Option<String>,
     pub pg_database_url_read: Option<String>,
     pub pg_database_url_write: Option<String>,
     pub pg_host_r: Option<String>,
@@ -42,6 +46,7 @@ impl Default for DynAppConfig {
     fn default() -> Self {
         Self {
             pg_encryption_key: DEFAULT_ENCRYPTION_KEY.to_string(),
+            pg_encryption_key_previous: None,
             pg_database_url_read: None,
             pg_database_url_write: None,
             pg_host_r: None,
@@ -61,6 +66,13 @@ impl Default for DynAppConfig {
             pg_acquire_timeout: 5,
         }
     }
+}
+
+fn deserialize_non_empty_previous_key<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|key| !key.is_empty()))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -308,6 +320,41 @@ mod tests {
         });
         figment::Jail::expect_with(|_jail| {
             assert_eq!(get_config().pg_schema, None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Error is wide; not worth boxing in test setup.
+    fn test_pg_encryption_key_previous_from_env() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__PG_ENCRYPTION_KEY", "new-key");
+            jail.set_env("LAKEKEEPER_TEST__PG_ENCRYPTION_KEY_PREVIOUS", "old-key");
+            let config = get_config();
+            assert_eq!(config.pg_encryption_key, "new-key");
+            assert_eq!(
+                config.pg_encryption_key_previous.as_deref(),
+                Some("old-key")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Error is wide; not worth boxing in test setup.
+    fn test_pg_encryption_key_previous_unset_is_none() {
+        figment::Jail::expect_with(|_jail| {
+            assert_eq!(get_config().pg_encryption_key_previous, None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Error is wide; not worth boxing in test setup.
+    fn test_pg_encryption_key_previous_empty_is_none() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__PG_ENCRYPTION_KEY_PREVIOUS", "");
+            assert_eq!(get_config().pg_encryption_key_previous, None);
             Ok(())
         });
     }
