@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{Transaction, WarehouseId};
 use crate::{
     ProjectId,
-    api::management::v1::tasks::TaskStatus,
+    api::management::v1::tasks::{TaskAttempt, TaskStatus},
     service::{
         ArcProjectId, CatalogStore, CatalogTaskOps, GenericTableId, GenericTableNamed, TableId,
         TableNamed, TabularId, ViewId, ViewNamed,
@@ -145,6 +145,19 @@ impl RetryDecision {
         Self::GiveUp {
             reason: reason.into(),
         }
+    }
+}
+
+/// The message of an attempt whose heartbeat timed out. A store records such an attempt with
+/// exactly this message, and queues recognise it by it, see [`TaskAttempt::timed_out`].
+pub const ATTEMPT_TIMED_OUT_MESSAGE: &str = "Attempt timed out.";
+
+impl TaskAttempt {
+    /// Whether the attempt's heartbeat timed out. False for the last attempt of a task whose queue
+    /// gave up: its message also has the reason, see [`given_up_message`].
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.message.as_deref() == Some(ATTEMPT_TIMED_OUT_MESSAGE)
     }
 }
 

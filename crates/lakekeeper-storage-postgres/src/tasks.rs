@@ -13,9 +13,9 @@ use lakekeeper::{
         TableId, ViewId,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovedTask,
-            RetryDecision, RetryPolicy, RunningTableTask, RunningTableTasksQueue,
-            RunningTableTasksRequest, ScheduleTaskMetadata,
+            ATTEMPT_TIMED_OUT_MESSAGE, CancelTasksFilter, EnqueueOutcome, FailedAttempt,
+            FailureKind, MovedTask, RetryDecision, RetryPolicy, RunningTableTask,
+            RunningTableTasksQueue, RunningTableTasksRequest, ScheduleTaskMetadata,
             TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE, TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE,
             Task, TaskAttemptId, TaskCheckState, TaskEntity, TaskId, TaskInput,
             TaskIntermediateStatus, TaskMetadata, TaskOutcome, TaskQueueDemand,
@@ -1111,7 +1111,7 @@ async fn fail_timed_out_attempt(
         task_id: timed_out.task_id.into(),
         attempt: timed_out.attempt,
     };
-    let details = "Attempt timed out.";
+    let details = ATTEMPT_TIMED_OUT_MESSAGE;
     let failed = FailedAttempt {
         task_id: id.task_id,
         attempt: id.attempt,
