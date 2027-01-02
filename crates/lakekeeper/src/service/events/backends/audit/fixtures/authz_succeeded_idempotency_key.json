@@ -39,7 +39,8 @@
         "table": "sales.orders"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "idempotency_key": "019684ff-0000-7000-8000-000000000004",

@@ -14,11 +14,15 @@ use serde::{Deserialize, Serialize};
 /// admission gate that would refuse the user.
 /// `determined_by` is empty when the authorizer produces no per-decision
 /// diagnostics (`AllowAll`, OpenFGA) or for a default-deny where no policy
-/// matched.
+/// matched. `evaluation_errors` lists the policies the authorizer skipped
+/// because evaluating them failed; it is empty for an authorizer that reports
+/// none. An authorizer that reports an evaluation error writes the full error
+/// message to its log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     pub allowed: bool,
     pub determined_by: Vec<DeterminingFactor>,
+    pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
 
 impl AuthorizationDecision {
@@ -28,6 +32,7 @@ impl AuthorizationDecision {
         Self {
             allowed: true,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 
@@ -37,15 +42,17 @@ impl AuthorizationDecision {
         Self {
             allowed: false,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 
-    /// A decision carrying the factors that determined it.
+    /// A decision carrying the factors that determined it, and no evaluation errors.
     #[must_use]
     pub fn new(allowed: bool, determined_by: Vec<DeterminingFactor>) -> Self {
         Self {
             allowed,
             determined_by,
+            evaluation_errors: Vec::new(),
         }
     }
 }
@@ -67,6 +74,7 @@ impl From<bool> for AuthorizationDecision {
         Self {
             allowed,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 }
@@ -176,4 +184,52 @@ pub enum PolicyEffect {
     Permit,
     /// The policy denies the action.
     Forbid,
+}
+
+/// A policy the authorizer skipped while deciding the `action` of one entry, because evaluating
+/// it failed.
+///
+/// A skipped `forbid` policy can let a request through. The element names the policy as a
+/// `policy` determining factor does, says what failed, and never carries the error message.
+// The error message is left out because it can hold entity ids, attribute and tag names, and
+// raw values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct PolicyEvaluationError {
+    /// Stable, authorizer-assigned identifier of the policy. Always present.
+    pub policy_id: String,
+    /// Human-facing name the author gave the policy. Not guaranteed unique; absent when the
+    /// author provided none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether the policy permits or forbids.
+    pub effect: PolicyEffect,
+    /// Opaque origin of the policy. Absent when the authorizer cannot attribute a source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// What failed while the policy was evaluated.
+    pub kind: PolicyEvaluationErrorKind,
+}
+
+/// What failed while a policy was evaluated. The set is open: a later release may add a kind.
+#[crate::audit::audit_part(field = "kind")]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema, strum_macros::VariantArray,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyEvaluationErrorKind {
+    /// The policy referred to an entity that does not exist.
+    EntityDoesNotExist,
+    /// The policy read an attribute that does not exist.
+    AttributeDoesNotExist,
+    /// An operation in the policy got a value of the wrong type.
+    TypeError,
+    /// An arithmetic operation in the policy overflowed.
+    IntegerOverflow,
+    /// An extension function the policy called could not be found, or failed.
+    ExtensionFunctionFailed,
+    /// Evaluating the policy reached the authorizer's recursion limit.
+    RecursionLimit,
+    /// Any other failure.
+    Other,
 }

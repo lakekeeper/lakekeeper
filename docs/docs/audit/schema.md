@@ -45,7 +45,7 @@ Every value set has its own definition, and a field holding one of its values po
 
 **An open set** lists its values under `x-audit-values`, next to `"type": "string"`. A later release may add a value without changing `audit_format`, so a validator only checks that the value is a string. A code generator can still read the list. A value not in the list means the record is newer than your schema, not that it is invalid: send it to a default branch and carry on. A value is renamed or removed only in a major version.
 
-**A closed set** lists its values as an `enum`, and a validator enforces it. The closed sets are `decision`, `privilege_scope`, `root_level`, a policy's `effect`, and the kind (`type`) of a `determined_by` entry. A new value in one of them is a major change.
+**A closed set** lists its values as an `enum`, and a validator enforces it. The closed sets are `decision`, `privilege_scope`, `root_level`, a policy's `effect`, and the `type` of a `determined_by` element. A new value in one of them is a major change.
 
 Three fields can hold values from more than one product: `action_name`, `operation` and `outcome`. They are marked `x-audit-open`. Their values are listed in the definitions of the products that contribute them, which `emitters` on the record names.
 

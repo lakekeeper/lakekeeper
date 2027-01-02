@@ -35,7 +35,8 @@
         "server_id": "019684ff-0000-7000-8000-000000000008"
       },
       "allowed": false,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "denied",

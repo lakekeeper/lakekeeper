@@ -1312,12 +1312,20 @@
             "$ref": "#/$defs/DeterminingFactor"
           },
           "description": "The policies or rules that determined the decision. Empty when the authorizer\nreports none. The same shape the management API returns for a check."
+        },
+        "evaluation_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PolicyEvaluationError"
+          },
+          "description": "The policies the authorizer skipped while deciding this entry's `action`, because\nevaluating them failed. Each names the policy as a determining factor does, and what\nfailed. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]`\nwhen the authorizer reports none; every other entry carries `[]`."
         }
       },
       "required": [
         "action",
         "entity",
-        "determined_by"
+        "determined_by",
+        "evaluation_errors"
       ],
       "description": "One entry of `authorizations[]`: which action on which entity was evaluated, for whom,\nwith what result.",
       "x-audit-kind": "part"
@@ -1755,6 +1763,62 @@
       "x-audit-descriptions": {
         "forbid": "The policy denies the action.",
         "permit": "The policy grants the action."
+      }
+    },
+    "PolicyEvaluationError": {
+      "type": "object",
+      "properties": {
+        "policy-id": {
+          "type": "string",
+          "description": "Stable, authorizer-assigned identifier of the policy. Always present."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-facing name the author gave the policy. Not guaranteed unique; absent when the\nauthor provided none."
+        },
+        "effect": {
+          "$ref": "#/$defs/PolicyEffect",
+          "description": "Whether the policy permits or forbids."
+        },
+        "source": {
+          "type": "string",
+          "description": "Opaque origin of the policy. Absent when the authorizer cannot attribute a source."
+        },
+        "kind": {
+          "$ref": "#/$defs/PolicyEvaluationErrorKind",
+          "description": "What failed while the policy was evaluated."
+        }
+      },
+      "required": [
+        "policy-id",
+        "effect",
+        "kind"
+      ],
+      "description": "A policy the authorizer skipped while deciding the `action` of one entry, because evaluating\nit failed.\n\nA skipped `forbid` policy can let a request through. The element names the policy as a\n`policy` determining factor does, says what failed, and never carries the error message.",
+      "x-audit-kind": "part"
+    },
+    "PolicyEvaluationErrorKind": {
+      "type": "string",
+      "description": "Values of `kind`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "attribute_does_not_exist",
+        "entity_does_not_exist",
+        "extension_function_failed",
+        "integer_overflow",
+        "other",
+        "recursion_limit",
+        "type_error"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "kind",
+      "x-audit-descriptions": {
+        "attribute_does_not_exist": "The policy read an attribute that does not exist.",
+        "entity_does_not_exist": "The policy referred to an entity that does not exist.",
+        "extension_function_failed": "An extension function the policy called could not be found, or failed.",
+        "integer_overflow": "An arithmetic operation in the policy overflowed.",
+        "other": "Any other failure.",
+        "recursion_limit": "Evaluating the policy reached the authorizer's recursion limit.",
+        "type_error": "An operation in the policy got a value of the wrong type."
       }
     },
     "PrincipalScope": {
