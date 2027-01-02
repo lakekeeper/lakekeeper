@@ -53,12 +53,13 @@ If Lakekeeper cannot evaluate a table, it stores the status `evaluation-failed` 
 
 - `encrypted`: the table uses Iceberg native encryption, so Lakekeeper cannot read its manifests.
 - `time-limit`: the evaluation took longer than `max-run-seconds` (see [Warehouse Settings](#warehouse-settings)).
+- `worker-lost`: the worker stopped twice while it evaluated the table. Often the process ran out of memory. A restart of the pod, a long database outage or another table evaluated at the same time can also be the cause.
 - `missing-file-size`: a file in the metadata has no valid file size.
 - `metadata-unreadable`: Lakekeeper cannot parse a manifest list or a manifest, or one of them is outside the table location. Lakekeeper reads only files inside the table location.
 - `metadata-too-large`: a manifest list or a manifest contains a part, such as its schema, that is larger than Lakekeeper accepts. This does not mean that the file is broken.
 - `metadata-missing`: the metadata file, the manifest list or a manifest does not exist.
 
-Lakekeeper does not try again by itself after such a failure. It evaluates the table again after a later commit, or when you [start an evaluation](#evaluate-a-table-now), for example after you raise `max-run-seconds` or restore a missing file.
+Lakekeeper does not try again by itself after such a failure. It evaluates the table again after a later commit, or when you [start an evaluation](#evaluate-a-table-now), for example after you raise `max-run-seconds` or restore a missing file. After `worker-lost`, first check whether the pods were killed for lack of memory.
 
 ## Turn Table Health On or Off
 
@@ -95,7 +96,7 @@ Lakekeeper evaluates a table in these cases:
 - **After you turn the warehouse switch on.** Lakekeeper evaluates all tables of the warehouse where table health is on. It spreads the start of these evaluations over 1 hour.
 - **When you start an evaluation yourself.** You can [evaluate one table](#evaluate-a-table-now) or [all tables of a warehouse](#evaluate-all-tables-of-a-warehouse).
 
-The wait after an evaluation grows with the time the evaluation took: from 1 hour after an evaluation of 10 seconds or less to 24 hours after an evaluation of 4 minutes or more. Thus, Lakekeeper evaluates a large table less often than a small one. After an evaluation that hit the time limit, the wait is 24 hours.
+The wait after an evaluation grows with the time the evaluation took: from 1 hour after an evaluation of 10 seconds or less to 24 hours after an evaluation of 4 minutes or more. Thus, Lakekeeper evaluates a large table less often than a small one. After an evaluation that failed with `time-limit` or `worker-lost`, the wait is 24 hours.
 
 Lakekeeper does not evaluate tables on a fixed schedule. A table that does not change keeps its last result, even if its snapshots are past their retention by now. To check such a table, [evaluate it now](#evaluate-a-table-now).
 
