@@ -1350,6 +1350,81 @@ pub struct DebugConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AuditConfig {
     pub tracing: AuditTracingConfig,
+    #[serde(default)]
+    pub webhook: Option<AuditWebhookConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, veil::Redact)]
+pub(crate) struct AuditWebhookConfig {
+    #[redact]
+    pub url: Url,
+    /// Static headers sent with every request, as a JSON object string in the environment.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_webhook_headers",
+        serialize_with = "serialize_webhook_headers"
+    )]
+    #[redact]
+    pub headers: HashMap<String, String>,
+    #[serde(
+        default = "audit_webhook_timeout_default",
+        deserialize_with = "seconds_to_std_duration",
+        serialize_with = "serialize_std_duration_as_ms"
+    )]
+    pub timeout: Duration,
+    #[serde(default = "audit_webhook_max_retries_default")]
+    pub max_retries: u32,
+    #[serde(default = "audit_webhook_queue_size_default")]
+    pub queue_size: usize,
+}
+
+fn audit_webhook_timeout_default() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn audit_webhook_max_retries_default() -> u32 {
+    2
+}
+
+fn audit_webhook_queue_size_default() -> usize {
+    1024
+}
+
+const WEBHOOK_HEADERS_SHAPE_ERROR: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+
+fn deserialize_webhook_headers<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let headers: HashMap<String, String> = match value {
+        None | Some(serde_json::Value::Null) => HashMap::new(),
+        Some(serde_json::Value::String(raw)) => serde_json::from_str(&raw)
+            .map_err(|_| serde::de::Error::custom(WEBHOOK_HEADERS_SHAPE_ERROR))?,
+        Some(other) => serde_json::from_value(other)
+            .map_err(|_| serde::de::Error::custom(WEBHOOK_HEADERS_SHAPE_ERROR))?,
+    };
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(headers.len());
+    for name in headers.keys() {
+        if let Some(existing) = seen.insert(name.to_ascii_lowercase(), name.as_str()) {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate audit webhook header name: `{existing}` and `{name}` differ only in letter case"
+            )));
+        }
+    }
+    Ok(headers)
+}
+
+fn serialize_webhook_headers<S>(
+    headers: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde_json::to_string(headers)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1780,6 +1855,7 @@ impl Default for DynAppConfig {
                     include_role_source_id: true,
                     record_vended_credentials: false,
                 },
+                webhook: None,
             },
             maintenance_mode: MaintenanceMode::Off,
         }
@@ -3507,6 +3583,188 @@ mod test {
             jail.set_env("LAKEKEEPER_TEST__AUDIT__TRACING__ENABLED", "true");
             let config = get_config();
             assert!(config.audit.tracing.enabled);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_audit_webhook_config() {
+        figment::Jail::expect_with(|_jail| {
+            let config = get_config();
+            assert_eq!(config.audit.webhook, None);
+            Ok(())
+        });
+
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__URL",
+                "https://audit.example.test/hook",
+            );
+            let config = get_config();
+            assert_eq!(
+                config.audit.webhook,
+                Some(AuditWebhookConfig {
+                    url: Url::parse("https://audit.example.test/hook").unwrap(),
+                    headers: HashMap::new(),
+                    timeout: Duration::from_secs(5),
+                    max_retries: 2,
+                    queue_size: 1024,
+                })
+            );
+            Ok(())
+        });
+
+        figment::Jail::expect_with(|jail| {
+            let url = "https://audit-user:s3cr3t-pass@example.test/hook?token=tok-9f8e7d";
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__URL", url);
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__HEADERS",
+                r#"{"Authorization":"Bearer secret-token","X-Api-Key":"key-value"}"#,
+            );
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__TIMEOUT", "2s");
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__MAX_RETRIES", "4");
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__QUEUE_SIZE", "64");
+            let config = get_config();
+            let webhook = config.audit.webhook.expect("webhook configured");
+            assert_eq!(
+                webhook,
+                AuditWebhookConfig {
+                    url: Url::parse(url).unwrap(),
+                    headers: HashMap::from([
+                        (
+                            "Authorization".to_string(),
+                            "Bearer secret-token".to_string()
+                        ),
+                        ("X-Api-Key".to_string(), "key-value".to_string()),
+                    ]),
+                    timeout: Duration::from_secs(2),
+                    max_retries: 4,
+                    queue_size: 64,
+                }
+            );
+            let debug = format!("{webhook:?}");
+            assert!(!debug.contains("secret-token"));
+            assert!(!debug.contains("key-value"));
+            assert!(!debug.contains("audit-user"));
+            assert!(!debug.contains("s3cr3t-pass"));
+            assert!(!debug.contains("tok-9f8e7d"));
+            Ok(())
+        });
+    }
+
+    #[derive(Deserialize)]
+    struct WebhookHeadersWrapper {
+        #[serde(deserialize_with = "deserialize_webhook_headers")]
+        headers: HashMap<String, String>,
+    }
+
+    fn parse_webhook_headers(json: &str) -> Result<HashMap<String, String>, serde_json::Error> {
+        serde_json::from_str::<WebhookHeadersWrapper>(json).map(|wrapper| wrapper.headers)
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_reject_case_insensitive_duplicates_from_json_map() {
+        let err = parse_webhook_headers(r#"{"headers":{"Authorization":"a","authorization":"b"}}"#)
+            .expect_err("duplicate header names must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("duplicate audit webhook header name"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Authorization") && message.contains("authorization"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_reject_case_insensitive_duplicates_from_json_string() {
+        let err = parse_webhook_headers(
+            r#"{"headers":"{\"Authorization\":\"a\",\"authorization\":\"b\"}"}"#,
+        )
+        .expect_err("duplicate header names must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("duplicate audit webhook header name"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Authorization") && message.contains("authorization"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_accept_distinct_names() {
+        let headers = parse_webhook_headers(
+            r#"{"headers":"{\"Authorization\":\"Bearer token\",\"X-Api-Key\":\"key-value\"}"}"#,
+        )
+        .expect("distinct header names must load");
+        assert_eq!(
+            headers,
+            HashMap::from([
+                ("Authorization".to_string(), "Bearer token".to_string()),
+                ("X-Api-Key".to_string(), "key-value".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_wrong_shape_errors_do_not_echo_values() {
+        const EXPECTED: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+        let cases = [
+            // Serialized JSON string where the map is expected.
+            r#"{"headers":"\"Bearer secret-token\""}"#,
+            // Type mismatch inside the object: numeric value.
+            r#"{"headers":{"Authorization":987654321}}"#,
+            r#"{"headers":"{\"Authorization\":987654321}"}"#,
+            // Wrong top-level shapes.
+            r#"{"headers":["Bearer secret-token"]}"#,
+            r#"{"headers":"Bearer secret-token"}"#,
+        ];
+        for case in cases {
+            let err = parse_webhook_headers(case).expect_err("wrong shape must be rejected");
+            let message = err.to_string();
+            assert!(message.starts_with(EXPECTED), "case: {case}: {message}");
+            assert!(!message.contains("secret-token"), "case: {case}: {message}");
+            assert!(!message.contains("987654321"), "case: {case}: {message}");
+        }
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_config_errors_do_not_echo_values() {
+        const EXPECTED: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+        let cases = [
+            // Serialized JSON string where the map is expected.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":"\"Bearer secret-token\""}}"#,
+            // Type mismatch inside the object: numeric value.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":{"Authorization":987654321}}}"#,
+            // Wrong top-level shape.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":["Bearer secret-token"]}}"#,
+        ];
+        for case in cases {
+            let err = serde_json::from_str::<AuditConfig>(case)
+                .expect_err("wrong headers shape must stop config loading");
+            let message = err.to_string();
+            assert!(message.starts_with(EXPECTED), "{case}: {message}");
+            assert!(!message.contains("secret-token"), "{case}: {message}");
+            assert!(!message.contains("987654321"), "{case}: {message}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate audit webhook header name")]
+    fn test_audit_webhook_config_rejects_case_insensitive_duplicate_headers() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__URL",
+                "https://audit.example.test/hook",
+            );
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__HEADERS",
+                r#"{"Authorization":"a","authorization":"b"}"#,
+            );
+            let _config = get_config();
             Ok(())
         });
     }

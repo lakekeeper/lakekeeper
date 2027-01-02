@@ -14,6 +14,10 @@ pub mod render;
 pub mod schema;
 pub mod shapes;
 pub mod sink;
+#[cfg(feature = "router")]
+mod webhook;
+#[cfg(feature = "router")]
+pub(crate) use webhook::{WebhookSink, validate_audit_webhook};
 #[cfg(any(test, feature = "test-utils"))]
 pub mod validate;
 

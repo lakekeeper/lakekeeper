@@ -1,3 +1,5 @@
+#[cfg(feature = "router")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use assert_json_diff::{CompareMode, Config, assert_json_matches_no_panic};
@@ -1928,6 +1930,40 @@ fn a_listener_hands_each_record_to_its_dispatch() {
         vec![RecordType::Replay]
     );
     assert_eq!(log_lines, Vec::<serde_json::Value>::new());
+}
+
+/// A sink that counts how often it was shut down.
+#[cfg(feature = "router")]
+#[derive(Debug, Default)]
+struct ShutdownCountingSink(AtomicUsize);
+
+impl AuditSink for ShutdownCountingSink {
+    fn name(&self) -> &'static str {
+        "shutdown-counting"
+    }
+
+    fn deliver(&self, _delivery: &AuditDelivery) {}
+
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+}
+
+/// A dispatch shuts down every sink it holds.
+#[cfg(feature = "router")]
+#[tokio::test]
+async fn audit_dispatch_shutdown_calls_every_sink_once() {
+    let first = Arc::new(ShutdownCountingSink::default());
+    let second = Arc::new(ShutdownCountingSink::default());
+    let sinks: Vec<ArcAuditSink> = vec![first.clone(), second.clone(), Arc::new(LogSink)];
+    let dispatch = AuditDispatch::new(sinks);
+
+    dispatch.shutdown().await;
+
+    assert_eq!(first.0.load(Ordering::SeqCst), 1);
+    assert_eq!(second.0.load(Ordering::SeqCst), 1);
 }
 
 /// A denial is written before `record_early_authorization_failure` returns, so a shutdown right
