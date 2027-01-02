@@ -795,7 +795,8 @@ pub enum RequestedTask {
     Refused(AuthZError),
 }
 
-/// An action on a table. The call that carries it names the principal it is decided for.
+/// An action on a table, or an [`AuthorizerQuestion`](super::AuthorizerQuestion) about one. The
+/// call that carries it names the principal an action is decided for.
 pub struct ActionOnTable<'a, I: AuthZTableInfo, A> {
     pub info: &'a I,
     pub action: A,
@@ -819,7 +820,8 @@ impl<I: AuthZTableInfo, A> std::fmt::Debug for ActionOnTable<'_, I, A> {
     }
 }
 
-/// An action on a view. The call that carries it names the principal it is decided for.
+/// An action on a view, or an [`AuthorizerQuestion`](super::AuthorizerQuestion) about one. The
+/// call that carries it names the principal an action is decided for.
 pub struct ActionOnView<'a, I: AuthZViewInfo, A> {
     pub info: &'a I,
     pub action: A,
@@ -843,8 +845,8 @@ impl<I: AuthZViewInfo, A> std::fmt::Debug for ActionOnView<'_, I, A> {
     }
 }
 
-/// An action on a generic table. The call that carries it names the principal it is decided
-/// for.
+/// An action on a generic table, or an [`AuthorizerQuestion`](super::AuthorizerQuestion) about
+/// one. The call that carries it names the principal an action is decided for.
 pub struct ActionOnGenericTable<'a, I: AuthZGenericTableInfo, A> {
     pub info: &'a I,
     pub action: A,

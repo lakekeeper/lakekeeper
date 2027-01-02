@@ -1361,7 +1361,8 @@ where
     ///
     /// Call this from batch-style endpoints (e.g. `introspect_permissions`)
     /// where the audit-relevant unit of work is each inner check, not the
-    /// wrapping API call. When unset, the emit path synthesises one entry
+    /// wrapping API call, and from a check that records the policies of its
+    /// decision (`assume_role`). When unset, the emit path synthesises one entry
     /// per (entity, action) pair from the context's existing fields.
     pub fn set_authorizations(&mut self, authorizations: Vec<Authorization>) {
         self.authorizations_override = Some(authorizations);

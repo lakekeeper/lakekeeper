@@ -14,8 +14,9 @@ use crate::{
 ///
 /// Every emitted authorization event carries an `authorizations` array with at
 /// least one entry. Single-check events produce a length-1 array synthesised
-/// from the event's top-level fields; batch-style events (e.g.
-/// `introspect_permissions`) populate one entry per inner check via
+/// from the event's top-level fields. Batch-style events (e.g.
+/// `introspect_permissions`) populate one entry per inner check, and the
+/// `assume_role` check its one entry with the policies, via
 /// [`crate::service::events::context::APIEventContext::set_authorizations`].
 ///
 /// Each entry is self-contained on purpose — log consumers should not have

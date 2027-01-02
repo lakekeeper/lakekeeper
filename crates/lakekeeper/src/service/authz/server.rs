@@ -9,7 +9,9 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogServerAction,
             IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedRole,
@@ -187,22 +189,30 @@ pub trait AuthZServerOps: Authorizer {
         for_user: Option<&UserOrRole>,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<(Self::ServerAction, _)> = actions
+        let actions: Vec<(((), Self::ServerAction), _)> = actions
             .iter()
-            .map(|action| (action.clone().into(), AccessCheckFacts::CONTROL_PLANE))
+            .map(|action| (((), action.clone().into()), AccessCheckFacts::CONTROL_PLANE))
             .collect();
-        are_allowed_actions(
+        let kind = ObjectKind {
+            name: "server",
+            id: |(): &()| self.server_id().to_string(),
+        };
+        are_allowed_actions_on_objects(
             metadata,
             None,
             ActingPrincipal::for_user(for_user),
-            "server",
+            kind,
             actions,
-            |undecided, principal| {
+            |questions, principal| {
+                let questions: Vec<_> = questions
+                    .into_iter()
+                    .map(|((), question)| question)
+                    .collect();
                 Box::pin(async move {
                     self.are_allowed_server_actions_impl(
                         metadata,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                     )
                     .await
                 })
@@ -230,23 +240,28 @@ pub trait AuthZServerOps: Authorizer {
         }
     }
 
+    /// Whether the request may act as `actor`, and the decision on the role that `actor`
+    /// assumes, for the audit record. The decision is `None` for an actor without a role, and
+    /// if the authorizer returned an error.
     async fn check_actor(
         &self,
         actor: &Actor,
         request_metadata: &RequestMetadata,
-    ) -> Result<(), CheckActorError> {
+    ) -> (Option<AuthorizationDecision>, Result<(), CheckActorError>) {
         match actor {
-            Actor::Principal(_user_id) => Ok(()),
-            Actor::Anonymous => Ok(()),
+            Actor::Principal(_) | Actor::Anonymous => (None, Ok(())),
             Actor::Role {
                 principal,
                 assumed_role,
             } => {
-                let assume_role_allowed = self
+                let decision = match self
                     .check_assume_role_impl(principal, assumed_role, request_metadata)
-                    .await?;
-
-                if assume_role_allowed {
+                    .await
+                {
+                    Ok(decision) => decision,
+                    Err(error) => return (None, Err(error.into())),
+                };
+                let result = if decision.allowed {
                     Ok(())
                 } else {
                     Err(AssumeRoleForbidden::new(UserProvidedRole::Ident {
@@ -254,7 +269,8 @@ pub trait AuthZServerOps: Authorizer {
                         ident: assumed_role.ident_arc(),
                     })
                     .into())
-                }
+                };
+                (Some(decision), result)
             }
         }
     }

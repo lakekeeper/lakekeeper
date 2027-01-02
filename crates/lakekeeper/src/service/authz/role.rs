@@ -10,7 +10,9 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogRoleAction,
             IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            access_check::{
+                AccessCheckFacts, ActingPrincipal, ObjectKind, are_allowed_actions_on_objects,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -223,18 +225,22 @@ pub trait AuthZRoleOps: Authorizer {
                 )
             })
             .collect();
-        are_allowed_actions(
+        let kind = ObjectKind {
+            name: "role",
+            id: |role: &&Role| role.id.to_string(),
+        };
+        are_allowed_actions_on_objects(
             metadata,
             None,
             ActingPrincipal::for_user(for_user),
-            "role",
+            kind,
             actions,
-            |undecided, principal| {
+            |questions, principal| {
                 Box::pin(async move {
                     self.are_allowed_role_actions_impl(
                         metadata,
                         principal.user.as_ref(),
-                        &undecided,
+                        &questions,
                     )
                     .await
                 })

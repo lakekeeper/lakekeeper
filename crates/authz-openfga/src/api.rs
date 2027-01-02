@@ -3110,7 +3110,7 @@ mod tests {
             service::{
                 ArcProjectId, ResolvedWarehouse, Role,
                 authn::UserId,
-                authz::{Authorizer, NamespaceParent},
+                authz::{Authorizer, AuthorizerQuestion, NamespaceParent},
                 events::EventListener,
             },
             tokio,
@@ -3252,7 +3252,12 @@ mod tests {
                     &HashMap::new(),
                     &namespaces
                         .iter()
-                        .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
+                        .map(|ns| {
+                            (
+                                &ns.namespace,
+                                AuthorizerQuestion::Action(AllNamespaceRelations::CanDelete),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                     &TagsOfRequestedObjects::default(),
                 )
@@ -3277,7 +3282,12 @@ mod tests {
                     &HashMap::new(),
                     &namespaces
                         .iter()
-                        .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
+                        .map(|ns| {
+                            (
+                                &ns.namespace,
+                                AuthorizerQuestion::Action(AllNamespaceRelations::CanDelete),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                     &TagsOfRequestedObjects::default(),
                 )
@@ -3726,7 +3736,12 @@ mod tests {
 
             let actions: Vec<_> = warehouses
                 .iter()
-                .map(|w| (w, AllWarehouseRelation::CanGetMetadata))
+                .map(|w| {
+                    (
+                        w,
+                        AuthorizerQuestion::Action(AllWarehouseRelation::CanGetMetadata),
+                    )
+                })
                 .collect();
 
             let results = authorizer
@@ -3786,7 +3801,12 @@ mod tests {
 
             let actions: Vec<_> = namespaces
                 .iter()
-                .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
+                .map(|ns| {
+                    (
+                        &ns.namespace,
+                        AuthorizerQuestion::Action(AllNamespaceRelations::CanDelete),
+                    )
+                })
                 .collect();
 
             let results = authorizer
@@ -3842,7 +3862,12 @@ mod tests {
 
             let actions = project_ids
                 .iter()
-                .map(|p| (p, AllProjectRelations::CanGetMetadata))
+                .map(|p| {
+                    (
+                        p,
+                        AuthorizerQuestion::Action(AllProjectRelations::CanGetMetadata),
+                    )
+                })
                 .collect::<Vec<_>>();
 
             let results = authorizer
@@ -3877,7 +3902,12 @@ mod tests {
 
             let actions: Vec<_> = namespaces
                 .iter()
-                .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
+                .map(|ns| {
+                    (
+                        &ns.namespace,
+                        AuthorizerQuestion::Action(AllNamespaceRelations::CanDelete),
+                    )
+                })
                 .collect();
 
             let results = authorizer
@@ -3935,7 +3965,12 @@ mod tests {
 
             let actions: Vec<_> = namespaces
                 .iter()
-                .map(|ns| (&ns.namespace, AllNamespaceRelations::CanGetMetadata))
+                .map(|ns| {
+                    (
+                        &ns.namespace,
+                        AuthorizerQuestion::Action(AllNamespaceRelations::CanGetMetadata),
+                    )
+                })
                 .collect();
 
             let results = authorizer
