@@ -44,6 +44,7 @@ mod migration;
 mod models;
 mod reconcile;
 mod relations;
+mod role_subject;
 mod token_file;
 mod tuples;
 

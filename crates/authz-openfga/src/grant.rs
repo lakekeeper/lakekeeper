@@ -27,9 +27,9 @@ use lakekeeper::{
         AppliedGrants, ApplyGrantsError, AuthorizationDecision, CatalogGenericTableAction,
         CatalogNamespaceAction, CatalogProjectAction, CatalogServerAction, CatalogTableAction,
         CatalogTagAction, CatalogViewAction, CatalogWarehouseAction, GrantAuthorityCheck,
-        GrantFilter, GrantListingNotImplemented, GrantNotSupported, GrantOp, GrantResource,
-        GrantRow, GrantSpec, IsAllowedActionError, ListGrantsError, ListGrantsResultPage,
-        MalformedGrant, ManagesGrants, PrivilegeDescriptor, ResourceType, UserOrRole, UserOrRoleId,
+        GrantFilter, GrantListingNotImplemented, GrantOp, GrantResource, GrantRow, GrantSpec,
+        IsAllowedActionError, ListGrantsError, ListGrantsResultPage, MalformedGrant, ManagesGrants,
+        PrivilegeDescriptor, ResourceType, UserOrRole, UserOrRoleId,
     },
 };
 use openfga_client::client::{
@@ -307,34 +307,6 @@ pub(crate) fn grant_object(authorizer: &OpenFGAAuthorizer, resource: &GrantResou
     }
 }
 
-/// Below the warehouse, managed access has no public userset, so a request made under
-/// an assumed role cannot be evaluated. Same restriction the assignments API applies.
-fn assumed_role_restriction(
-    metadata: &RequestMetadata,
-    resource: &GrantResource,
-) -> Result<(), GrantNotSupported> {
-    let assumed_role = matches!(
-        metadata.actor(),
-        lakekeeper::service::Actor::Role {
-            principal: _,
-            assumed_role: _
-        }
-    );
-    let below_warehouse = matches!(
-        resource,
-        GrantResource::Namespace { .. }
-            | GrantResource::Table { .. }
-            | GrantResource::View { .. }
-            | GrantResource::GenericTable { .. }
-    );
-    if assumed_role && below_warehouse {
-        return Err(GrantNotSupported::new(
-            "Granting or revoking below the warehouse is not supported while acting under an assumed role",
-        ));
-    }
-    Ok(())
-}
-
 /// The tuples to check for `checks`, and the item each check takes its answer from.
 ///
 /// Keeps the request dense. A privilege this level cannot grant gets no tuple at all
@@ -445,14 +417,10 @@ impl ManagesGrants for OpenFGAAuthorizer {
     /// emit events, so the `OpenFGA` arm may emit an event for a no-op.
     async fn apply_grants(
         &self,
-        metadata: &RequestMetadata,
+        _metadata: &RequestMetadata,
         writes: &[GrantSpec],
         deletes: &[GrantSpec],
     ) -> Result<AppliedGrants, ApplyGrantsError> {
-        for spec in writes.iter().chain(deletes) {
-            assumed_role_restriction(metadata, &spec.resource)?;
-        }
-
         // `created` is built in this loop rather than from `writes`, so a spec with no
         // relation cannot be reported as created without a tuple having been written.
         // The delete side below is built the same way, for the same reason.

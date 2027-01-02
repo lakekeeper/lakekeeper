@@ -1118,20 +1118,13 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
         PermissionAction::CanSetManagedAccess,
     );
 
-    // Below the warehouse, managed access cannot be evaluated for a role, as for grants.
-    let authz_result = if matches!(event_ctx.request_metadata().actor(), Actor::Role { .. }) {
-        Err(OpenFGAError::NotSupportedWithAssumedRole(
-            "Changing managed access of a namespace",
-        ))
-    } else {
-        authorizer
-            .require_action(
-                event_ctx.request_metadata(),
-                AllNamespaceRelations::CanSetManagedAccess,
-                &namespace_id.to_openfga(),
-            )
-            .await
-    };
+    let authz_result = authorizer
+        .require_action(
+            event_ctx.request_metadata(),
+            AllNamespaceRelations::CanSetManagedAccess,
+            &namespace_id.to_openfga(),
+        )
+        .await;
 
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -2889,21 +2882,6 @@ async fn check_assignment_writes<RA: Assignment>(
         )
         .collect::<HashSet<_>>();
 
-    if matches!(
-        actor,
-        Actor::Role {
-            principal: _,
-            assumed_role: _
-        }
-    ) && (object.starts_with("namespace:")
-        || object.starts_with("lakekeeper_table")
-        || object.starts_with("lakekeeper_view")
-        || object.starts_with("lakekeeper_generic_table"))
-    {
-        // Currently not supported as we are missing public usersets for managed access
-        return Err(OpenFGAError::GrantRoleWithAssumedRole);
-    }
-
     futures::future::try_join_all(grant_relations.iter().map(|relation| async {
         let key = CheckRequestTupleKey {
             user: openfga_actor.clone(),
@@ -2966,7 +2944,7 @@ async fn get_managed_access<T: OpenFgaEntity>(
         .read(
             2,
             ReadRequestTupleKey {
-                user: String::new(),
+                user: "user:*".to_string(),
                 relation: AllNamespaceRelations::ManagedAccess.to_string(),
                 object: entity.to_openfga(),
             },
@@ -2987,20 +2965,12 @@ async fn set_managed_access<T: OpenFgaEntity>(
         return Ok(());
     }
 
-    let tuples = vec![
-        TupleKey {
-            user: "user:*".to_string(),
-            relation: AllNamespaceRelations::ManagedAccess.to_string(),
-            object: entity.to_openfga(),
-            condition: None,
-        },
-        TupleKey {
-            user: "role:*".to_string(),
-            relation: AllNamespaceRelations::ManagedAccess.to_string(),
-            object: entity.to_openfga(),
-            condition: None,
-        },
-    ];
+    let tuples = vec![TupleKey {
+        user: "user:*".to_string(),
+        relation: AllNamespaceRelations::ManagedAccess.to_string(),
+        object: entity.to_openfga(),
+        condition: None,
+    }];
 
     if managed {
         authorizer.write(Some(tuples), None).await?;
@@ -3689,6 +3659,49 @@ mod tests {
                 .unwrap();
         }
 
+        async fn stored_managed_access_users(
+            authorizer: &OpenFGAAuthorizer,
+            namespace_id: NamespaceId,
+        ) -> Vec<String> {
+            authorizer
+                .read_all(Some(ReadRequestTupleKey {
+                    user: String::new(),
+                    relation: AllNamespaceRelations::ManagedAccess.to_string(),
+                    object: namespace_id.to_openfga(),
+                }))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|t| t.key)
+                .map(|k| k.user)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn managed_access_is_stored_only_as_the_user_wildcard() {
+            let (_, authorizer) = authorizer_for_empty_store().await;
+            let namespace_id = NamespaceId::from(Uuid::now_v7());
+            set_managed_access(authorizer.clone(), &namespace_id, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_managed_access_users(&authorizer, namespace_id).await,
+                vec!["user:*".to_string()]
+            );
+            set_managed_access(authorizer.clone(), &namespace_id, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_managed_access_users(&authorizer, namespace_id).await,
+                Vec::<String>::new()
+            );
+            assert!(
+                !get_managed_access(&authorizer, &namespace_id)
+                    .await
+                    .unwrap()
+            );
+        }
+
         /// Test batch warehouse authorization with mixed permissions
         #[tokio::test]
         #[tracing_test::traced_test]
@@ -4049,21 +4062,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            // // User A grants select on namespace- should succeed (no managed access yet)
-            // Currently unsupported as the userset check for ownership does not support the public tuple
-            // role:*
-            // This worked with OpenFGA < 1.8.13
-            // checked_write(
-            //     authorizer.clone(),
-            //     &actor,
-            //     vec![NamespaceAssignment::Select(
-            //         UserId::new_unchecked("oidc", &Uuid::now_v7().to_string()).into(),
-            //     )],
-            //     vec![],
-            //     &namespace_id.to_openfga(),
-            // )
-            // .await
-            // .unwrap();
+            // User A grants select on namespace - should succeed (no managed access yet)
+            checked_write(
+                authorizer.clone(),
+                &actor,
+                vec![NamespaceAssignment::Select(
+                    UserId::new_unchecked("oidc", &Uuid::now_v7().to_string()).into(),
+                )],
+                vec![],
+                &namespace_id.to_openfga(),
+            )
+            .await
+            .expect("a role owner may grant select before managed access is enabled");
 
             // Set warehouse to managed access
             set_managed_access(authorizer.clone(), &warehouse_id, true)
@@ -4091,7 +4101,7 @@ mod tests {
                 result.is_err(),
                 "User A should NOT be able to grant select when warehouse has managed access enabled"
             );
-            let result = checked_write(
+            let err = checked_write(
                 authorizer.clone(),
                 &actor,
                 vec![NamespaceAssignment::Select(
@@ -4100,10 +4110,12 @@ mod tests {
                 vec![],
                 &namespace_id.to_openfga(),
             )
-            .await;
+            .await
+            .expect_err("managed access denies the grant for the role");
             assert!(
-                result.is_err(),
-                "User A with assumed role should NOT be able to grant select when warehouse has managed access enabled"
+                matches!(&err, OpenFGAError::Unauthorized { relation, .. }
+                    if relation == &AllNamespaceRelations::CanGrantSelect.to_string()),
+                "the model must deny can_grant_select once managed access applies to the role: {err:?}"
             );
         }
 
