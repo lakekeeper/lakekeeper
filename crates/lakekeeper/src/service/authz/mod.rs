@@ -864,6 +864,12 @@ impl SubtreeResourceTypes {
     }
 }
 
+impl From<ResourceType> for SubtreeResourceTypes {
+    fn from(kind: ResourceType) -> Self {
+        Self(BTreeSet::from([kind]))
+    }
+}
+
 impl TryFrom<BTreeSet<ResourceType>> for SubtreeResourceTypes {
     type Error = NoSubtreeResourceTypes;
 
