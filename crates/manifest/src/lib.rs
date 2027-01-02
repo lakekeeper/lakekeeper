@@ -19,3 +19,5 @@ pub mod manifest_rewrite;
 pub mod parse_gate;
 pub mod progress_tracker;
 pub mod task;
+
+pub use avro_file::limit_avro_memory;

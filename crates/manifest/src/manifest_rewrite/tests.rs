@@ -19,10 +19,10 @@ use crate::{
     manifest_decode::tests::{
         LIST_PATH, LIST_SCHEMA, MANIFEST_PATH, PATH_FIELD, Partitioning, avro_file, codecs,
         define_named_types_repeatedly, deflate_bomb, entry, entry_schema,
-        list_cut_short_inside_a_union_index, list_entries, list_record, manifest, manifest_kinds,
-        manifest_list, manifest_with_refused_schema, manifests_cut_short_in_an_optional_string,
-        partition_spec, raw_avro_file, record, reencoded, rename_fields, sized, stats,
-        table_schema, visited, with_blocks, with_schema,
+        list_cut_short_inside_a_union_index, list_entries, list_of, list_record, manifest,
+        manifest_kinds, manifest_list, manifest_with_refused_schema,
+        manifests_cut_short_in_an_optional_string, partition_spec, raw_avro_file, record,
+        reencoded, rename_fields, sized, stats, table_schema, visited, with_blocks, with_schema,
     },
 };
 
@@ -689,6 +689,20 @@ async fn refuses_the_files_the_readers_refuse() {
 }
 
 #[test]
+fn a_list_whose_entries_take_too_much_memory_is_too_large() {
+    let bytes = list_of(1, 1_823_611, 0);
+    assert_eq!(
+        parts(&unchanged_list(&bytes).unwrap_err()),
+        (
+            ParseErrorKind::TooLarge,
+            "Manifest List",
+            "the entries of the manifest list take more than 335544320 bytes of memory",
+            LIST_PATH
+        )
+    );
+}
+
+#[test]
 fn a_null_content_is_data_and_an_undefined_one_is_none() {
     let content_field = r#"{"name": "content", "type": ["null", "int"], "field-id": 134}"#;
     let entries: Vec<_> = [None, Some(0), Some(1), Some(2), Some(9)]
@@ -915,7 +929,7 @@ fn bound_accessors_fail_on_bounds_they_cannot_read() {
             "lower_bounds",
             array(&format!(r#"["null", {int_bytes}]"#)),
             Value::Array(vec![some(bound(path_column(), path(0))), null()]),
-            "holds an entry that is not a record: Union(0, Null)",
+            "holds an entry that is not a record: Null",
             true,
         ),
     ];
@@ -1073,8 +1087,7 @@ fn referenced_data_file_accessors_fail_on_a_value_that_is_not_a_string() {
     let error = (
         ParseErrorKind::Invalid,
         "Manifest (Avro)",
-        "field `data_file.referenced_data_file` is not a string: \
-         Bytes([115, 51, 58, 47, 47, 98, 47, 100])",
+        "field `data_file.referenced_data_file` is not a string: Bytes",
         MANIFEST_PATH,
     );
     assert_eq!(errors.iter().map(parts).collect::<Vec<_>>(), [error, error]);
@@ -1213,11 +1226,11 @@ fn java_manifest() -> Vec<u8> {
                 ("d", some(Value::Date(20_000 + i32::from(j)))),
                 (
                     "amount",
-                    some(Value::Decimal(Decimal::from(vec![0, 0, 0, 48, 57 + j]))),
+                    some(Value::Decimal(Decimal::new([0, 0, 0, 48, 57 + j]).unwrap())),
                 ),
                 (
                     "amount_trunc",
-                    some(Value::Decimal(Decimal::from(vec![0, 0, 0, 48, 50]))),
+                    some(Value::Decimal(Decimal::new([0, 0, 0, 48, 50]).unwrap())),
                 ),
             ]);
             entry(

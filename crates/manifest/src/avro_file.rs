@@ -7,10 +7,11 @@ use std::{
     borrow::Cow,
     io::{Read, Write},
     str::FromStr,
+    sync::Once,
 };
 
 use apache_avro::{
-    Codec, Schema, reader::datum::GenericDatumReader, types::Value,
+    Codec, Schema, reader::datum::GenericDatumReader, types::Value, util::max_allocation_bytes,
     writer::datum::GenericDatumWriter,
 };
 use iceberg::avro::parse_writer_schema;
@@ -27,6 +28,27 @@ pub(crate) const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 
 const CUT_SHORT: &str = "a block of the file is cut short or does not end with its sync marker";
 const HEADER_CUT_SHORT: &str = "the header of the file is cut short";
+
+/// Limits the memory apache-avro takes to decode a record, for the whole process, to 134,217,728
+/// bytes, as for a block. A record past the limit is refused. One within it can take about three
+/// times as much, as apache-avro does not count everything. iceberg-rust's own reader of manifests
+/// is held to the limit for each block and each string or bytes value, not for a whole record.
+///
+/// The readers and rewriters of this crate call it. apache-avro keeps the first limit it is given
+/// and sets its own when it is used without, so call this at the start of a program that also uses
+/// apache-avro in another way, such as through iceberg-rust.
+pub fn limit_avro_memory() {
+    static LIMIT: Once = Once::new();
+    LIMIT.call_once(|| {
+        let bytes = max_allocation_bytes(MAX_BLOCK_BYTES);
+        if bytes != MAX_BLOCK_BYTES {
+            tracing::error!(
+                "apache-avro was used before its limit was set: it decodes records of up to \
+                 {bytes} bytes"
+            );
+        }
+    });
+}
 
 /// An Avro object container file: its header with the writer schema and codec, and its blocks.
 pub(crate) struct AvroFile<'a> {
@@ -45,6 +67,7 @@ impl<'a> AvroFile<'a> {
     /// releases wrote, or has field names Avro does not allow is read with its names repaired.
     pub(crate) fn read(bytes: &'a [u8]) -> Result<Self, Refusal> {
         const MAGIC: &[u8] = b"Obj\x01";
+        limit_avro_memory();
         let mut rest = bytes
             .strip_prefix(MAGIC)
             .ok_or("the file is not an Avro object container file")?;
@@ -190,11 +213,7 @@ impl Block<'_> {
         reader: &GenericDatumReader<'_>,
     ) -> impl Iterator<Item = Result<Value, Refusal>> {
         let count = self.count;
-        // apache-avro reads a boolean, the bytes of a string or a union index as null when its
-        // input ends inside it, so a record cut short can read as one with nulls. The records are
-        // read from the bytes of the block and one more byte; a record that reads that byte needs
-        // more bytes than the block holds.
-        let mut rest = (&*self.data).chain(&[0_u8][..]);
+        let mut rest = &*self.data;
         let mut left = count;
         let mut failed = false;
         std::iter::from_fn(move || {
@@ -203,18 +222,15 @@ impl Block<'_> {
             }
             let record = if left > 0 {
                 left -= 1;
-                let record = reader.read_value(&mut rest);
-                if rest.get_ref().1.is_empty() {
-                    Err("a block holds fewer bytes than its records need".into())
-                } else {
-                    record.map_err(|e| Refusal::from(e.to_string()))
-                }
-            } else if rest.get_ref().0.is_empty() {
+                reader
+                    .read_value(&mut rest)
+                    .map_err(|e| Refusal::of_record(&e))
+            } else if rest.is_empty() {
                 return None;
             } else {
                 Err(format!(
                     "a block holds {} bytes after its {count} records",
-                    rest.get_ref().0.len()
+                    rest.len()
                 )
                 .into())
             };

@@ -13,15 +13,21 @@ use apache_avro::{Decimal, types::Value};
 use iceberg::spec::{
     DataContentType, Literal, ManifestContentType, ManifestStatus, PrimitiveLiteral, Struct,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     avro_file::AvroFile,
-    error::{ParseErrors, ReadError},
+    error::{CancelledError, ParseErrors, ReadError, Refusal},
     manifest_layout::{EntryLayout, ListEntry, ListLayout, integer},
 };
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The most memory the entries of a manifest list may take, as callers of the readers hold all of
+/// them: enough for a million manifests with paths of 150 bytes. The rewriter holds one entry at a
+/// time and has the limit to accept the same files.
+pub(crate) const MAX_LIST_ENTRIES_BYTES: usize = 320 * 1024 * 1024;
 
 /// The fields of a manifest list entry needed to list a table's files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,31 +136,37 @@ impl<'a> From<ManifestEntryStats<'a>> for ManifestEntryPaths<'a> {
 /// Decodes the manifest list in `bytes` and passes each entry to `visit`.
 ///
 /// # Errors
-/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no manifest path, or the first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file, an entry has no
+/// manifest path or the entries take more than 335,544,320 bytes, [`ReadError::Cancelled`] once
+/// `cancellation_token` is cancelled, or the first error of `visit`.
 pub fn visit_manifest_list(
     bytes: &[u8],
     path: &str,
+    cancellation_token: &CancellationToken,
     mut visit: impl FnMut(ManifestListEntry) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    visit_manifest_list_full(bytes, path, |entry| visit(entry.into()))
+    visit_manifest_list_full(bytes, path, cancellation_token, |entry| visit(entry.into()))
 }
 
 /// [`visit_manifest_list`] with the content, sequence number, snapshot and counts of each entry.
 ///
 /// # Errors
-/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no manifest path, or the first error of `visit`.
+/// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file, an entry has no
+/// manifest path or the entries take more than 335,544,320 bytes, [`ReadError::Cancelled`] once
+/// `cancellation_token` is cancelled, or the first error of `visit`.
 pub fn visit_manifest_list_full(
     bytes: &[u8],
     path: &str,
+    cancellation_token: &CancellationToken,
     mut visit: impl FnMut(ManifestListEntryFull) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let errors = ParseErrors::manifest_list(path);
     let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
     let layout = ListLayout::of(&file.schema).map_err(|e| errors.of(e))?;
-    for_each_record(&file, &errors, |mut record| {
+    let mut entries_bytes = 0;
+    for_each_record(&file, &errors, cancellation_token, |mut record| {
         let entry = layout.entry(&mut record).map_err(|e| errors.of(e))?;
+        add_list_entry_bytes(&mut entries_bytes, &entry).map_err(|e| errors.of(e))?;
         visit(entry.into())
     })
 }
@@ -167,13 +179,15 @@ pub fn visit_manifest_list_full(
 ///
 /// # Errors
 /// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no data file path, or the first error of `visit`.
+/// no data file path, [`ReadError::Cancelled`] once `cancellation_token` is cancelled, or the first
+/// error of `visit`.
 pub fn visit_manifest(
     bytes: &[u8],
     path: &str,
+    cancellation_token: &CancellationToken,
     mut visit: impl FnMut(ManifestEntryPaths<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    visit_manifest_stats(bytes, path, |entry| visit(entry.into()))
+    visit_manifest_stats(bytes, path, cancellation_token, |entry| visit(entry.into()))
 }
 
 /// [`visit_manifest`] with the status, sequence number, size, record count, deletion-vector range
@@ -181,16 +195,18 @@ pub fn visit_manifest(
 ///
 /// # Errors
 /// Returns a [`ParseError`](crate::error::ParseError) if the file is no Avro file or an entry has
-/// no data file path, or the first error of `visit`.
+/// no data file path, [`ReadError::Cancelled`] once `cancellation_token` is cancelled, or the first
+/// error of `visit`.
 pub fn visit_manifest_stats(
     bytes: &[u8],
     path: &str,
+    cancellation_token: &CancellationToken,
     mut visit: impl FnMut(ManifestEntryStats<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let errors = ParseErrors::manifest(path);
     let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
     let layout = EntryLayout::of(&file.schema).map_err(|e| errors.of(e))?;
-    for_each_record(&file, &errors, |mut record| {
+    for_each_record(&file, &errors, cancellation_token, |mut record| {
         let entry = layout.entry(&mut record).map_err(|e| errors.of(e))?;
         let partition = entry
             .partition
@@ -215,17 +231,38 @@ pub fn visit_manifest_stats(
     })
 }
 
+/// Adds the memory `entry` takes as a [`ManifestListEntryFull`] to `total`, that of the entries
+/// before it. Fails past [`MAX_LIST_ENTRIES_BYTES`].
+pub(crate) fn add_list_entry_bytes(
+    total: &mut usize,
+    entry: &ListEntry<'_>,
+) -> Result<(), Refusal> {
+    *total += size_of::<ManifestListEntryFull>() + entry.manifest_path.len();
+    if *total > MAX_LIST_ENTRIES_BYTES {
+        return Err(Refusal::too_large(format!(
+            "the entries of the manifest list take more than {MAX_LIST_ENTRIES_BYTES} bytes of memory"
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes each record of `file` and passes it to `visit`. A block of no records is skipped.
-/// Fails as [`AvroFile::blocks`] and [`Block::records`](crate::avro_file::Block::records) do.
+/// Fails as [`AvroFile::blocks`] and [`Block::records`](crate::avro_file::Block::records) do, and
+/// once `cancellation_token` is cancelled.
 fn for_each_record(
     file: &AvroFile<'_>,
     errors: &ParseErrors<'_>,
+    cancellation_token: &CancellationToken,
     mut visit: impl FnMut(Value) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let reader = file.reader().map_err(|e| errors.of(e))?;
     for block in file.blocks() {
         let block = block.map_err(|e| errors.of(e))?;
         for record in block.records(&reader) {
+            // A small file can hold records that take days to decode.
+            if cancellation_token.is_cancelled() {
+                return Err(CancelledError {}.into());
+            }
             visit(record.map_err(|e| errors.of(e))?)?;
         }
     }

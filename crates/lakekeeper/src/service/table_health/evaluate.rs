@@ -33,12 +33,12 @@ use super::{
         table_properties_not_understood,
     },
 };
-use crate::server::commit_tables::check_file_below_table_location;
+use crate::{CancellationToken, server::commit_tables::check_file_below_table_location};
 
 /// Error that ends an evaluation without an outcome.
 #[derive(Debug, thiserror::Error)]
 pub enum EvaluationAborted {
-    /// The progress tracker was cancelled.
+    /// The cancellation token was cancelled.
     #[error("The evaluation was cancelled")]
     Cancelled,
     /// Reading a file failed after the reader's retries. A later attempt may succeed.
@@ -55,13 +55,13 @@ pub enum EvaluationAborted {
 /// `targets`. Snapshot retention is checked at `now_ms`.
 ///
 /// # Errors
-/// [`EvaluationAborted::Cancelled`] once `tracker` is cancelled; [`EvaluationAborted::Read`] for
-/// storage errors that remain after the reader's retries.
+/// [`EvaluationAborted::Cancelled`] once `cancellation_token` is cancelled;
+/// [`EvaluationAborted::Read`] for storage errors that remain after the reader's retries.
 pub async fn evaluate<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
-    tracker: &ProgressTracker,
+    cancellation_token: &CancellationToken,
     targets: &TableHealthTargets,
     now_ms: i64,
 ) -> Result<EvaluationOutcome, EvaluationAborted> {
@@ -72,7 +72,15 @@ pub async fn evaluate<P: LakekeeperIoProvider + Clone + 'static>(
     if let Some(outcome) = outside_table_location(metadata, manifest_list) {
         return Ok(outcome);
     }
-    match evaluate_snapshot(metadata, metadata_location, reader, tracker, targets).await {
+    match evaluate_snapshot(
+        metadata,
+        metadata_location,
+        reader,
+        cancellation_token,
+        targets,
+    )
+    .await
+    {
         Ok(EvaluationOutcome::Evaluated(mut evaluation)) => {
             evaluation
                 .findings
@@ -122,11 +130,12 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<P>,
-    tracker: &ProgressTracker,
+    cancellation_token: &CancellationToken,
     targets: &TableHealthTargets,
 ) -> Result<EvaluationOutcome, ManifestReaderError> {
+    let storage = reader.table_operations();
     let Some(metadata_file_bytes) =
-        file_size(reader.table_operations(), metadata_location, tracker).await?
+        file_size(storage, metadata_location, cancellation_token).await?
     else {
         return Ok(EvaluationOutcome::Failed(FailureReason::MissingFileSize {
             path: metadata_location.to_string(),
@@ -135,19 +144,13 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     let metadata_file_bytes = to_i64(metadata_file_bytes);
 
     let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(EvaluationOutcome::Evaluated(Evaluation {
-            sizes: Sizes {
-                live_metadata_bytes: metadata_file_bytes,
-                ..Sizes::default()
-            },
-            findings: Vec::new(),
-            snapshot_id: None,
-            manifests_read: 0,
-        }));
+        return Ok(EvaluationOutcome::Evaluated(without_snapshot(
+            metadata_file_bytes,
+        )));
     };
     let snapshot_id = snapshot.snapshot_id();
 
-    let list = read_manifest_list(snapshot, reader, tracker).await?;
+    let list = read_manifest_list(snapshot, reader, cancellation_token).await?;
     let has_delete_manifests = has_delete_manifests(&list.value);
     let (manifests, mut rewritable, listed_by_path) = manifest_refs(list.value, metadata);
     if let Some(outcome) = outside_table_location(metadata, manifests.iter().map(|m| &*m.path)) {
@@ -168,10 +171,16 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     let mut missing_file_size = None;
     let mut reads = std::pin::pin!(reader.visit_manifests(
         manifests,
-        tracker.clone(),
-        move |bytes, manifest| {
-            let listed = listed_by_path.get(&manifest.path).copied();
-            manifest_totals(bytes, manifest, listed, file_sizes, has_delete_manifests)
+        ProgressTracker::new_with_cancellation_token(cancellation_token.clone()),
+        move |bytes, manifest, cancellation_token| {
+            manifest_totals(
+                bytes,
+                manifest,
+                listed_by_path.get(&manifest.path).copied(),
+                file_sizes,
+                has_delete_manifests,
+                cancellation_token,
+            )
         },
     ));
     while let Some(read) = reads.next().await {
@@ -231,15 +240,28 @@ async fn evaluate_snapshot<P: LakekeeperIoProvider + Clone + 'static>(
     }))
 }
 
+/// The evaluation of a table without a snapshot: it has only its metadata.json.
+fn without_snapshot(metadata_file_bytes: i64) -> Evaluation {
+    Evaluation {
+        sizes: Sizes {
+            live_metadata_bytes: metadata_file_bytes,
+            ..Sizes::default()
+        },
+        findings: Vec::new(),
+        snapshot_id: None,
+        manifests_read: 0,
+    }
+}
+
 async fn read_manifest_list<P: LakekeeperIoProvider + Clone + 'static>(
     snapshot: &SnapshotRef,
     reader: &ManifestReader<P>,
-    tracker: &ProgressTracker,
+    cancellation_token: &CancellationToken,
 ) -> Result<Read<Vec<ManifestListEntryFull>>, ManifestReaderError> {
     let lists: Vec<_> = reader
         .visit_manifest_lists(
             vec![snapshot.clone()],
-            tracker.clone(),
+            ProgressTracker::new_with_cancellation_token(cancellation_token.clone()),
             manifest_list_entries,
         )
         .try_collect()
@@ -340,9 +362,10 @@ fn manifest_totals(
     listed: Option<ListedManifest>,
     file_sizes: FileSizes,
     has_delete_manifests: bool,
+    cancellation_token: &CancellationToken,
 ) -> Result<ManifestTotals, ReadError> {
     let mut totals = ManifestTotals::default();
-    visit_manifest_stats(bytes, &manifest.path, |entry| {
+    visit_manifest_stats(bytes, &manifest.path, cancellation_token, |entry| {
         totals.add(&entry, listed, file_sizes, has_delete_manifests);
         Ok(())
     })?;
@@ -374,12 +397,18 @@ fn statistics_bytes(metadata: &TableMetadata, snapshot_id: i64) -> Result<i64, S
 fn manifest_list_entries(
     bytes: &[u8],
     snapshot: &SnapshotRef,
+    cancellation_token: &CancellationToken,
 ) -> Result<Vec<ManifestListEntryFull>, ReadError> {
     let mut entries = Vec::new();
-    visit_manifest_list_full(bytes, snapshot.manifest_list(), |entry| {
-        entries.push(entry);
-        Ok(())
-    })?;
+    visit_manifest_list_full(
+        bytes,
+        snapshot.manifest_list(),
+        cancellation_token,
+        |entry| {
+            entries.push(entry);
+            Ok(())
+        },
+    )?;
     Ok(entries)
 }
 
@@ -430,7 +459,7 @@ fn manifest_refs(
 async fn file_size<P: LakekeeperIoProvider>(
     provider: &P,
     location: &Location,
-    tracker: &ProgressTracker,
+    cancellation_token: &CancellationToken,
 ) -> Result<Option<u64>, ManifestReaderError> {
     let path = location.as_str();
     let head = with_storage_retries(
@@ -439,7 +468,7 @@ async fn file_size<P: LakekeeperIoProvider>(
     );
     tokio::select! {
         biased;
-        () = tracker.cancelled() => Err(CancelledError {}.into()),
+        () = cancellation_token.cancelled() => Err(CancelledError {}.into()),
         info = head => match info {
             Ok(info) => Ok(info.size()),
             Err(lakekeeper_io::ReadError::IOError(e)) => {
@@ -831,15 +860,21 @@ mod tests {
     async fn evaluated(
         metadata: &TableMetadata,
         storage: MemoryStorage,
-        tracker: &ProgressTracker,
+        cancellation_token: &CancellationToken,
     ) -> Result<EvaluationOutcome, EvaluationAborted> {
-        evaluated_with(metadata, storage, tracker, &TableHealthTargets::default()).await
+        evaluated_with(
+            metadata,
+            storage,
+            cancellation_token,
+            &TableHealthTargets::default(),
+        )
+        .await
     }
 
     async fn evaluated_with(
         metadata: &TableMetadata,
         storage: MemoryStorage,
-        tracker: &ProgressTracker,
+        cancellation_token: &CancellationToken,
         targets: &TableHealthTargets,
     ) -> Result<EvaluationOutcome, EvaluationAborted> {
         evaluate(
@@ -849,7 +884,7 @@ mod tests {
                 MemoryIo(storage),
                 lakekeeper_manifest::parse_gate::ParseSlots::new(false),
             ),
-            tracker,
+            cancellation_token,
             targets,
             chrono::Utc::now().timestamp_millis(),
         )
@@ -873,7 +908,7 @@ mod tests {
         let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 5, 20, 3420, 40, 10]))),
             storage,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -900,7 +935,7 @@ mod tests {
         let outcome = evaluated(
             &metadata(HashMap::new(), false),
             storage().await,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -948,7 +983,7 @@ mod tests {
         let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -972,7 +1007,7 @@ mod tests {
         let outcome = evaluated(
             &metadata(properties, true),
             MemoryStorage::new_isolated(),
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -994,7 +1029,7 @@ mod tests {
         let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1029,7 +1064,7 @@ mod tests {
         let outcome = evaluated(
             &metadata(HashMap::new(), true),
             storage,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1061,7 +1096,7 @@ mod tests {
             let outcome = evaluated(
                 &metadata(HashMap::new(), true),
                 storage,
-                &ProgressTracker::new(),
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -1088,7 +1123,7 @@ mod tests {
         let outcome = evaluated(
             &metadata_with_summary(HashMap::new(), Some(summary([2, 0, 20, 3000, 0, 0]))),
             storage,
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1180,14 +1215,14 @@ mod tests {
         let default_target = evaluated(
             &metadata_with_summary(HashMap::new(), summary.clone()),
             storage.clone(),
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
         let table_target = evaluated(
             &metadata_with_summary(target_property.clone(), summary.clone()),
             storage.clone(),
-            &ProgressTracker::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1199,7 +1234,7 @@ mod tests {
             evaluated_with(
                 &metadata_with_summary(properties, summary.clone()),
                 storage.clone(),
-                &ProgressTracker::new(),
+                &CancellationToken::new(),
                 &targets,
             )
             .await
@@ -1326,7 +1361,7 @@ mod tests {
             let outcome = evaluated_with(
                 &metadata_with_summary(properties, Some(summary([6, 0, 60, bytes, 0, 0]))),
                 storage.clone(),
-                &ProgressTracker::new(),
+                &CancellationToken::new(),
                 &targets,
             )
             .await
@@ -1397,7 +1432,7 @@ mod tests {
         .unwrap()
         .metadata;
 
-        match evaluated(&metadata, storage, &ProgressTracker::new())
+        match evaluated(&metadata, storage, &CancellationToken::new())
             .await
             .unwrap()
         {
@@ -1483,7 +1518,7 @@ mod tests {
         copy(&file_io, &storage, LIST_PATH).await;
 
         let EvaluationOutcome::Evaluated(evaluation) =
-            evaluated(&metadata, storage, &ProgressTracker::new())
+            evaluated(&metadata, storage, &CancellationToken::new())
                 .await
                 .unwrap()
         else {
@@ -1605,7 +1640,7 @@ mod tests {
         .unwrap()
         .metadata;
 
-        let outcome = evaluated(&metadata, storage, &ProgressTracker::new())
+        let outcome = evaluated(&metadata, storage, &CancellationToken::new())
             .await
             .unwrap();
 
@@ -1665,11 +1700,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_tracker_ends_the_evaluation() {
-        let tracker = ProgressTracker::new();
-        tracker.cancel();
+    async fn a_cancelled_token_ends_the_evaluation() {
+        let cancellation_token = CancellationToken::new();
+        cancellation_token.cancel();
 
-        let result = evaluated(&metadata(HashMap::new(), true), storage().await, &tracker).await;
+        let result = evaluated(
+            &metadata(HashMap::new(), true),
+            storage().await,
+            &cancellation_token,
+        )
+        .await;
 
         assert!(
             matches!(result, Err(EvaluationAborted::Cancelled)),

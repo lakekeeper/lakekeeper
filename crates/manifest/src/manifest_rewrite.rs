@@ -13,12 +13,17 @@
 //! bytes even if no value changes: the header records no compression level, and the entries of an
 //! Avro map can be written in another order.
 
-use apache_avro::{Schema, types::Value, writer::datum::GenericDatumWriter};
+use apache_avro::{
+    Schema,
+    types::{Value, ValueKind},
+    writer::datum::GenericDatumWriter,
+};
 use iceberg::spec::{DataContentType, ManifestStatus};
 
 use crate::{
     avro_file::AvroFile,
     error::{ParseError, ParseErrors},
+    manifest_decode::add_list_entry_bytes,
     manifest_layout::{DeleteLayout, Entry, EntryLayout, ListEntry, ListLayout, integer},
 };
 
@@ -40,8 +45,10 @@ pub fn rewrite_manifest_list<E: From<ParseError>>(
     mut edit: impl FnMut(&mut ManifestListEntryMut<'_>) -> Result<(), E>,
 ) -> Result<Vec<u8>, E> {
     let errors = ParseErrors::manifest_list(path);
+    let mut entries_bytes = 0;
     rewrite(bytes, &errors, ListLayout::of, |layout, record| {
         let entry = layout.entry(record).map_err(|e| errors.of(e))?;
+        add_list_entry_bytes(&mut entries_bytes, &entry).map_err(|e| errors.of(e))?;
         edit(&mut ManifestListEntryMut {
             entry,
             errors: &errors,
@@ -331,7 +338,8 @@ fn bounds_error(errors: &ParseErrors<'_>, field: &str, reason: &str) -> ParseErr
 
 fn not_a_string(errors: &ParseErrors<'_>, referenced_data_file: &Value) -> ParseError {
     errors.of(format!(
-        "field `data_file.referenced_data_file` is not a string: {referenced_data_file:?}"
+        "field `data_file.referenced_data_file` is not a string: {:?}",
+        ValueKind::from(referenced_data_file)
     ))
 }
 

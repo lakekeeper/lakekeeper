@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     sync::Arc,
 };
 
@@ -35,7 +35,7 @@ type Row = (bool, DataContentType, String, Option<String>);
 
 pub(crate) fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadError> {
     let mut entries = Vec::new();
-    visit_manifest_list(bytes, LIST_PATH, |entry| {
+    visit_manifest_list(bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         entries.push(entry);
         Ok(())
     })?;
@@ -44,7 +44,7 @@ pub(crate) fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadE
 
 pub(crate) fn visited(bytes: &[u8]) -> Result<Vec<Row>, ReadError> {
     let mut rows = Vec::new();
-    visit_manifest(bytes, MANIFEST_PATH, |entry| {
+    visit_manifest(bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
         rows.push((
             entry.alive,
             entry.content,
@@ -641,6 +641,34 @@ fn a_list_entry_without_a_manifest_path_is_a_parse_error() {
     );
 }
 
+/// The value can be large and can hold table data.
+#[test]
+fn a_path_of_another_type_is_reported_without_its_value() {
+    let list = avro_file(
+        r#"{"type": "record", "name": "manifest_file", "fields": [
+            {"name": "manifest_path", "type": "bytes"}
+        ]}"#,
+        &[&[("manifest_path", Value::Bytes(b"s3://b/m0.avro".to_vec()))]],
+    );
+
+    assert_eq!(
+        parse_reason(list_entries(&list)),
+        "field `manifest_path` is not a string: Some(Bytes)"
+    );
+}
+
+#[test]
+fn a_cancelled_token_stops_the_decoding() {
+    let token = CancellationToken::new();
+    token.cancel();
+    let list = avro_file(
+        LIST_SCHEMA,
+        &[&[("manifest_path", "s3://b/m0.avro".into())]],
+    );
+    let result = visit_manifest_list(&list, LIST_PATH, &token, |_| Ok(()));
+    assert!(matches!(result, Err(ReadError::Cancelled(_))), "{result:?}");
+}
+
 #[test]
 fn a_list_without_entries_names_no_manifest() {
     let bytes = avro_file(
@@ -804,24 +832,60 @@ fn more_records_than_bytes_in_a_block_are_a_parse_error() {
 #[test]
 fn a_list_in_one_block_of_128_mib_is_read() {
     // 32,768 records of 4,096 bytes each: a path of 4,094 bytes after its length.
-    let record = sized(&[b'a'; 4094]);
-    let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
-    for _ in 0..32_768 {
-        encoder.write_all(&record).unwrap();
-    }
-    let bytes = raw_avro_file(
-        LIST_SCHEMA,
-        "zstandard",
-        &[(32_768, encoder.finish().unwrap())],
-    );
+    let block = sized(&[b'a'; 4094]).repeat(32_768);
+    assert_eq!(block.len(), MAX_BLOCK_BYTES);
+    let zstandard = zstd::encode_all(&block[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+    let mut snappy = block;
+    Codec::Snappy.compress(&mut snappy).unwrap();
 
-    let mut read = 0;
-    visit_manifest_list(&bytes, LIST_PATH, |_| {
-        read += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(read, 32_768);
+    for (codec, block) in [("zstandard", zstandard), ("snappy", snappy)] {
+        let bytes = raw_avro_file(LIST_SCHEMA, codec, &[(32_768, block)]);
+
+        let mut read = 0;
+        visit_manifest_list(&bytes, LIST_PATH, &CancellationToken::new(), |_| {
+            read += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read, 32_768, "{codec}");
+    }
+}
+
+/// A list of `blocks` blocks of `count` manifests each, with paths of `path_len` bytes.
+pub(crate) fn list_of(blocks: usize, count: usize, path_len: usize) -> Vec<u8> {
+    let records = sized(&vec![b'a'; path_len]).repeat(count);
+    let block = zstd::encode_all(&records[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+    let block = (count.try_into().unwrap(), block);
+    raw_avro_file(LIST_SCHEMA, "zstandard", &vec![block; blocks])
+}
+
+#[test]
+fn a_list_whose_entries_take_too_much_memory_is_too_large() {
+    let visited = |bytes: &[u8]| {
+        let mut entries = 0;
+        let result = visit_manifest_list(bytes, LIST_PATH, &CancellationToken::new(), |_| {
+            entries += 1;
+            Ok(())
+        });
+        (entries, result)
+    };
+
+    let (entries, result) = visited(&list_of(2, 500_000, 150));
+    result.unwrap();
+    assert_eq!(entries, 1_000_000);
+
+    // An entry takes 184 bytes and its path.
+    for (bytes, read) in [
+        (list_of(1, 1_823_611, 0), 1_823_610),
+        (list_of(3, 112, 1_000_000), 335),
+    ] {
+        let (entries, result) = visited(&bytes);
+        assert_eq!(
+            too_large_reason(result),
+            "the entries of the manifest list take more than 335544320 bytes of memory"
+        );
+        assert_eq!(entries, read);
+    }
 }
 
 /// A block whose count is higher than the number of whole records it holds is refused at the
@@ -831,14 +895,14 @@ fn a_block_that_holds_fewer_records_than_its_count_is_a_parse_error() {
     let bytes = raw_avro_file(LIST_SCHEMA, "null", &[(3, list_record(0))]);
     let mut paths = Vec::new();
 
-    let result = visit_manifest_list(&bytes, LIST_PATH, |entry| {
+    let result = visit_manifest_list(&bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         paths.push(entry.manifest_path);
         Ok(())
     });
 
     assert_eq!(
         parse_reason(result),
-        "a block holds fewer bytes than its records need"
+        "Failed to read bytes for decoding variable length integer: failed to fill whole buffer"
     );
     assert_eq!(paths, ["s3://b/m0.avro"]);
 }
@@ -1530,9 +1594,7 @@ pub(crate) fn manifests_cut_short_in_an_optional_string() -> [Vec<u8>; 2] {
     [cut(field.len()), cut(REFERENCED_PATH.len() / 2)]
 }
 
-/// apache-avro reads a boolean, the bytes of a string or a union index as null when its input ends
-/// inside it. A block whose last record is cut short is refused, so that no field of it reads as
-/// missing.
+/// A block whose last record is cut short is refused, so that no field of it reads as missing.
 #[test]
 fn a_block_whose_last_record_is_cut_short_is_a_parse_error() {
     let row = |i| {
@@ -1548,12 +1610,13 @@ fn a_block_whose_last_record_is_cut_short_is_a_parse_error() {
         [row(0), row(1)]
     );
 
-    for bytes in manifests_cut_short_in_an_optional_string() {
-        assert_eq!(
-            parse_reason(visited(&bytes)),
-            "a block holds fewer bytes than its records need"
-        );
-    }
+    assert_eq!(
+        manifests_cut_short_in_an_optional_string().map(|bytes| parse_reason(visited(&bytes))),
+        [
+            "Failed to read bytes for decoding variable length integer: failed to fill whole buffer",
+            "Failed to read string: failed to fill whole buffer",
+        ]
+    );
 }
 
 /// A manifest list of format version 1 with the null codec. Its block ends inside the union index
@@ -1577,7 +1640,7 @@ pub(crate) async fn list_cut_short_inside_a_union_index() -> Vec<u8> {
 async fn a_block_cut_short_inside_a_union_index_is_a_parse_error() {
     assert_eq!(
         parse_reason(list_entries(&list_cut_short_inside_a_union_index().await)),
-        "a block holds fewer bytes than its records need"
+        "Failed to read bytes for decoding variable length integer: failed to fill whole buffer"
     );
 }
 
@@ -1593,7 +1656,7 @@ async fn an_error_of_the_visit_stops_it() {
     .await;
     let mut visits = 0;
 
-    let result = visit_manifest(&bytes, MANIFEST_PATH, |_| {
+    let result = visit_manifest(&bytes, MANIFEST_PATH, &CancellationToken::new(), |_| {
         visits += 1;
         if visits == 2 {
             return Err(ParseError {
@@ -1615,7 +1678,7 @@ async fn an_error_of_the_visit_stops_it() {
 
 fn full_list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntryFull>, ReadError> {
     let mut entries = Vec::new();
-    visit_manifest_list_full(bytes, LIST_PATH, |entry| {
+    visit_manifest_list_full(bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         entries.push(entry);
         Ok(())
     })?;
@@ -1637,7 +1700,7 @@ type StatsRow = (
 
 pub(crate) fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
     let mut rows = Vec::new();
-    visit_manifest_stats(bytes, MANIFEST_PATH, |entry| {
+    visit_manifest_stats(bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
         rows.push((
             entry.alive,
             (
@@ -2028,7 +2091,7 @@ async fn reads_the_sequence_numbers_of_every_format_version() {
         .await;
 
         let mut read = Vec::new();
-        visit_manifest_stats(&bytes, MANIFEST_PATH, |entry| {
+        visit_manifest_stats(&bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
             read.push(entry.written_sequence_number);
             Ok(())
         })

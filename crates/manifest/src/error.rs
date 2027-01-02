@@ -1,3 +1,4 @@
+use apache_avro::error::Details;
 use lakekeeper_io::ReadError as IoReadError;
 pub use lakekeeper_io::{
     DeleteBatchError, DeleteError, IOError, InternalError, InvalidLocationError, RetryableError,
@@ -10,8 +11,8 @@ pub enum ParseErrorKind {
     /// The content is not valid, or an edit sets a value that the file does not hold or cannot
     /// hold.
     Invalid,
-    /// A part of the file, or of the file a rewrite writes, is larger than the readers accept.
-    /// The content can be valid.
+    /// A part of the file, or of the file a rewrite writes, is larger or nested deeper than the
+    /// readers accept. The content can be valid.
     TooLarge,
 }
 
@@ -36,6 +37,19 @@ impl Refusal {
         Self {
             kind: ParseErrorKind::TooLarge,
             reason,
+        }
+    }
+
+    /// Why apache-avro does not decode a record.
+    pub(crate) fn of_record(error: &apache_avro::Error) -> Self {
+        match error.details() {
+            Details::MemoryAllocation { maximum, .. } => Self::too_large(format!(
+                "a record takes more than {maximum} bytes of memory"
+            )),
+            Details::DecodeRecursionLimit { maximum } => Self::too_large(format!(
+                "a record holds more than {maximum} levels of values inside each other"
+            )),
+            _ => error.to_string().into(),
         }
     }
 }
@@ -115,6 +129,9 @@ pub enum ReadError {
     ParseError(#[from] ParseError),
     #[error("{0}")]
     InternalError(#[from] InternalError),
+    /// The caller stopped reading.
+    #[error("{0}")]
+    Cancelled(#[from] CancelledError),
 }
 
 impl From<IoReadError> for ReadError {
@@ -131,7 +148,7 @@ impl RetryableError for ReadError {
         match self {
             ReadError::InvalidLocationError(e) => e.retryable_error_kind(),
             ReadError::IOError(e) => e.kind().retryable_error_kind(),
-            ReadError::ParseError(_) => RetryableErrorKind::Permanent,
+            ReadError::ParseError(_) | ReadError::Cancelled(_) => RetryableErrorKind::Permanent,
             ReadError::InternalError(e) => e.retryable,
         }
     }
