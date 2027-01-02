@@ -10,6 +10,10 @@ If you have your own Storage (e.g. S3) available, you can deploy Lakekeeper usin
 
 Lakekeeper is currently compatible with Postgres >= 15.
 
+!!! tip "Prefer a guided course?"
+
+    The [Vakamo Academy](https://academy.vakamo.com) has free, hands-on Lakekeeper courses.
+
 ## Deployment
 
 ### Option 1: 🐳 Examples

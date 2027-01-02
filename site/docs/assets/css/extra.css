@@ -264,3 +264,30 @@
 .md-typeset h2.engine[data-icon="starburst"] { --lk-engine-icon: url("/assets/starburst.svg"); }
 .md-typeset h2.engine[data-icon="starrocks"] { --lk-engine-icon: url("/assets/starrocks.svg"); }
 .md-typeset h2.engine[data-icon="trino"] { --lk-engine-icon: url("/assets/trino.svg"); }
+
+/* "Academy" nav entry: same treatment as "Production", in light blue.
+   !important: header.css on the home page sets its own link colours. */
+.md-tabs__link.lk-nav-academy {
+  color: #8fcbff !important;
+  font-weight: 700;
+  opacity: 1;
+}
+.md-tabs__link.lk-nav-academy::before {
+  content: "";
+  display: inline-block;
+  width: 1.3em;
+  height: 1.3em;
+  margin-right: 4px;
+  vertical-align: -0.3em;
+  background: currentColor;
+  -webkit-mask: var(--lk-academy-icon) center / contain no-repeat;
+  mask: var(--lk-academy-icon) center / contain no-repeat;
+  --lk-academy-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 3 1 9l11 6 9-4.91V17h2V9M5 13.18v4L12 21l7-3.82v-4L12 17z'/%3E%3C/svg%3E");
+}
+.md-tabs__link.lk-nav-academy:hover,
+.md-tabs__link.lk-nav-academy:focus {
+  opacity: 0.85;
+}
+.md-nav__link.lk-nav-academy {
+  font-weight: 700;
+}

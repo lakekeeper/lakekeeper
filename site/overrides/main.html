@@ -200,6 +200,12 @@ striptags %} {% endif %}
     var sel = ".md-tabs__link, .md-nav--primary > .md-nav__list > .md-nav__item > .md-nav__link";
     document.querySelectorAll(sel).forEach(function (a) {
       if (a.textContent.trim() === "Production") a.classList.add("lk-nav-production");
+      if (a.textContent.trim() === "Academy") {
+        a.classList.add("lk-nav-academy");
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.dataset.goatcounterClick = "nav-academy";
+      }
     });
   });
 </script>
