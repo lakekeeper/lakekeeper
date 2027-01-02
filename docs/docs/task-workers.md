@@ -54,6 +54,8 @@ spec:
                 value: "0"
               - name: LAKEKEEPER__TASK_LOG_CLEANUP_WORKERS
                 value: "0"
+              - name: LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS
+                value: "0"
               - name: LAKEKEEPER__TASK_EXPIRE_SNAPSHOTS_WORKERS
                 value: "0"
               - name: LAKEKEEPER__TASK_REMOVE_ORPHAN_FILES_WORKERS
