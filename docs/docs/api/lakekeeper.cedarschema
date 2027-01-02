@@ -3,11 +3,6 @@ namespace Lakekeeper {
   // OVERVIEW
   // ============================================================================
   //
-  // This schema defines the Cedar entities, attributes, and actions used by
-  // Lakekeeper's authorization engine.  Cedar policies are evaluated against
-  // this schema to decide whether a principal may perform an action on a
-  // resource.
-  //
   // Resource hierarchy
   // ------------------
   //   Server > Project > Warehouse > Namespace > Table
@@ -19,53 +14,60 @@ namespace Lakekeeper {
   //
   // ENTITY REFERENCE SYNTAX
   // -----------------------
-  // In Cedar policy rules entities are written as:
-  //
-  //   <Namespace>::<EntityType>::"<entity-id>"
-  //
-  // or, when already inside the `Lakekeeper` namespace:
-  //
-  //   <EntityType>::"<entity-id>"
-  //
-  // For example:
+  // In a policy, write every entity with the namespace, as
+  // `Lakekeeper::<EntityType>::"<entity-id>"`. For example:
   //   Lakekeeper::Project::"my-project"
   //   Lakekeeper::User::"oidc~alice@example.com"
   //
+  // Example policies for common tasks:
+  // https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#policy-examples
+  //
   // ID FORMATS BY ENTITY TYPE
   // -------------------------
-  // Each entity type uses a specific string format as its Cedar entity ID:
-  //
   //   Server     UUID
   //              "6e64ed7d-ace0-4a0c-9242-25da8eb237f6"
-  //
   //   Project    String (alphanumeric, hyphens, underscores)
   //              "my-project"
-  //
   //   Warehouse  UUID
   //              "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9"
-  //
   //   Namespace  UUID
   //              "01943e3d-43c5-7a4e-b6dd-a55c7796d9da"
-  //
   //   Table      "<warehouse-UUID>/<table-UUID>"
   //              "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a66d8807eaeb"
-  //
   //   View       "<warehouse-UUID>/<view-UUID>"
   //              "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a77e9918fbfc"
-  //
   //   GenericTable  "<warehouse-UUID>/<generic-table-UUID>"
   //              "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a88faa29bcad"
-  //
   //   Tag        UUID
   //              "01943e3d-43c5-7a4e-b6dd-a99f0029acbd"
-  //
   //   User       "<provider_id>~<subject-in-provider>"
   //              "oidc~alice@example.com"
   //              "kubernetes~eb952f26-3a1a-4020-bcb4-3f7d43049284"
-  //
   //   Role       "<project-id>/<provider_id>~<source_id>"
   //              "my-project/lakekeeper~01943e3d-43c5-7a4e-b6dd-a88f0029acbd"
   //              "my-project/oidc~data-engineers"
+  //
+  // NAMES
+  // -----
+  // Cedar compares strings exactly. Lakekeeper finds objects by name without
+  // regard to upper and lower case. Cedar sees the name of an existing object
+  // as it is stored, whatever spelling the request used: the `name` of
+  // warehouses, namespaces, tables, views, generic tables and tags, the
+  // `destination` of `MoveTable`, `MoveView` and `MoveGenericTable`, the
+  // `destination` of `MoveNamespace` except its last segment, and the `source`
+  // of `AcceptMovedNamespaceInWarehouse`, `AcceptMovedNamespaceInNamespace`
+  // and `AcceptMovedTabularInNamespace`. Write these names in a policy as they
+  // are stored.
+  //
+  // Cedar sees a new name as the request spells it, which is how Lakekeeper
+  // stores it. New names are the `*_name` values in the context of a create
+  // action, and the last segment of the `destination` of `MoveNamespace`. A
+  // condition on a new name matches only the exact spelling in the policy:
+  // `context.table_name == "payroll"` does not match a create of a table named
+  // `Payroll`. A rename or move of a namespace, table, view or generic table,
+  // and a register, are also authorized as the matching create action on the
+  // namespace or warehouse that the object lands in, with the new name in its
+  // context.
   //
   // ============================================================================
   // ENTITY TYPE DEFINITIONS
@@ -74,124 +76,111 @@ namespace Lakekeeper {
   // ---------- Principals ----------
 
   // A user principal, typically derived from an authentication token.
-  // ID: "<provider_id>~<subject-in-provider>"  e.g. "oidc~alice@example.com"
   //
   // USER ROLES
   // ----------
   // A user holds two kinds of role:
   //
-  //   Groups           — from a directory (LDAP, Entra ID, Okta), from token
-  //                      claims, or from an admission gate.
+  //   User groups      — from a directory, from token claims, or from an
+  //                      admission gate, a check at login that can add groups.
   //   Lakekeeper roles — roles managed in Lakekeeper (provider_id "lakekeeper",
-  //                      created through the management API) and `system` roles.
+  //                      created through the management API) and `system`
+  //                      roles, which only the server creates.
   //
-  // Name a group with the flat form. It works at every action:
+  // Name a user group with the flat form. It works at every action:
   //
   //   principal.project_roles.contains({provider_id: "ldap", source_id: "contractors"})
   //
-  // At server actions (every action on `Server`, user management included):
-  //
-  //   - the user carries their groups in `project_roles` and `global_role_ids`,
-  //     the same for every `x-project-id`;
-  //   - a Lakekeeper role does not count: name a group, or give the users
-  //     server grants; see "Server Actions";
-  //   - act as yourself: a request with `x-assume-role` is denied, except on
-  //     your own user record, and so is a permission check about a role.
-  //
   // At actions inside a project (project, warehouse and below), the user carries
   // every role they hold in that object's project, groups and Lakekeeper roles,
-  // with every role those are nested in. `roles`, `principal in Role::"..."` and
-  // `request_project` work at these actions only.
+  // with every role those are nested in. `roles`, `request_project` and
+  // `principal in Lakekeeper::Role::"..."` work at these actions only.
   //
-  // When the server loads or reloads its policies, the server-action check reads
-  // each policy that can decide a server action. It refuses a `forbid`, or a
-  // `permit`'s exception, that names something no user has at server actions,
-  // such as a `Role` id, a Lakekeeper role, `roles` or `request_project`,
-  // because it would stop fewer users there, or nobody. The log names the
-  // policy and shows the fix. A `permit` that requires such a name, or a
-  // `forbid` exception that names one, still loads, with a warning. For a
-  // group's `Role` id, the warning comes only when the policy decides only
-  // server actions.
+  // At server actions (every action on `Server`, user management included):
+  //   - the user carries their groups in `project_roles` and `global_role_ids`,
+  //     whatever project the `x-project-id` header of the request names;
+  //   - a Lakekeeper role does not count: name a group, or give the users
+  //     server grants; see "Server Actions";
+  //   - a request that acts as a role, through the `x-assume-role` header, is
+  //     denied, except on the caller's own user record;
+  //   - a permission check, a question to the API whether a principal may do
+  //     an action, answers "not allowed" when it asks about a role.
   //
+  // When the server loads or reloads its policy files and ConfigMaps, it
+  // checks each policy that can decide a server action for a test that never
+  // matches there: for a `Role` id, a Lakekeeper role, `roles` or
+  // `request_project`. In the `when` of a `forbid` or the `unless` of a
+  // `permit`, such a test lets more requests through than the policy says: the
+  // server refuses the file or ConfigMap, and the log names the policy and
+  // shows the fix. In the `when` of a `permit` or the `unless` of a `forbid`,
+  // it lets fewer through: the server loads the policy and logs a warning.
+  // For the `Role` id of a user group, it warns only when the policy decides
+  // server actions alone.
   // With `LAKEKEEPER__CEDAR__EXTERNALLY_MANAGED_USER_AND_ROLES=true`, a user
-  // carries the roles and parents your entities file declares, at every action,
-  // and the server-action check does not run. The `x-assume-role` rule applies
-  // the same in every mode.
+  // carries the roles and parents that your entity sources (files or
+  // ConfigMaps of Cedar entities) declare, at every action, and this check
+  // does not run. The `x-assume-role` rule applies in every mode.
+  //
+  // An instance admin, a user named in `LAKEKEEPER__INSTANCE_ADMINS`, is
+  // allowed every action without a policy, except reading and writing data
+  // and granting or revoking a grant. This does not hold when the request
+  // assumes a role or asks about another user.
   entity User in [Role, Server] {
-    // Email of the user, extracted from the authentication token.
-    // Not available for all token types.
-    // NOT UNIQUE: Lakekeeper does not enforce email uniqueness. Two distinct
-    // users may legitimately share an email (e.g. service principals using a
-    // shared mailbox, or default emails issued by an IDP). Do not use `email`
-    // as an identity discriminator in policies — use the entity UID
-    // (`Lakekeeper::User::"<provider>~<source>"`) or `provider_id`/`source_id`.
+    // A `?` marks an attribute that can be absent: test it with `has` (a tag
+    // with `hasTag`) before you read it, or the server refuses the policy.
+    // Email of the caller from the token. Absent on every other user, such as
+    // a grantee, and when the token carries none. Not unique: two users can
+    // share an email. Identify a user by `provider_id` and `source_id`, or by
+    // the entity ID (`Lakekeeper::User::"<provider>~<source>"`).
     email?: String,
-    // The user's roles as `Role` UIDs. Each is a parent of the user, so
-    // `principal in Role::"<project-id>/<provider>~<source-id>"` matches. Holds
-    // the user's roles in the object's project. Empty at server actions.
+    // The user's roles in the object's project as `Role` UIDs, empty at server
+    // actions. Each is a parent of the user, so this matches:
+    // `principal in Lakekeeper::Role::"<project-id>/<provider>~<source-id>"`
     roles: Set<Role>,
-    // The user's roles as {provider_id, source_id} records. Match with
-    // `.contains({provider_id: "ldap", source_id: "admins"})`. At server
-    // actions: the user's groups. At actions inside a project: every role the
-    // user holds in the object's project, Lakekeeper roles included.
+    // The user's roles as {provider_id, source_id} records; see "USER ROLES".
+    // Match with `.contains({provider_id: "ldap", source_id: "admins"})`.
     // A token role has the identity provider's id as `provider_id` (e.g. "oidc").
     // A request acting as a role has no `project_roles`: guard the read with
     // `principal is Lakekeeper::User`.
     project_roles: Set<{provider_id: String, source_id: String}>,
-    // The `source_id` of each of the user's groups, as a plain Set<String>.
-    // Lakekeeper roles are not in it.
-    // Match with `principal.global_role_ids.contains("admins")`.
+    // The `source_id` of each of the user's groups. Lakekeeper roles are not
+    // in it. Match with `principal.global_role_ids.contains("admins")`.
     // Filled only when `LAKEKEEPER__CEDAR__GLOBAL_ROLE_IDS_ENABLED=true`;
     // otherwise empty. Use it only when no two role providers share a
     // `source_id`; otherwise use `project_roles`.
     global_role_ids: Set<String>,
-    // Authentication provider of the user (e.g. "oidc", "kubernetes", etc.)
+    // Authentication provider of the user (e.g. "oidc", "kubernetes").
     provider_id: String,
-    // The ID of this user in its authentication provider
+    // The ID of this user in its authentication provider.
     source_id: String,
     // The project an action inside a project is decided in. Absent at server
-    // actions. To keep a policy away from server actions, add
-    // `!(resource is Lakekeeper::Server)` to its `when`. Use this condition, not a
-    // `principal has request_project` test: the server-action check refuses a
-    // `forbid` that reaches server actions with that test.
+    // actions; see "USER ROLES" above. To keep a policy away from server
+    // actions, add `!(resource is Lakekeeper::Server)` to its `when`.
     request_project?: Project,
-    // Derived identity attributes, populated from configured regex derivations.
-    // Configured via `LAKEKEEPER__CEDAR__USER_DERIVATIONS`.
-    // Each derivation matches a regex with named capture groups against a source
-    // field (source_id, provider_id). Named groups become string tags on this
-    // entity.
-    //
-    // Optional — only present when user derivations are configured.
-    //
-    // Access in policies (guard with has() since the field is optional):
+    // String tags derived from `source_id` or `provider_id` by the regexes in
+    // `LAKEKEEPER__CEDAR__USER_DERIVATIONS`: each named capture group that
+    // matches becomes a tag. Present only when derivations are configured:
     //   principal has derived_attributes &&
     //   principal.derived_attributes.hasTag("username") &&
     //   principal.derived_attributes.getTag("username")
     derived_attributes?: UserDerivedAttributes,
   };
 
-  // Derived identity attributes for a User, populated from configurable regex
-  // derivations (see `LAKEKEEPER__CEDAR__USER_DERIVATIONS`).
-  // Tags are keyed by regex named capture group names with String values.
-  // ID: same as the owning User entity ID (1:1 relationship).
+  // The derived attributes of one user; see `User.derived_attributes`. Its ID
+  // is the ID of that user.
   entity UserDerivedAttributes = {} tags String;
 
-  // Roles in Lakekeeper are scoped to projects.
-  // ID: "<project-id>/<provider_id>~<source_id>"
-  //     e.g. "my-project/lakekeeper~01943e3d-43c5-7a4e-b6dd-a88f0029acbd"
-  //          "my-project/oidc~data-engineers"
-  //
-  // A role nested in other roles has them as Cedar parents, so `in` means
-  // membership: `principal in Role::"my-project/oidc~admins"` holds for a
+  // A role belongs to one project. A role nested in other roles has them as
+  // Cedar parents, so `in` means membership:
+  // `principal in Lakekeeper::Role::"my-project/oidc~admins"` holds for a
   // caller acting as any role nested inside `admins`, at any depth. The same
-  // applies to a role named as a grant's grantee, to the subject of an
-  // introspection, and to the role named when assuming one. At server actions,
-  // acting as a role or asking about one is denied; see `User`.
+  // applies to a role named as a grant's grantee, to the role a permission
+  // check asks about, and to the role named when assuming one.
   entity Role in [Role, Project] = {
     project: Project,
-    // Provider of this role (e.g. "oidc", "lakekeeper", etc.)
+    // Provider of this role (e.g. "oidc", "lakekeeper").
     provider_id: String,
-    // The ID of this role in its provider
+    // The ID of this role in its provider.
     source_id: String,
   };
 
@@ -205,51 +194,35 @@ namespace Lakekeeper {
   //                                    server.
   //
   // Read a field: `resource.principal_privileges.direct.select`. Every field is
-  // always set; with no grants they are all false.
+  // always set; with no grants they are all false. A later release can add a
+  // field.
   //
-  // The name says whose they are, because the position does not. The record
-  // belongs to the request's `principal` wherever it is read — on the decided
-  // resource, on an object above it, or on an object reached from the
-  // principal's or a grantee's side. It is never that object's owner's, and
-  // never the grantee's.
+  // The record always describes the request's `principal`, never the owner of
+  // the object and never a grantee. The server fills it on every object of a
+  // request: the objects it decides, each item of a batch included, the
+  // objects above them, and the project of each user, role and grantee in the
+  // request. So `false` always means the privilege is not held, except on an
+  // object from an entity source, which carries whatever the source declares.
   //
-  // Each level has its own record type below. Both `direct` and `inherited`
-  // carry exactly the privileges grantable at that level, so an ancestor
-  // privilege outside this level's vocabulary stays out of `inherited`.
-  //
-  // Consequences worth knowing before writing a policy against
-  // `inherited`:
-  //   - `create` is grantable from the server down to a namespace but not on a
-  //     table, view or generic table, so a warehouse-level `create` grant does
-  //     not appear in a table's inherited record. Creating a table is authorized
-  //     on its namespace, which is where that grant does appear.
-  //   - `apply` is grantable only on a tag, and a tag's only ancestor is a
-  //     project, so `Tag.principal_privileges.inherited.apply` is always false.
-  //     Read `direct.apply` instead.
-  //   - `manage_tags` is grantable from the server down to a table, view or
-  //     generic table, but not on a tag, so `Tag.principal_privileges` has no
-  //     `manage_tags` field. A server or project carries no tags of its own; a
-  //     grant there appears in `inherited.manage_tags` on every project (server
-  //     grant only), warehouse, namespace, table, view and generic table beneath.
-  //   - `read_policies` and `manage_policies` are grantable on a project and a
-  //     warehouse. A project's only ancestor is the server, so both are always
-  //     false in `Project.principal_privileges.inherited`; a warehouse inherits
-  //     them from its project as usual.
+  // Each type of object has its own record type below. `direct` and
+  // `inherited` both hold exactly the privileges that can be granted on that
+  // type, so a privilege that can only be granted higher up is not a field:
+  //   - `create` is not a field of a table, view or generic table. Creating
+  //     one is authorized on its namespace, where a `create` grant from above
+  //     appears in `inherited`.
+  //   - `apply` is a field of a tag only. Read `direct.apply`:
+  //     `Tag.principal_privileges.inherited.apply` is always false.
+  //   - `read_policies` and `manage_policies` are fields of a project and a
+  //     warehouse only. Both are always false in
+  //     `Project.principal_privileges.inherited`.
   //
   // What a privilege allows is decided by the policies you load: these fields
   // are an input to a policy, never a decision on their own.
   // `GET /management/v1/grants/grantable-privileges` describes each name.
   //
-  // A request resolves the grants held on every object it places — the objects
-  // it decides, each item of a batch included, their ancestors, and the objects
-  // it reaches from the principal's or a grantee's side — so `false` means the
-  // privilege is not held, wherever the record appears. An object supplied
-  // through an external entity source is the exception: it carries whatever that
-  // file declares.
-  //
   // In a `forbid`, prefer attributes of `resource`: a forbid that reads another
-  // entity is skipped when that entity is missing, and a skipped forbid lets the
-  // request through.
+  // entity fails to evaluate when that entity is missing, and then denies the
+  // request whatever its condition says.
 
   // Grantable on the server.
   type ServerPrivileges = {
@@ -258,7 +231,9 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_backups: Bool,
     manage: Bool,
+    manage_backup_storage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
     manage_grants: Bool,
@@ -271,7 +246,9 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_backups: Bool,
     manage: Bool,
+    manage_backup_storage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
     manage_grants: Bool,
@@ -286,7 +263,9 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_backups: Bool,
     manage: Bool,
+    manage_backup_storage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
     manage_grants: Bool,
@@ -301,6 +280,7 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_backups: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -313,6 +293,7 @@ namespace Lakekeeper {
     select: Bool,
     write: Bool,
     manage_tags: Bool,
+    restore_backups: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -353,9 +334,7 @@ namespace Lakekeeper {
     manage_grants: Bool,
   };
 
-  // What the principal being authorized holds at each level: on the object
-  // itself, and on the objects above it. One pair per level, so each side
-  // carries that level's vocabulary and nothing else.
+  // The `direct` and `inherited` pair of each level; see `Grants` above.
   type ServerPrincipalPrivileges = {
     direct: ServerPrivileges,
     inherited: ServerPrivileges,
@@ -389,9 +368,8 @@ namespace Lakekeeper {
     inherited: TagPrivileges,
   };
 
-  // A governance-tag definition: a project-scoped vocabulary entry that can be
-  // attached to warehouses, namespaces, tables, views, generic tables and columns.
-  // ID: UUID  e.g. "01943e3d-43c5-7a4e-b6dd-a99f0029acbd"
+  // A governance tag definition of a project. A tag can be applied to
+  // warehouses, namespaces, tables, views, generic tables and columns.
   entity Tag in [Project] {
     project: Project,
     // Name of the tag definition (e.g. "pii.classification").
@@ -401,10 +379,11 @@ namespace Lakekeeper {
   };
 
   // ---------- Resource Hierarchy ----------
-  // Server > Project > Warehouse > Namespace > Table / View / GenericTable
+
+  // `resource in` an object covers the object and everything below it: for a
+  // namespace, also its child namespaces and their tables and views.
 
   // Server is the top-level administrative entity.
-  // ID: UUID  e.g. "6e64ed7d-ace0-4a0c-9242-25da8eb237f6"
   entity Server {
     // What the principal being authorized holds here; see `Grants` above.
     // `inherited` is always all false: the server has nothing above it.
@@ -412,14 +391,12 @@ namespace Lakekeeper {
   };
 
   // Project is a container for warehouses.
-  // ID: String (alphanumeric, hyphens, underscores)  e.g. "my-project"
   entity Project in [Server] {
     // What the principal being authorized holds here and above; see `Grants`.
     principal_privileges: ProjectPrincipalPrivileges,
   };
 
   // Warehouse is a container for namespaces.
-  // ID: UUID  e.g. "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9"
   entity Warehouse in [Project] {
     name: String,
     project: Project,
@@ -430,10 +407,10 @@ namespace Lakekeeper {
     // the protection cleared first, or `force` set on the request.
     protected: Bool,
     // Whether this warehouse has soft-deletion configured. When true, a `force`
-    // drop bypasses the configured grace period and is irreversible immediately.
-    // When false, drops are already hard deletes, and `force` only skips the
-    // protection against deletion. A call that bypasses the grace period also
-    // needs `ModifySoftDeletion` on this warehouse; see there.
+    // drop deletes at once, before the grace period ends, and the call also
+    // needs `ModifySoftDeletion` on this warehouse; see there. When false,
+    // every drop deletes at once, and `force` only skips the protection
+    // against deletion.
     soft_delete_enabled: Bool,
     // What the principal being authorized holds here and above; see `Grants`.
     principal_privileges: WarehousePrincipalPrivileges,
@@ -442,20 +419,17 @@ namespace Lakekeeper {
   };
 
   // Namespace can be nested within other namespaces or directly within a warehouse.
-  // ID: UUID  e.g. "01943e3d-43c5-7a4e-b6dd-a55c7796d9da"
   entity Namespace in [Namespace, Warehouse] {
     project: Project,
     warehouse: Warehouse,
-    // Full name of the namespace including all UTF-8 characters.
-    // Segments are separated by '.'.
-    // Lakekeeper enforces that no segment contains '.'.
+    // Full name of the namespace. Segments are separated by '.', and no
+    // segment contains '.'.
     name: String,
     // Whether this namespace is protected against deletion. Deleting or moving
     // it needs the protection cleared first, or `force` set on the request.
     protected: Bool,
-    // Current properties of this namespace, reflecting the state before any
-    // pending update. For properties being set during an update, see the
-    // context of the UpdateNamespaceProperties action.
+    // The stored properties, before the update of the request. The context of
+    // `UpdateNamespaceProperties` holds the properties being set.
     properties: ResourceProperties,
     // What the principal being authorized holds here and above; see `Grants`.
     principal_privileges: NamespacePrincipalPrivileges,
@@ -464,8 +438,6 @@ namespace Lakekeeper {
   };
 
   // Table entity for Iceberg tables.
-  // ID: "<warehouse-UUID>/<table-UUID>"
-  //     e.g. "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a66d8807eaeb"
   entity Table in [Namespace] {
     project: Project,
     warehouse: Warehouse,
@@ -476,9 +448,8 @@ namespace Lakekeeper {
     // Whether this table is protected against deletion. Dropping it needs the
     // protection cleared first, or `force` set on the request.
     protected: Bool,
-    // Current properties of this table, reflecting the state before any
-    // pending update. For properties being set during an update, see the
-    // context of the CommitTable action.
+    // The stored properties, before the update of the request. The context of
+    // `CommitTable` holds the properties being set.
     properties: ResourceProperties,
     // What the principal being authorized holds here and above; see `Grants`.
     principal_privileges: TablePrincipalPrivileges,
@@ -487,8 +458,6 @@ namespace Lakekeeper {
   };
 
   // View entity for Iceberg views.
-  // ID: "<warehouse-UUID>/<view-UUID>"
-  //     e.g. "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a77e9918fbfc"
   entity View in [Namespace] {
     project: Project,
     warehouse: Warehouse,
@@ -499,9 +468,8 @@ namespace Lakekeeper {
     // Whether this view is protected against deletion. Dropping it needs the
     // protection cleared first, or `force` set on the request.
     protected: Bool,
-    // Current properties of this view, reflecting the state before any
-    // pending update. For properties being set during an update, see the
-    // context of the CommitView action.
+    // The stored properties, before the update of the request. The context of
+    // `CommitView` holds the properties being set.
     properties: ResourceProperties,
     // What the principal being authorized holds here and above; see `Grants`.
     principal_privileges: ViewPrincipalPrivileges,
@@ -510,8 +478,6 @@ namespace Lakekeeper {
   };
 
   // GenericTable entity for non-Iceberg ("generic") tables.
-  // ID: "<warehouse-UUID>/<generic-table-UUID>"
-  //     e.g. "01943e3d-43c5-7a4e-b6dd-a44b6685c8c9/01943e3d-43c5-7a4e-b6dd-a88faa29bcad"
   entity GenericTable in [Namespace] {
     project: Project,
     warehouse: Warehouse,
@@ -532,37 +498,30 @@ namespace Lakekeeper {
 
   // ---------- Resource Properties ----------
 
-  // The key-value properties of a namespace, table, view or generic table.
-  // Property keys are chosen by whoever writes the object (for example "owner"
-  // or "classification"), so they are not known ahead of time and are held as
-  // Cedar tags rather than as fields. Every value has the shape
+  // The key-value properties of a namespace, table, view or generic table, as
+  // Cedar tags: one tag per property key. Every value has the shape
   // `ResourcePropertyValue` below.
   //
-  // Access in policies. Guard with `hasTag`, because any key may be missing:
+  // Any key may be missing, so guard with `hasTag`:
   //   resource.properties.hasTag("owner") &&
   //   resource.properties.getTag("owner").raw == "data-eng"
   entity ResourceProperties = {} tags ResourcePropertyValue;
 
   // Value type for each entry in ResourceProperties.
   type ResourcePropertyValue = {
-      // The original value of the property as a string, as stored in the
-      // Table / View / Namespace properties.
+      // The property value as stored.
       raw: String,
-      // Roles parsed from the property value.
-      // Provide roles using Cedar entity syntax:
-      // "[Lakekeeper::Role::\"<project-id>/<provider>~<source-id>\"]"
-      // Roles and Users can be mixed in a heterogeneous set.
+      // Roles named in the value of a property whose key starts with a
+      // configured prefix, by default `access_` or `access-`. The value is a
+      // JSON array of strings, each `role:<source_id>`, `user:<id>` or
+      // `role-full:[<project-id>/]<provider>~<source_id>`.
       roles: Set<Role>,
-      // Users parsed from the property value.
-      // Provide users using Cedar entity syntax:
-      // "[Lakekeeper::User::\"<user-id>\"]"
-      // Roles and Users can be mixed in a heterogeneous set.
+      // Users named by the `user:<id>` items of such a value.
       users: Set<User>,
-      // source_id of every role parsed from this property value, as plain strings.
-      // Only populated when `LAKEKEEPER__CEDAR__GLOBAL_ROLE_IDS_ENABLED=true`.
-      // Mirrors `User.global_role_ids` — enables simple policies like:
+      // The `source_id` of every role parsed from this property value. Compare
+      // it with `User.global_role_ids`; see there for when both are filled:
       //   resource.properties.getTag("access_read").global_role_ids.containsAny(principal.global_role_ids)
-      // Prefer `roles` when provider uniqueness cannot be guaranteed.
+      // Use `roles` when two role providers share a `source_id`.
       global_role_ids: Set<String>,
   };
 
@@ -574,11 +533,11 @@ namespace Lakekeeper {
   // wins — the same set the management API returns with `?effective=true`.
   // Column tags are not included.
   //
-  // Keys are the tag's name exactly as defined, case included: a tag named
-  // `PII` matches `hasTag("PII")`, not `hasTag("pii")`. Renaming a tag changes
-  // its key. Values keep their case too.
+  // Keys are the tag's name exactly as defined, with its upper and lower case:
+  // a tag named `PII` matches `hasTag("PII")`, not `hasTag("pii")`. Renaming a
+  // tag changes its key. Values keep their upper and lower case too.
   //
-  // Access in policies. Guard with `hasTag`, because any key may be missing:
+  // Any key may be missing, so guard with `hasTag`:
   //   resource.governance_tags.hasTag("PII")
   //   resource.governance_tags.hasTag("sensitivity") &&
   //   resource.governance_tags.getTag("sensitivity").value == "restricted"
@@ -596,8 +555,7 @@ namespace Lakekeeper {
       //   resource.governance_tags.hasTag("sensitivity") &&
       //   resource.governance_tags.getTag("sensitivity").values.contains("restricted")
       values: Set<String>,
-      // Whether `value` comes from a namespace or warehouse above rather than
-      // from this object.
+      // Whether `value` comes from a namespace or warehouse above this object.
       inherited: Bool,
   };
 
@@ -607,56 +565,61 @@ namespace Lakekeeper {
 
   // ---------- How action groups are named and nested ----------
   //
-  // Actions are collected into groups so that a policy can name one group
-  // instead of listing every action in it. Group names follow a few patterns:
+  // Actions are collected into groups so that a policy can name one group and
+  // cover every action in it. A level is a type of object: server, project,
+  // warehouse, namespace, table, view, generic table, role or tag.
   //
-  //   <Level>Actions             everything you can do to an object at that
-  //                              level. The levels are Server, Project, Role,
-  //                              Tag, Warehouse, Namespace, Table, View and
-  //                              GenericTable.
-  //   <Level><Step>Actions       one step of that level's ladder — see below.
-  //   GrantActions               grant administration, at every level.
-  //   <Level>GrantActions        grant administration at one level.
-  //   GrantReadActions           the read-only part of grant administration, at
-  //                              every level.
-  //   CedarPolicyActions         policy administration, at every level.
-  //   <Level>CedarPolicyActions  policy administration at one level.
-  //   CedarPolicyReadActions     the read-only part of policy administration, at
-  //                              every level.
-  //   DataPlaneActions           a flat marker for the actions that hand out data
-  //                              or data-access credentials. It has no ladder and
-  //                              no per-level parts.
-  //
-  // One concrete action is also a group: `UpdateStorage` contains
-  // `UpdateStorageCredential`, see there.
-  //
-  // A `<Level>Actions` group covers what may be done to the object. Deciding who
-  // else may act takes a grant-administration or a policy-administration group;
-  // see "Grant Administration Actions" and "Cedar Policy Actions" near the end
-  // of this file.
-  //
-  // Each level has a ladder that runs from the narrowest step to the widest.
-  // Every ladder starts at Describe and ends at Manage:
+  // Steps. Every level except roles has a row of groups called steps, from the
+  // narrowest to the widest:
   //
   //   Server, Project, Warehouse, Namespace   Describe < Create < Manage
   //   Table, View, GenericTable               Describe < Select < Write < Manage
   //   Tag                                     Describe < Apply < Manage
-  //   Role                                    no ladder — name the actions
   //
-  // The predefined `create` policies permit `<Level>CreateActions` without the
-  // actions that show what is inside a container: `ListEverythingInWarehouse`,
-  // `ListEverythingInNamespace`, the tasks and the endpoint statistics.
+  // A step is named `<Level><Step>Actions`, such as `TableSelectActions`, and
+  // a wider step holds every narrower one. A step holds the actions of one
+  // job, whether they touch data, metadata or settings: `TableWriteActions`
+  // holds data writes and also the commits that change the schema or the
+  // properties of the table.
   //
-  // `<Level>Actions` holds the whole ladder plus the level's tag action:
-  // `ManageWarehouseTags`, `ManageNamespaceTags`, `ManageTableTags`,
-  // `ManageViewTags`, `ManageGenericTableTags`, and `CreateTag` on a project.
-  // No group below `<Level>Actions` holds a tag action, because tags can decide
-  // access.
-  // On the server and on a tag, `<Level>Actions` holds the same as
-  // `<Level>ManageActions`.
+  // Groups that hold every action of one kind:
   //
-  // Read the nesting from the policy side rather than from the `in [...]` list.
-  // The declaration
+  //   <Level>Actions      every step of the level and its actions in no
+  //                       step. Grant administration, policy administration
+  //                       and moves are not in it. On the server and on a
+  //                       tag it holds the same as `<Level>ManageActions`.
+  //   RoleActions         every action on an existing role, except
+  //                       `IntrospectRoleAuthorization`. See "Role Actions".
+  //   GrantActions        grant administration. See "Grant Administration
+  //                       Actions" for what it holds.
+  //   CedarPolicyActions  every action on Cedar policies. See "Cedar Policy
+  //                       Actions" for its parts.
+  //   DataPlaneActions    reading and writing the data of existing tables,
+  //                       views and generic tables. See its declaration.
+  //
+  // In no step: these actions are in `<Level>Actions` and in none of its
+  // steps. A policy on `<Level>Actions` covers them. A policy on a step does
+  // not, also not one on `<Level>ManageActions`. They are `CreateTag` on a
+  // project; the tag action of a warehouse, namespace, table, view and
+  // generic table, such as `ManageTableTags`; `UpdateWarehouseBackupStorage`
+  // and `UpdateWarehouseBackupStorageCredential` on a warehouse; and
+  // `RestoreTableFromBackupInPlace` and `RestoreTableFromBackupAsNewTable` on
+  // a table.
+  //
+  // In no group: the moves are in no group at all, so no policy on a group
+  // covers them. Name each one you mean: `MoveNamespace`, `MoveTable`,
+  // `MoveView`, `MoveGenericTable`, `AcceptMovedNamespaceInWarehouse`,
+  // `AcceptMovedNamespaceInNamespace` and `AcceptMovedTabularInNamespace`.
+  // After a move, the moved object inherits the grants of its new parent and
+  // stops inheriting those of the old one, although no grant was changed.
+  //
+  // Three concrete actions are also groups: `UpdateStorage` contains
+  // `UpdateStorageCredential`, `UpdateWarehouseBackupStorage` contains
+  // `UpdateWarehouseBackupStorageCredential`, and `ManageWarehouseBackups`
+  // contains `TriggerWarehouseBackupCapture`, see there.
+  //
+  // In a declaration, `in [...]` lists the groups that hold the group or
+  // action on its left. The declaration
   //
   //   action "ProjectDescribeActions" in ["ProjectCreateActions", ...];
   //
@@ -665,25 +628,33 @@ namespace Lakekeeper {
   //   permit (principal, action in Lakekeeper::Action::"ProjectManageActions", resource)
   //
   // also allows every create action and every describe action. Permit the
-  // narrowest group that covers what you mean to allow. A forbid works the same
-  // way: forbidding `ProjectActions` forbids everything below it.
+  // narrowest group that covers what you mean to allow. A `forbid` on a group
+  // also stops every group and action inside it: a `forbid` on
+  // `TableWriteActions` also stops reading the table, because that group holds
+  // `TableSelectActions`. To stop only some actions, list them by name.
   //
-  // Each block below names its own ladder in one line and points back here.
+  // A later release adds every new action of one kind to the group of that
+  // kind, and can add an action to the step of its job. A policy on the
+  // group then covers that action. To cover only the actions a group holds
+  // today, list them by name in your policy. Action, group, type and attribute
+  // names keep their meaning. The release notes tell you when an action joins
+  // or leaves a group and when a deprecated name is removed.
   //
-  // Every level also has the deprecated `<Level>ModifyActions`, which holds exactly
-  // what `<Level>Actions` holds. The server logs a warning for every loaded policy
-  // that names one, and the policy API refuses a new or changed policy that names
-  // one. Write `<Level>Actions` to include tagging, or `<Level>ManageActions` to
-  // leave tagging out.
+  // Which groups to permit and which to forbid:
+  // https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#which-action-groups-to-permit-and-forbid
+  //
+  // Every level except roles also has the deprecated `<Level>ModifyActions`,
+  // which holds exactly what `<Level>Actions` holds. The server logs a warning
+  // for every loaded policy that names one, and the policy API refuses a new
+  // or changed policy that names one. Write `<Level>Actions` to keep what the
+  // policy covers, or `<Level>ManageActions` to leave out the actions in no
+  // step, such as tagging.
 
   // ---------- Server Actions ----------
-  // Actions on the server: Describe < Create < Manage. `ServerActions` holds
-  // the same as `ServerManageActions`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on the server. See "How action groups are named and nested" above.
   //
-  // At a server action a user carries their groups; see "USER ROLES" at `User`.
-  //
-  // Name a group with the flat form:
+  // At a server action a user carries their user groups and no Lakekeeper
+  // role; see "USER ROLES" at `User`. A permit that names a user group:
   //
   //   permit (
   //     principal is Lakekeeper::User,
@@ -692,10 +663,8 @@ namespace Lakekeeper {
   //   )
   //   when { principal.project_roles.contains({provider_id: "ldap", source_id: "user-admins"}) };
   //
-  // Give a user access to server actions with a server grant: grant the user a
-  // privilege on the server, and load these permits, one per privilege. No
-  // predefined policy decides server actions, so a server grant does nothing
-  // without them:
+  // A server grant gives a user a privilege on the server. It allows something
+  // only through a policy that reads it, one per privilege:
   //
   //   permit (principal, action in Lakekeeper::Action::"ServerDescribeActions", resource is Lakekeeper::Server)
   //   when { resource.principal_privileges.direct.describe };
@@ -712,90 +681,67 @@ namespace Lakekeeper {
   //   permit (principal, action == Lakekeeper::Action::"ReadServerGrants", resource is Lakekeeper::Server)
   //   when { resource.principal_privileges.direct.read_grants };
   //
-  // Server grants go to users only. A role belongs to a project, so a role
-  // holding one would hand server power to whoever manages that project's role
-  // members. To give a team server access, name its group with the flat form.
+  // Only users can hold a server grant. To give a team server access, name its
+  // user group as above.
   //
-  // A `forbid` on a group with an unconstrained `action` holds at every action,
-  // server actions included, and also stops its members from assuming a role:
+  // A `forbid` on a user group with an unconstrained `action` holds at every
+  // action, server actions included, and also stops its members from assuming
+  // a role:
   //
   //   forbid (principal is Lakekeeper::User, action, resource)
   //   when { principal.project_roles.contains({provider_id: "ldap", source_id: "contractors"}) };
   //
   // A `forbid` on fewer actions should also name `AssumeRole`.
   //
-  // To fix a `forbid` that names a group by its `Role` id, split it in two:
-  // keep the original for actions inside projects, and add a copy for server
-  // actions that uses the flat form. A `Role` id in the scope moves into the
-  // `when`:
+  // A `forbid` on the `Role` id of a user group, and a `permit` whose `unless`
+  // names the group, each need two policies: one for actions inside projects
+  // and one for server actions. The docs show both:
+  // https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#role-scope-at-server-actions
   //
-  //   forbid (principal in Lakekeeper::Role::"my-project/ldap~contractors", action, resource)
-  //   when { !(resource is Lakekeeper::Server) };
-  //
-  //   forbid (principal, action, resource is Lakekeeper::Server)
-  //   when { (principal is Lakekeeper::User && principal.project_roles.contains({provider_id: "ldap", source_id: "contractors"})) };
-  //
-  // Split a `permit` whose exception names the group the same way: the copy
-  // keeps the exception, the actions and the other conditions. If the group's
-  // provider is no longer configured, the flat form matches nobody; name a group
-  // the members still hold.
-  //
-  // A decision about another user — a grant's grantee, or the subject of a
-  // permission check — sees that user's directory groups. With persisted token
-  // roles it also sees the token groups last stored for them. Stored token
-  // roles are a snapshot of the user's last token and go stale: to decide about
-  // users who are not signed in, use a role provider (LDAP, Entra ID, Okta).
-  // Admission groups come only with the user's own requests.
+  // A decision about another user, such as the grantee of a grant, sees that
+  // user's directory groups. It sees the groups from that user's tokens only
+  // when the server is set to store them, and then those of the last token it
+  // saw. It never sees the groups that an admission gate added.
   action "ServerActions";
   action "ServerDescribeActions" in ["ServerActions", "ServerCreateActions", "ServerManageActions"];
   action "ServerCreateActions" in ["ServerActions", "ServerManageActions"];
   action "ServerManageActions" in ["ServerActions", "ServerModifyActions"];
   // Deprecated; see "How action groups are named and nested".
   action "ServerModifyActions" in ["ServerActions"];
-  // Read-only actions on the server itself.
-  //
   //   ListUsers — list the users this server knows about.
-  //
-  // The server's Cedar policies are policy administration; see "Cedar Policy
-  // Actions" below.
   action ListUsers in ["ServerDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Server]
     };
-  // Changing the users this server knows about.
-  //
-  //   ProvisionUsers — create a user record in Lakekeeper, either through the
-  //     API or the first time that user makes an authenticated request.
+  //   ProvisionUsers — create the record of another user through the API.
+  //     A user's own record, created on their first request, asks no action.
   //   UpdateUsers — change what Lakekeeper stores about a user.
   //   DeleteUsers — remove a user record.
   //
-  // Every user can update and delete their own user record. The server allows
-  // that before any policy is evaluated, so it needs no policy and holds under
-  // a `forbid` on `UpdateUsers` or `DeleteUsers`.
+  // Every user can update and delete their own user record. That needs no
+  // policy and holds under a `forbid` on `UpdateUsers` or `DeleteUsers`.
   action UpdateUsers, DeleteUsers, ProvisionUsers in ["ServerManageActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Server]
     };
+  // A context attribute marked `?` at a create action, here and below, is
+  // absent when listing allowed actions and in a permission check without it.
   action CreateProject in ["ServerCreateActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Server],
       context: {
-        // Name of the project being created. Absent when listing allowed actions
-        // or when not specified via the check API.
+        // Name of the project being created.
         project_name?: String,
-        // Externally provided project ID. Absent when listing allowed actions
-        // or when not specified via the check API.
+        // Externally provided project ID.
         project_id?: String,
       }
     };
 
   // ---------- Project Actions ----------
-  // Actions on a project: Describe < Create < Manage < ProjectActions, which
-  // adds `CreateTag`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a project. See "How action groups are named and nested" above.
   action "ProjectActions";
   action "ProjectDescribeActions" in ["ProjectActions", "ProjectCreateActions", "ProjectManageActions"];
   action "ProjectCreateActions" in ["ProjectActions", "ProjectManageActions"];
@@ -805,42 +751,36 @@ namespace Lakekeeper {
   // `IncludeProjectInList` is asked once for every project a list request
   // found, and decides whether that project shows up in the answer. Forbid it
   // to hide projects from listings while leaving access to them alone; forbid
-  // `ListWarehouses` or another `ListX` action to deny the list request itself.
+  // `ListWarehouses` or another list action to deny the list request itself.
   // The same holds for `IncludeWarehouseInList`, `IncludeNamespaceInList`,
   // `IncludeTableInList`, `IncludeViewInList` and `IncludeGenericTableInList`.
-  //
-  // One exception: a listing skips the per-item check when the caller is
-  // allowed to list everything at the level it lists: `ListEverythingInWarehouse`
-  // for warehouse-wide listings, `ListEverythingInNamespace` for listings inside
-  // that namespace.
+  // A listing skips this check when the caller may list everything there, see
+  // `ListEverythingInWarehouse` and `ListEverythingInNamespace`.
   action GetProjectMetadata, ListWarehouses, IncludeProjectInList in ["ProjectDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project],
       context: {
         // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // create, manage, manage_tags or restore_backups as a direct grant on an
+        // object strictly below the resource that is not soft-deleted. No other
+        // privilege counts.
         principal_has_privilege_below: Bool,
       }
     };
+  // `ListRoles` lists the project's roles. The listings that follow nested
+  // roles, all members of a role and all roles a role is a member of, also ask
+  // `ListRoles` on the project, and not `ReadRoleAssignments` on the role.
   action ListRoles, SearchRoles, GetProjectEndpointStatistics, GetProjectTaskQueueConfig,
          GetProjectTasks, ListTags in ["ProjectDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project]
     };
-  // `ReadUserRoleAssignments` lists the roles a user holds in this project, as
-  // `GET /management/v1/user/{id}/roles` and `/roles/transitive` return them.
-  // It is in no action group: a policy reaches it by naming it, or by leaving
-  // `action` unconstrained. The predefined `describe`, `create`, `manage` and
-  // `manage_grants` policies name it.
-  //
-  // Everyone can always read their own assignments. The server allows that
-  // before any policy is evaluated, so it needs no policy and holds under a
-  // `forbid` on this action.
-  action ReadUserRoleAssignments
+  // `ReadUserRoleAssignments` lists the roles a user holds in this project.
+  // Every user can read their own assignments. That needs no policy and holds
+  // under a `forbid` on this action.
+  action ReadUserRoleAssignments in ["ProjectDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project]
@@ -857,28 +797,16 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Project],
       context: {
-        // Name of the warehouse being created. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Name of the warehouse being created.
         warehouse_name?: String,
       }
     };
-  // `ProjectCreateActions` is about creating places to put data: warehouses
-  // here, and namespaces, tables and views further down. Creating tag
-  // definitions is not part of it — they shape how the project is governed
-  // rather than what it stores, and tags can decide access, so `CreateTag` is
-  // in `ProjectActions` but in no group below it. Creating roles lives in
-  // `ProjectGrantActions`: a role exists to hold grants and hand them to its
-  // members.
-  //
-  // To let someone create tags or roles without handing them a whole group,
-  // permit `CreateTag` or `CreateRole` by name.
   action CreateRole in ["ProjectGrantActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project],
       context: {
-        // Name of the role being created. Absent when listing allowed actions
-        // or when not specified via the check API.
+        // Name of the role being created.
         role_name?: String,
         // The provider and source id the request binds the new role to. Both
         // are present or both absent; absent, the role is created in the
@@ -888,62 +816,81 @@ namespace Lakekeeper {
         requested_source_id?: String,
       }
     };
+  // Creating a tag definition. In no step.
   action CreateTag in ["ProjectActions", "ProjectModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project],
       context: {
-        // Name of the tag definition being created. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Name of the tag definition being created.
         tag_name?: String,
       }
     };
 
   // ---------- Role Actions ----------
-  // Actions on a role. Roles have no ladder: `RoleActions` is the only group,
-  // so there is no `RoleDescribeActions` to look for. To let someone read a
-  // role without changing it, name the actions you mean.
+  // Actions on a role. Roles have no steps. `RoleReadActions`, inside
+  // `RoleActions`, holds the actions that only read: `ReadRole`,
+  // `ReadRoleMetadata` and `ReadRoleAssignments`.
+  //
+  // A `permit` on `RoleActions` gives more than editing roles. The group
+  // holds `ManageRoleAssignments`, which decides who holds the role's grants,
+  // and `AssumeRole`, which lets the caller act as the role without being a
+  // member of it.
   action "RoleActions";
+  action "RoleReadActions" in ["RoleActions"];
 
-  // Asking what another principal may do on a role is grant introspection, not
-  // a role action: it belongs to `GrantReadActions` (there is no
-  // `RoleGrantActions`), so a forbid on `GrantActions` covers it too.
+  // `IntrospectRoleAuthorization` asks what another principal may do on a
+  // role. It is in `GrantReadActions` and not in `RoleActions`. See
+  // `Introspect<Level>Authorization` under "Grant Administration Actions".
   action IntrospectRoleAuthorization in ["GrantReadActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Role]
     };
 
-  // Reading and changing a role itself.
-  //
   //   AssumeRole — act as this role for the request. The request is then decided
   //     as if the role made it, so the caller gets everything the role holds,
-  //     including what the roles nested inside it hold. This is the one action
-  //     that changes who the caller is, so permit it narrowly.
-  //   ReadRole — read the role, including who its members are.
-  //   ReadRoleMetadata — read only the role's name and the project it lives in.
-  //     Used when assignments are listed across projects.
+  //     including what the roles it is nested in hold. Permit it narrowly.
+  //   ReadRole — read the role's name, description, provider and source id.
+  //     For its members, see `ReadRoleAssignments`.
+  //   ReadRoleMetadata — read the role's name, project, provider and source
+  //     id, without its description. Asked by a request that finds a role by
+  //     its id in any project.
   //   UpdateRole — change the role's name or description.
   //   DeleteRole — remove the role.
-  action AssumeRole, DeleteRole, UpdateRole, ReadRole, ReadRoleMetadata in ["RoleActions"]
+  action AssumeRole, DeleteRole, UpdateRole in ["RoleActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Role]
     };
-  // Role-membership (assignment) actions, gating the role-membership management
-  // API. Roles may have both users and other roles as members (recursive roles).
-  //   ManageRoleAssignments — add/remove members (user or role) of this role.
-  //   ReadRoleAssignments   — list this role's members, parents and assignments.
-  action ManageRoleAssignments, ReadRoleAssignments in ["RoleActions"]
+  action ReadRole, ReadRoleMetadata in ["RoleReadActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Role]
     };
-  // UpdateRoleSourceSystem — change this role's source id. The management API
+  //   ManageRoleAssignments — add and remove members of this role, users or
+  //     roles. A member holds the role's grants. Adding a member asks only
+  //     this action on the role, so whoever has it can add themselves. On a
+  //     `system` role, only an instance admin can change the members, and
+  //     only users can be added.
+  //   ReadRoleAssignments — list this role's direct members and the roles it
+  //     is directly a member of. For the listings through nested roles, see
+  //     `ListRoles`.
+  action ManageRoleAssignments in ["RoleActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Role]
+    };
+  action ReadRoleAssignments in ["RoleReadActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Role]
+    };
+  // `UpdateRoleSourceSystem` changes this role's source id. The management API
   // rebinds only roles managed in Lakekeeper, onto the `lakekeeper` provider.
-  // The requested provider and source id arrive as context, so policies can
-  // gate them (e.g. forbid a source id another team's policies name). Context is
-  // absent when listing allowed actions.
+  // The context holds the requested provider and source id, so a policy can
+  // limit them, for example forbid a source id that another team's policies
+  // name. Both are absent when listing allowed actions.
   action UpdateRoleSourceSystem in ["RoleActions"]
     appliesTo {
       principal: [User, Role],
@@ -955,21 +902,19 @@ namespace Lakekeeper {
     };
 
   // ---------- Tag Actions ----------
-  // Actions on a governance-tag definition.
-  //   ReadTag            — read a tag definition (name, value kind, allowed values).
-  //   UpdateTag          — update a tag definition (rename, widen scope, add values).
-  //                        A rename changes the key that policies read, on every
-  //                        object the tag is on.
-  //   DeleteTag          — delete a tag definition.
-  //   ApplyTag           — attach this tag to a target, or set a new value on a
-  //                        target it is already on; see the note below.
-  //   RemoveTag          — take this tag off a target; see the note below.
-  //   ReadTagAttachments      — list every target a tag definition is attached to (reverse lookup).
-  //   IntrospectTagAuthorization — inspect another principal's access to this tag.
+  // Actions on a tag definition. See "How action groups are named and nested".
   //
-  // Actions on a tag definition: Describe < Apply < Manage. `TagActions` holds
-  // the same as `TagManageActions`.
-  // See "How action groups are named and nested" above for how to read this.
+  //   ReadTag — read a tag definition: name, value kind, allowed values.
+  //   UpdateTag — rename a tag definition, widen its scope or add values. A
+  //     rename changes the key that policies read on every object with the tag.
+  //   DeleteTag — delete a tag definition.
+  //   ApplyTag — attach this tag to a target, or set a new value on a target
+  //     it is already on.
+  //   RemoveTag — take this tag off a target.
+  //   ReadTagAttachments — list every object the tag is attached to.
+  //   IntrospectTagAuthorization — ask what another principal may do on this
+  //     tag. See `Introspect<Level>Authorization` under "Grant Administration
+  //     Actions".
   action "TagActions";
   action "TagDescribeActions" in ["TagActions", "TagApplyActions", "TagManageActions"];
   action "TagApplyActions" in ["TagActions", "TagManageActions"];
@@ -981,16 +926,10 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Tag]
     };
-  // Attaching and detaching a tag uses the definition rather than changing it,
-  // so these have their own group. That lets you give someone the right to
-  // classify objects without also letting them rename or delete the tag.
-  //
   // Attaching or detaching needs two permits: `ApplyTag` or `RemoveTag` on the
   // tag, and the target's own tag action — `ManageWarehouseTags`,
   // `ManageNamespaceTags`, `ManageTableTags`, `ManageViewTags` or
-  // `ManageGenericTableTags` — on the object the tag goes on. The server
-  // requires both. This schema cannot express the pairing, so permitting only
-  // one of the two is not enough.
+  // `ManageGenericTableTags` — on the object the tag goes on.
   action ApplyTag, RemoveTag in ["TagApplyActions"]
     appliesTo {
       principal: [User, Role],
@@ -1003,9 +942,6 @@ namespace Lakekeeper {
   // tags), `GetViewMetadata` or `GetGenericTableMetadata`. An inherited tag is
   // returned with its value and the warehouse or namespace it is attached to,
   // without a check on that warehouse or namespace.
-  // `ReadTagAttachments` sits here rather than with the read actions because it
-  // lists every object a tag is attached to. That says a good deal more about
-  // what is in the catalog than reading the tag's own definition does.
   action UpdateTag, DeleteTag, ReadTagAttachments in ["TagManageActions"]
     appliesTo {
       principal: [User, Role],
@@ -1013,22 +949,21 @@ namespace Lakekeeper {
     };
 
   // ---------- Warehouse Actions ----------
-  // Actions on a warehouse: Describe < Create < Manage < WarehouseActions,
-  // which adds `ManageWarehouseTags`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a warehouse. See "How action groups are named and nested" above.
   action "WarehouseActions";
   action "WarehouseDescribeActions" in ["WarehouseActions", "WarehouseCreateActions", "WarehouseManageActions"];
   action "WarehouseCreateActions" in ["WarehouseActions", "WarehouseManageActions"];
   action "WarehouseManageActions" in ["WarehouseActions", "WarehouseModifyActions"];
   // Deprecated; see "How action groups are named and nested".
   action "WarehouseModifyActions" in ["WarehouseActions"];
-  //   UseWarehouse — reach the warehouse at all. Every request against the
-  //     warehouse is checked for this first, so forbidding it hides the
-  //     warehouse: requests are answered as if it were not there. Reading
-  //     grants is the exception: a caller allowed to read the grants on the
-  //     warehouse, or on an object inside it, still receives them, and so learns
-  //     that the warehouse exists.
-  //   GetConfig — read the Iceberg REST config endpoint that clients call when
+  //   UseWarehouse — asked with every other action on the warehouse itself,
+  //     such as listing its namespaces, and when a storage request for the
+  //     warehouse is signed. Where it is denied, the answer is as if the
+  //     warehouse were not there. A request on a namespace, table, view or
+  //     generic table asks it only together with an action on the warehouse,
+  //     as listing the namespaces in a namespace and undropping a table do.
+  //     Loading, committing, creating and listing tables do not ask it.
+  //   GetConfig — read the configuration that Iceberg clients ask for when
   //     they connect.
   action UseWarehouse, ListNamespacesInWarehouse, GetWarehouseMetadata, GetConfig,
          IncludeWarehouseInList in ["WarehouseDescribeActions"]
@@ -1036,17 +971,18 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // See `principal_has_privilege_below` at `GetProjectMetadata`.
         principal_has_privilege_below: Bool,
       }
     };
-  //   ListEverythingInWarehouse — list everything in warehouse-wide listings
-  //     without the per-item `IncludeXInList` check: top-level namespaces, the
-  //     table and view search, soft-deleted tabulars and tasks. Listings inside a
-  //     namespace ask `ListEverythingInNamespace`.
+  //   ListEverythingInWarehouse — list without the per-item
+  //     `Include<Level>InList` check: namespaces at every level, the table and
+  //     view search, the soft-deleted objects and tasks. With it the
+  //     table health ranking shows every table. The table health totals are
+  //     denied without it. A listing of the namespaces in a namespace asks
+  //     this action first, and `ListEverythingInNamespace` only when this one
+  //     is denied. A listing of the tables, views or generic tables in a
+  //     namespace asks only `ListEverythingInNamespace`.
   action ListDeletedTabulars, GetTaskQueueConfig, GetAllTasks,
          ListEverythingInWarehouse, GetWarehouseEndpointStatistics,
          ListWarehouseTableHealth, GetWarehouseTableHealthTotals in ["WarehouseDescribeActions"]
@@ -1054,10 +990,14 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse]
     };
-  // `UpdateStorage` changes or validates the storage profile, or validates the
-  // storage the warehouse runs with. A profile change also replaces or clears
-  // the storage credential, so it and its validation ask
-  // `UpdateStorageCredential` too.
+  // `UpdateStorage` changes or validates the storage of the warehouse:
+  //   - a change of the profile's settings, such as token lifetimes or whether
+  //     Lakekeeper vends credentials, keeps the storage credential and asks
+  //     `UpdateStorage` and `GetWarehouseMetadata`;
+  //   - replacing the whole profile also replaces or clears the credential:
+  //     it and its validation ask `UpdateStorage` and
+  //     `UpdateStorageCredential`;
+  //   - validating the storage the warehouse runs with asks `UpdateStorage`.
   //
   // `ModifySoftDeletion` changes the soft-deletion settings. Where soft-deletion
   // is configured, every call that deletes before the grace period ends asks
@@ -1074,19 +1014,16 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse]
     };
-  // Attaching and removing tags on the warehouse. In no group below
-  // `WarehouseActions`: tags can decide access, so a `manage` grant does not
-  // tag.
+  // Attaching and removing tags on the warehouse. In no step.
   action ManageWarehouseTags in ["WarehouseActions", "WarehouseModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse]
     };
   // Replacing or clearing the storage credential, or validating a replacement,
-  // with the storage profile left as it is. It sits inside `UpdateStorage`:
-  // `action in [UpdateStorage]` covers both. `action == UpdateStorage` matches
-  // only `UpdateStorage`: such a permit allows no profile change, and such a
-  // forbid does not stop credential replacement.
+  // with the storage profile left as it is. `action in [UpdateStorage]` covers
+  // this action too. `action == UpdateStorage` matches only `UpdateStorage`:
+  // such a forbid does not stop a credential replacement.
   action UpdateStorageCredential in ["UpdateStorage", "WarehouseManageActions"]
     appliesTo {
       principal: [User, Role],
@@ -1097,7 +1034,7 @@ namespace Lakekeeper {
   // holds files. Asked together with `CreateTable` or
   // `CreateGenericTableInNamespace` on the namespace. The files may lie
   // anywhere in the warehouse's storage, for example orphaned files of a
-  // dropped table, so it is a right on the warehouse.
+  // dropped table.
   action RegisterTable in ["WarehouseManageActions"]
     appliesTo {
       principal: [User, Role],
@@ -1105,35 +1042,124 @@ namespace Lakekeeper {
     };
   // Registering a view from a view metadata file that is already in the
   // warehouse's storage. Asked together with `CreateView` on the namespace.
-  // The file may lie anywhere in the warehouse's storage, so it is a right on
-  // the warehouse.
+  // The file may lie anywhere in the warehouse's storage.
   action RegisterView in ["WarehouseManageActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse]
+    };
+  // Backups of the warehouse's tables.
+  //   GetWarehouseBackupConfiguration — see the backup selections, the problems
+  //     with their captures, and where backups are stored, without the
+  //     credential.
+  //   UpdateWarehouseBackupStorage — choose where backups are stored, and
+  //     change how the storage is reached. The location stays until it is
+  //     unregistered. In no step.
+  //   UpdateWarehouseBackupStorageCredential — replace the credential of the
+  //     backup storage. `UpdateWarehouseBackupStorage` contains it.
+  //   TakeOverWarehouseBackupLocation — let this server write into the stored
+  //     backup location again after backups stopped, for example after
+  //     Lakekeeper's database was restored. It changes no storage setting.
+  //   ManageWarehouseBackups — choose what is backed up and how long backups
+  //     are kept. This can remove backups, because it can let captures expire.
+  //   TriggerWarehouseBackupCapture — start a capture now. Depending on the
+  //     retention, this can let an earlier capture expire.
+  //     `ManageWarehouseBackups` contains it.
+  //   RestoreFromBackupInWarehouse — restore any table of the warehouse, also
+  //     from the backups of an earlier table that had the same id. In place
+  //     also needs `GetTableMetadata`, `CommitTable` and `GetTableTasks` on the
+  //     table. As a new table also needs `CreateTable` on its namespace, and
+  //     `GetTableMetadata` and `ReadTableData` on the original unless that was
+  //     dropped for good. Copying the grants also needs `ManageTableGrants` on
+  //     the new table and `ReadTableGrants` on the original. If the original
+  //     was dropped for good, it needs `ReadWarehouseSubtreeGrants` on the
+  //     warehouse instead. Both restores can attach tags from the backup and
+  //     ask no tag action.
+  //   ListWarehouseMissingBackups — see which tables and views a selection's
+  //     last capture did not back up, and why.
+  //   ListWarehouseTablesWithoutBackupSelection — list the tables, views and
+  //     generic tables that no enabled backup selection covers.
+  // Both lists also ask `ListEverythingInWarehouse`. Setting the backup storage
+  // asks `UpdateWarehouseBackupStorage` and its credential action.
+  // Unregistering the location asks these two and `ManageWarehouseBackups`.
+  action GetWarehouseBackupConfiguration, ListWarehouseMissingBackups,
+         ListWarehouseTablesWithoutBackupSelection in ["WarehouseDescribeActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  action ManageWarehouseBackups in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  action RestoreFromBackupInWarehouse in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  action TriggerWarehouseBackupCapture in ["ManageWarehouseBackups", "WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  // The backup storage a request is about, taken from the storage profile in
+  // the request, or from the stored one when the request carries none.
+  type BackupStorageContext = {
+    // Where backups are stored, as a URL. For bucket `backups` and prefix
+    // `lakekeeper`:
+    //   S3, S3-compatible, R2, STACKIT: s3://backups/lakekeeper
+    //   GCS:                            gs://backups/lakekeeper
+    // A bucket without a prefix is `s3://backups`. To allow the bucket with or
+    // without a prefix: `context.backup_location == "s3://backups" ||
+    // context.backup_location like "s3://backups/*"`. The S3 family shares one
+    // format, so tell its stores apart by `backup_storage_endpoint`.
+    backup_location: String,
+    // The custom endpoint of the backup storage, as the storage profile sets
+    // it. For example:
+    //   S3-compatible:             https://minio.example.com/
+    //   R2:                        https://myaccount.r2.cloudflarestorage.com/
+    //   STACKIT endpoint override: https://object.storage.example.com/
+    // Absent when the profile sets none, as is usual for S3 on AWS and for
+    // STACKIT's own endpoints, and always absent for GCS. A policy that limits
+    // `backup_location` should limit this too: on S3, S3-compatible stores and
+    // R2 the endpoint may change while the location stays the same.
+    backup_storage_endpoint?: String,
+  };
+  action UpdateWarehouseBackupStorage in ["WarehouseActions", "WarehouseModifyActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
+    };
+  action UpdateWarehouseBackupStorageCredential in ["UpdateWarehouseBackupStorage"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
+    };
+  action TakeOverWarehouseBackupLocation in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
     };
   action CreateNamespaceInWarehouse in ["WarehouseCreateActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // Name of the namespace being created. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Name of the namespace being created.
         namespace_name?: String,
         // Initial property values for the namespace being created.
         initial_namespace_properties: ResourceProperties,
       }
     };
   // Accepting a namespace moved in from elsewhere, as a child of the warehouse
-  // root. Distinct from creating one: a create adds an *empty* child, while a
-  // move arrives carrying existing contents and the grants held on them, which
-  // this warehouse's grantees can then read. Authorized alongside
-  // `CreateNamespaceInWarehouse`, so a policy must allow both to admit a move.
-  //
-  // Like `MoveNamespace`, this action is in no group at all — accepting a
-  // subtree changes what that subtree inherits, so a permit on
-  // `WarehouseCreateActions` does not cover it. Name
-  // `AcceptMovedNamespaceInWarehouse` in the policy.
+  // root. A moved namespace arrives with its contents and the grants held on
+  // them, which this warehouse's grantees can then read. Asked together with
+  // `CreateNamespaceInWarehouse`, so a policy must allow both to admit a
+  // move. In no group.
   action AcceptMovedNamespaceInWarehouse
     appliesTo {
       principal: [User, Role],
@@ -1146,9 +1172,7 @@ namespace Lakekeeper {
     };
 
   // ---------- Namespace Actions ----------
-  // Actions on a namespace: Describe < Create < Manage < NamespaceActions,
-  // which adds `ManageNamespaceTags`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a namespace. See "How action groups are named and nested" above.
   action "NamespaceActions";
   action "NamespaceDescribeActions" in ["NamespaceActions", "NamespaceCreateActions", "NamespaceManageActions"];
   action "NamespaceCreateActions" in ["NamespaceActions", "NamespaceManageActions"];
@@ -1162,15 +1186,12 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // See `principal_has_privilege_below` at `GetProjectMetadata`.
         principal_has_privilege_below: Bool,
       }
     };
   //   ListEverythingInNamespace — list everything directly in the namespace
-  //     without the per-item `IncludeXInList` check: tables, views, generic
+  //     without the per-item `Include<Level>InList` check: tables, views, generic
   //     tables and child namespaces. Allow it on
   //     `resource in Lakekeeper::Warehouse::"<id>"` to cover every namespace of
   //     a warehouse.
@@ -1184,26 +1205,17 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace]
     };
-  // Attaching and removing tags on the namespace. In no group below
-  // `NamespaceActions`: tags can decide access, so a `manage` grant does not
-  // tag.
+  // Attaching and removing tags on the namespace. In no step.
   action ManageNamespaceTags in ["NamespaceActions", "NamespaceModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Namespace]
     };
-  // Moving a namespace to a new path — re-parenting, renaming, or both. Only the
-  // source half of a move: the destination is authorized separately as
-  // `CreateNamespaceIn{Namespace,Warehouse}` plus
-  // `AcceptMovedNamespaceIn{Namespace,Warehouse}` on the parent it arrives under,
-  // so a policy allowing a move out does not by itself allow the move in.
-  //
-  // Re-parenting changes what the namespace's contents inherit — the destination
-  // subtree's grants start applying and the old parent's stop — without a grant
-  // record changing anywhere. A move is therefore an act of grant administration
-  // as much as of modification and belongs to no group: to allow it, a policy
-  // must name `MoveNamespace` explicitly. Policies that care about where data
-  // may live should read `destination`.
+  // Moving a namespace to another parent, to a new name, or both. The move
+  // also needs `CreateNamespaceIn{Namespace,Warehouse}` and
+  // `AcceptMovedNamespaceIn{Namespace,Warehouse}` on the parent the namespace
+  // arrives under. In no group. To decide where data may live, read
+  // `destination`.
   action MoveNamespace
     appliesTo {
       principal: [User, Role],
@@ -1212,36 +1224,32 @@ namespace Lakekeeper {
         // Full destination path, including the new leaf name. Dotted, as in
         // `Namespace.name`, so `like "prod.*"` matches a destination subtree.
         destination: String,
-        // Whether the namespace is moved even though it is protected against
-        // deletion. The protection itself stays set. `force` on
-        // `DeleteNamespace` means more than this — see there.
+        // True moves the namespace although it is protected against deletion.
+        // The protection stays set.
         force: Bool,
       }
     };
-  // The destination half; see `AcceptMovedNamespaceInWarehouse`. Outside
-  // `NamespaceCreateActions` for the reason `MoveNamespace` is outside
-  // `NamespaceManageActions`: accepting a subtree changes what it inherits.
+  // As `AcceptMovedNamespaceInWarehouse`, for a namespace that arrives as a
+  // child of this namespace. Asked together with `CreateNamespaceInNamespace`.
+  // In no group.
   action AcceptMovedNamespaceInNamespace
     appliesTo {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Full path the namespace is moving from, as it stands before the move.
-        // Dotted, as in `Namespace.name`.
+        // As `source` on `AcceptMovedNamespaceInWarehouse`.
         source: String,
       }
     };
   // Accepting a table, view or generic table moved in from another namespace.
-  // Authorized alongside the matching `Create*` action on this namespace, so a
-  // policy must allow both to admit a move. Outside `NamespaceCreateActions` for
-  // the reason `AcceptMovedNamespaceInNamespace` is: what arrives brings its
-  // contents and the grants held on it.
+  // Asked together with the matching create action on this namespace, so a
+  // policy must allow both to admit a move. In no group.
   action AcceptMovedTabularInNamespace
     appliesTo {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Namespace the tabular is moving from. Dotted, as in `Namespace.name`.
+        // Namespace the object is moving from. Dotted, as in `Namespace.name`.
         source: String,
       }
     };
@@ -1250,18 +1258,17 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // It deletes even though this namespace, a child namespace, or a table,
-        // view or generic table inside it is protected against deletion. A
-        // namespace itself is never soft-deleted. Where the warehouse has
-        // soft-deletion configured, a `recursive` delete needs `force`, and
-        // then deletes everything inside at once and permanently, including
-        // what was dropped earlier and is still waiting for its grace period.
-        // Such a delete also needs `ModifySoftDeletion` on the warehouse.
+        // True deletes although this namespace, a child namespace, or a table,
+        // view or generic table inside it is protected against deletion. Where
+        // the warehouse has soft-deletion configured, a `recursive` delete
+        // needs `force` and also `ModifySoftDeletion` on the warehouse. It
+        // deletes everything inside at once and permanently, including what
+        // was dropped earlier and is still waiting for its grace period.
         force: Bool,
-        // Whether the underlying data/metadata files are physically purged.
+        // True purges the data and metadata files from storage.
         purge: Bool,
-        // Whether the drop recurses into child namespaces, tables, views and
-        // generic tables, deleting the entire subtree rooted at this namespace.
+        // True also deletes the child namespaces, tables, views and generic
+        // tables inside the namespace.
         recursive: Bool,
       }
     };
@@ -1270,11 +1277,9 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Name of the table being created. Absent when listing allowed actions
-        // or when not specified via the check API.
+        // Name of the table being created.
         table_name?: String,
-        // Externally provided table ID (e.g. via register). Absent when listing
-        // allowed actions or when not specified via the check API.
+        // ID of the table, also on a register and on a rename.
         table_id?: String,
         // Initial property values for the table being created.
         initial_table_properties: ResourceProperties,
@@ -1285,11 +1290,9 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Name of the view being created. Absent when listing allowed actions
-        // or when not specified via the check API.
+        // Name of the view being created.
         view_name?: String,
-        // View ID from the metadata file of a register. Absent on a create, when
-        // listing allowed actions or when not specified via the check API.
+        // View ID. Present only on a register, not on a create or a rename.
         view_id?: String,
         // Initial property values for the view being created.
         initial_view_properties: ResourceProperties,
@@ -1300,17 +1303,13 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Name of the generic table being created. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Name of the generic table being created.
         generic_table_name?: String,
-        // Externally provided generic table ID. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // ID of the generic table, also on a rename.
         generic_table_id?: String,
-        // Generic table format (e.g. "lance", "delta"). Absent when listing
-        // allowed actions or when not specified via the check API.
+        // Generic table format (e.g. "lance", "delta").
         format?: String,
-        // User-supplied base location override. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Base location of the generic table. On a rename, the stored location.
         base_location?: String,
         // Initial property values for the generic table being created.
         initial_generic_table_properties: ResourceProperties,
@@ -1321,8 +1320,7 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Name of the namespace being created. Absent when listing allowed
-        // actions or when not specified via the check API.
+        // Name of the namespace being created.
         namespace_name?: String,
         // Initial property values for the namespace being created.
         initial_namespace_properties: ResourceProperties,
@@ -1341,9 +1339,7 @@ namespace Lakekeeper {
     };
 
   // ---------- Table Actions ----------
-  // Actions on a table: Describe < Select < Write < Manage < TableActions,
-  // which adds `ManageTableTags`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a table. See "How action groups are named and nested" above.
   action "TableActions";
   action "TableDescribeActions" in ["TableActions", "TableSelectActions", "TableWriteActions", "TableManageActions"];
   action "TableSelectActions" in ["TableActions", "TableWriteActions", "TableManageActions"];
@@ -1351,12 +1347,18 @@ namespace Lakekeeper {
   action "TableManageActions" in ["TableActions", "TableModifyActions"];
   // Deprecated; see "How action groups are named and nested".
   action "TableModifyActions" in ["TableActions"];
-  // An action is in `DataPlaneActions` exactly when it vends data access or
-  // data-access credentials: reading or writing table data, selecting a view.
-  // Metadata writes — commits included — are not data-plane. A single forbid
-  // on this group keeps a principal away from the data itself while leaving
-  // their metadata access untouched.
+  // `DataPlaneActions` holds the actions that read or write the data of
+  // existing tables, views and generic tables: `ReadTableData`,
+  // `WriteTableData`, `SelectView`, `ReadGenericTableData` and
+  // `WriteGenericTableData`. The table and generic table actions decide which
+  // storage credentials Lakekeeper hands out and which requests it signs, so a
+  // `forbid` on the group stops both. The group does not hold metadata reads
+  // and writes, commits, restores from a backup, `UpdateStorage` or
+  // `UpdateWarehouseBackupStorage`. A policy on the group may read what
+  // tables, views and generic tables all carry, such as `resource.namespace`.
   action "DataPlaneActions";
+  // `GetTableMetadata` also lists the table's restore points, which show the
+  // namespace and name the table had at each capture.
   action GetTableMetadata, IncludeTableInList, GetTableTasks, GetTableHealth in ["TableDescribeActions"]
     appliesTo {
       principal: [User, Role],
@@ -1367,23 +1369,23 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Table]
     };
-  // Writing to the table: getting write credentials, and committing the change.
-  // These are kept apart from `TableManageActions` so you can let a loading job
-  // write data without also letting it drop, rename or unprotect the table.
-  //
-  // `CommitTable` covers every commit, schema changes included. Its context
+  // `WriteTableData` gets write credentials for the table. Committing the
+  // change asks `CommitTable`, which covers every commit. Its context
   // says what a commit changes: `context.data_commit` is true for a commit that
   // changes only the table's data, and `context.update_kinds` names each kind
   // of update in it.
-  //
-  // `WriteTableData` is also in `DataPlaneActions`: it vends data-access
-  // credentials. `CommitTable` is not — a commit is a metadata write and never
-  // hands out data access.
   action WriteTableData in ["TableWriteActions", "DataPlaneActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Table]
     };
+  // `ControlTableTasks` stops, cancels and runs every task of the table now or
+  // at a set time, such as soft deletion, snapshot expiry, orphan file
+  // removal, optimize, backup copies and restores. It also schedules a new run
+  // of snapshot expiry, orphan file removal, optimize and table health.
+  // Cancelling a soft-deletion task also asks `UndropTable`, and running one
+  // early asks `ModifySoftDeletion` on the warehouse.
+  // `RenameTable` also asks `CreateTable` on the namespace; see "NAMES".
   action RenameTable,
          UndropTable, ControlTableTasks,
          SetTableProtection in ["TableManageActions"]
@@ -1391,21 +1393,32 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Table]
     };
-  // Attaching and removing tags on the table and its columns. In no group below
-  // `TableActions`: tags can decide access, so a `manage` grant does not tag.
+  // Attaching and removing tags on the table and its columns. In no step.
   action ManageTableTags in ["TableActions", "TableModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Table]
     };
+  // Restoring the table in place from one of its own backups. In no step.
+  // `RestoreFromBackupInWarehouse` allows every restore in the warehouse. Its
+  // comment names the other actions a restore asks and what it does with tags.
+  action RestoreTableFromBackupInPlace in ["TableActions", "TableModifyActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Table]
+    };
+  // Restoring one of the table's own backups as a new table. The caller chooses
+  // its namespace, and so who can read the copy. In no step. For the other
+  // actions it asks, see `RestoreFromBackupInWarehouse`.
+  action RestoreTableFromBackupAsNewTable in ["TableActions", "TableModifyActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Table]
+    };
   // Renaming a table into another namespace. Asked in addition to
-  // `RenameTable`, and only when the namespace changes. Only the source half: the
-  // destination is authorized as the matching create action plus
-  // `AcceptMovedTabularInNamespace` on the namespace it arrives in.
-  //
-  // In no group, for the reason `MoveNamespace` is in none: the table stops
-  // inheriting from the namespace it leaves and starts inheriting from the one it
-  // arrives in. Name `MoveTable` in the policy.
+  // `RenameTable`, and only when the namespace changes. The move also needs
+  // the matching create action and `AcceptMovedTabularInNamespace` on the
+  // namespace the table arrives in. In no group.
   action MoveTable
     appliesTo {
       principal: [User, Role],
@@ -1420,14 +1433,14 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Table],
       context: {
-        // Two effects at once. It drops the table even though it is protected
-        // against deletion. And where the warehouse has soft-deletion
-        // configured, the drop is immediate and permanent, which also needs
-        // `ModifySoftDeletion` on the warehouse. In such a warehouse, a register
-        // with `overwrite` that replaces another table drops it with `force`
-        // too; that drop keeps the protection.
+        // True drops the table although it is protected against deletion.
+        // Where the warehouse has soft-deletion configured, it also makes the
+        // drop immediate and permanent, which needs `ModifySoftDeletion` on
+        // the warehouse. There, a register with `overwrite` that replaces
+        // another table asks `DropTable` with `force` true for that table,
+        // and still fails when that table is protected against deletion.
         force: Bool,
-        // Whether the underlying data files are physically purged from storage.
+        // True purges the data files from storage.
         purge: Bool,
       }
     };
@@ -1444,14 +1457,14 @@ namespace Lakekeeper {
         // snapshots, creates and moves branches and tags, turns a branch into
         // a tag and back, sets their retention, and records or removes
         // statistics, and it changes no property. A commit request without
-        // updates counts too. So it can roll `main` back, and snapshot expiry
-        // follows the retention it sets.
-        //
+        // updates counts too. Such a commit can roll `main` back, and snapshot
+        // expiry follows the retention it sets.
         // False for every other commit, for a permission check that names no
-        // update kinds, and for a commit that finishes a staged create.
+        // update kinds, and for the first commit of a table that was created
+        // with `stage-create`.
         data_commit: Bool,
         // The kinds of update in the commit, by their Iceberg action name.
-        // Empty when the question names none.
+        // Empty when a permission check names none or a commit has no updates.
         //
         //   when { context.update_kinds.contains(Lakekeeper::TableUpdateKind::"add-schema") }
         update_kinds: Set<TableUpdateKind>,
@@ -1473,9 +1486,7 @@ namespace Lakekeeper {
      "remove-schemas", "add-encryption-key", "remove-encryption-key"];
 
   // ---------- View Actions ----------
-  // Actions on a view: Describe < Select < Write < Manage < ViewActions, which
-  // adds `ManageViewTags`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a view. See "How action groups are named and nested" above.
   action "ViewActions";
   action "ViewDescribeActions" in ["ViewActions", "ViewSelectActions", "ViewWriteActions", "ViewManageActions"];
   action "ViewSelectActions" in ["ViewActions", "ViewWriteActions", "ViewManageActions"];
@@ -1493,27 +1504,24 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [View]
     };
+  // `ControlViewTasks` controls every task of the view, such as its soft
+  // deletion, as `ControlTableTasks` does for a table. Cancelling a
+  // soft-deletion task also asks `UndropView`.
+  // `RenameView` also asks `CreateView` on the namespace; see "NAMES".
   action RenameView, UndropView,
          ControlViewTasks, SetViewProtection in ["ViewManageActions"]
     appliesTo {
       principal: [User, Role],
       resource: [View]
     };
-  // Attaching and removing tags on the view. In no group below `ViewActions`:
-  // tags can decide access, so a `manage` grant does not tag.
+  // Attaching and removing tags on the view. In no step.
   action ManageViewTags in ["ViewActions", "ViewModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [View]
     };
-  // Renaming a view into another namespace. Asked in addition to
-  // `RenameView`, and only when the namespace changes. Only the source half: the
-  // destination is authorized as the matching create action plus
-  // `AcceptMovedTabularInNamespace` on the namespace it arrives in.
-  //
-  // In no group, for the reason `MoveNamespace` is in none: the view stops
-  // inheriting from the namespace it leaves and starts inheriting from the one it
-  // arrives in. Name `MoveView` in the policy.
+  // Renaming a view into another namespace. As `MoveTable`: asked in addition
+  // to `RenameView`, and only when the namespace changes. In no group.
   action MoveView
     appliesTo {
       principal: [User, Role],
@@ -1528,12 +1536,9 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [View],
       context: {
-        // Two effects at once. It drops the view even though it is protected
-        // against deletion. And where the warehouse has soft-deletion
-        // configured, the drop is immediate and permanent, which also needs
-        // `ModifySoftDeletion` on the warehouse.
+        // As `force` on `DropTable`, except its sentence on a register.
         force: Bool,
-        // Whether the underlying metadata files are physically purged from storage.
+        // True purges the metadata files from storage.
         purge: Bool,
       }
     };
@@ -1541,16 +1546,12 @@ namespace Lakekeeper {
   // the caller (INVOKER): a commit that adds or removes an engine owner
   // property such as `trino.run-as-owner`. Asked for the identity that sends
   // the commit and, when the view starts to run as its owner, for that owner.
-  // Kept out of `ViewWriteActions`, so a user who may replace the view's query
-  // cannot change whom it runs as.
   action ChangeViewSecurityMode in ["ViewManageActions"]
     appliesTo {
       principal: [User, Role],
       resource: [View]
     };
-  // Committing a new version of the view's definition. Kept apart from
-  // `ViewManageActions` so someone can maintain the view's query without also
-  // being able to drop, rename or unprotect it.
+  // Committing a new version of the view's definition.
   action CommitView in ["ViewWriteActions"]
     appliesTo {
       principal: [User, Role],
@@ -1564,10 +1565,7 @@ namespace Lakekeeper {
     };
 
   // ---------- Generic Table Actions ----------
-  // Actions on a generic table:
-  // Describe < Select < Write < Manage < GenericTableActions, which adds
-  // `ManageGenericTableTags`.
-  // See "How action groups are named and nested" above for how to read this.
+  // Actions on a generic table. See "How action groups are named and nested" above.
   action "GenericTableActions";
   action "GenericTableDescribeActions" in ["GenericTableActions", "GenericTableSelectActions", "GenericTableWriteActions", "GenericTableManageActions"];
   action "GenericTableSelectActions" in ["GenericTableActions", "GenericTableWriteActions", "GenericTableManageActions"];
@@ -1586,15 +1584,16 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [GenericTable]
     };
-  // Getting write credentials for the generic table. Kept apart from
-  // `GenericTableManageActions` so a loading job can write data without also
-  // being able to drop, rename or unprotect it. Also in `DataPlaneActions`:
-  // it vends data-access credentials.
+  // Getting write credentials for the generic table.
   action WriteGenericTableData in ["GenericTableWriteActions", "DataPlaneActions"]
     appliesTo {
       principal: [User, Role],
       resource: [GenericTable]
     };
+  // `ControlGenericTableTasks` controls every task of the generic table, such
+  // as its soft deletion, as `ControlTableTasks` does for a table. Cancelling
+  // a soft-deletion task also asks `UndropGenericTable`. `RenameGenericTable`
+  // also asks `CreateGenericTableInNamespace` on the namespace; see "NAMES".
   action RenameGenericTable, UndropGenericTable, ControlGenericTableTasks,
          SetGenericTableProtection in ["GenericTableManageActions"]
     appliesTo {
@@ -1606,31 +1605,21 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [GenericTable],
       context: {
-        // Two effects at once. It drops the generic table even though it is
-        // protected against deletion. And where the warehouse has
-        // soft-deletion configured, the drop is immediate and permanent, which
-        // also needs `ModifySoftDeletion` on the warehouse.
+        // As `force` on `DropTable`, except its sentence on a register.
         force: Bool,
-        // Whether the underlying data files are physically purged from storage.
+        // True purges the data files from storage.
         purge: Bool,
       }
     };
-  // Attaching and removing tags on the generic table. In no group below
-  // `GenericTableActions`: tags can decide access, so a `manage` grant does not
-  // tag.
+  // Attaching and removing tags on the generic table. In no step.
   action ManageGenericTableTags in ["GenericTableActions", "GenericTableModifyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [GenericTable]
     };
-  // Renaming a generic table into another namespace. Asked in addition to
-  // `RenameGenericTable`, and only when the namespace changes. Only the source half: the
-  // destination is authorized as the matching create action plus
-  // `AcceptMovedTabularInNamespace` on the namespace it arrives in.
-  //
-  // In no group, for the reason `MoveNamespace` is in none: the generic table stops
-  // inheriting from the namespace it leaves and starts inheriting from the one it
-  // arrives in. Name `MoveGenericTable` in the policy.
+  // Renaming a generic table into another namespace. As `MoveTable`: asked in
+  // addition to `RenameGenericTable`, and only when the namespace changes. In
+  // no group.
   action MoveGenericTable
     appliesTo {
       principal: [User, Role],
@@ -1642,121 +1631,105 @@ namespace Lakekeeper {
     };
 
   // ---------- Grant Administration Actions ----------
-  // A grant is a direct (principal, privilege, resource) permission, managed
-  // through the grants API rather than written as a policy. These actions
-  // control who may hand those permissions out.
+  // A grant gives one privilege on one object to a user or role. Grants are
+  // managed through the grants API. These actions decide who may read and
+  // change them.
   //
-  //   GrantActions      — every grant-administration action, on every level.
-  //   GrantReadActions  — the read-only subset, across every level.
-  //   XGrantActions     — reading and managing grants on one level.
-  //                       `ProjectGrantActions` also holds `CreateRole`.
+  //   GrantActions         — every grant action, on every level, `CreateRole`,
+  //                          and the actions of "Subtree Grant Administration".
+  //   GrantReadActions     — the ones that only read, on every level.
+  //   <Level>GrantActions  — `Manage<Level>Grants`, `Read<Level>Grants` and
+  //                          `Introspect<Level>Authorization` of one level.
+  //                          `ProjectGrantActions` also holds `CreateRole`.
   //
-  // The whole-subtree operations have their own groups, described under
-  // "Subtree Grant Administration" at the end of this section.
+  // A grant action is in no `<Level>Actions` group and in no step. To allow grant
+  // administration, name `GrantActions`, a `<Level>GrantActions` group or a
+  // single action. Some actions in other groups also change who has access,
+  // such as `ManageRoleAssignments` in `RoleActions`. They are listed at
+  // https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#other-actions-that-change-who-has-access
   //
-  // Each level's grant group belongs to `GrantActions` alone — not to that level's
-  // `XActions` umbrella, nor to its `XManageActions` group. So neither
-  // `action in "WarehouseActions"` nor `action in "WarehouseManageActions"` includes
-  // grant administration; name a grant group or a single action. The note just
-  // above the `GrantActions` declaration below explains why.
+  // To let only one team change grants, roles and Cedar policies, see
+  // https://docs.lakekeeper.io/docs/0.16.x/authorization-cedar/#let-one-team-change-grants-roles-and-policies
   //
-  // To keep grant administration with one team, a single forbid covers every
-  // level, and a forbid always wins over a permit:
-  //
-  //   forbid (principal, action in Lakekeeper::Action::"GrantActions", resource)
-  //   unless {
-  //     principal is Lakekeeper::User &&
-  //     principal.project_roles.contains({provider_id: "oidc", source_id: "security"})
-  //   };
-  //
-  // The team acts as themselves: a request with `x-assume-role` is covered by
-  // this `forbid`.
-  //
-  //   ManageXGrants — grant and revoke privileges on X. Each privilege is
-  //                   authorized on its own, even when one request covers
-  //                   several, and `context.privilege` always holds the one
-  //                   being decided:
+  //   Manage<Level>Grants — grant and revoke privileges on the object. Each
+  //                   privilege is authorized on its own, also when one
+  //                   request covers several, and `context.privilege` holds
+  //                   the one being decided. On `ManageTableGrants`,
   //
   //                     when {
   //                       context.privilege == Lakekeeper::TablePrivilege::"select"
   //                     }
   //
-  //                   on `ManageTableGrants` delegates exactly `select`. Each
-  //                   resource type has its own privilege type; a permit with
-  //                   no privilege condition covers every privilege.
-  //
-  //                   `grantee` and `direction` say who would receive the
-  //                   privilege and which way it is moving. See the `Grantee`
-  //                   and `GrantDirection` types below.
-  //
-  //                   The API that lists which privileges you may administer
-  //                   here asks "may I grant this?" — direction `"grant"`, no
-  //                   grantee. A policy testing the grantee evaluates false
-  //                   against that question, so read the list as a guide: every
-  //                   grant is authorized again as it is applied.
-  //   IntrospectXAuthorization — ask what another principal may do on X.
-  //   ReadXGrants   — see who holds grants on X. The server also treats this as
-  //                   making X itself visible to you, with no separate read
-  //                   permission needed. That is enforced by the server, not by
-  //                   this schema, so keep it in mind when you work out who can
-  //                   see what.
-  //                   `XGrantActions` covers this alongside ManageXGrants.
+  //                   allows granting and revoking `select` only. A permit with
+  //                   no privilege condition covers every privilege. For
+  //                   `grantee` and `direction`, see the `Grantee` and
+  //                   `GrantDirection` types below.
+  //   Introspect<Level>Authorization — ask what another principal may do on
+  //                   the object. The server runs every policy for that
+  //                   principal, including policies the caller cannot read. On
+  //                   every level but roles and tags,
+  //                   `POST /management/v1/permissions/cedar/resolve-entities`
+  //                   also returns the entities of that decision: the
+  //                   principal's privileges and roles, the object's
+  //                   properties and tags, and the entities your entity
+  //                   sources declare. Permit it, or `GrantReadActions`, only
+  //                   to whoever may see all of that.
+  //   Read<Level>Grants — see who holds grants on the object. The server also
+  //                   shows the object itself to a caller who may read its
+  //                   grants, and asks no read action for that. The subtree
+  //                   listings of a warehouse or namespace do the same.
+
   // Who a grant would go to, or be taken away from.
   //
-  // One of the two is set: `user` when the grant names a user, `role` when it
-  // names a role. Neither is set when the question names nobody — when the API
-  // asks which privileges you could grant here to anyone, and when a revoke
-  // names a role this server has no record of.
+  // `user` is set when the grant names a user, `role` when it names a role.
+  // Neither is set when a revoke names a role this server has no record of, and
+  // when the API lists which privileges you may administer. That question
+  // carries direction `"grant"`.
   //
-  // Check that the one you want is present before reading it. Cedar's strict
-  // validation requires this, and it is also what keeps a policy written for a
-  // particular grantee from firing on a question that names none:
+  // `grantee` is always present; its `user` and `role` are optional. A policy
+  // that reads one of them without a `has` test is refused. With the test, a
+  // condition is false for a question that names no grantee:
   //
   //   when {
   //     context.grantee has role &&
   //     context.grantee.role == Lakekeeper::Role::"my-project/oidc~analysts"
   //   }
   //
-  // `==` names that one role. `in` also covers the roles nested inside it:
+  // `==` names that one role. `in` also covers every role nested inside it;
+  // see `Role`. For a Lakekeeper role, whoever manages its members decides
+  // which roles `in` covers.
   //
   //   context.grantee.role in Lakekeeper::Role::"my-project/oidc~analysts"
-  //
-  // matches a grant to `analysts` and to every role that is a member of it, at
-  // any depth. Pick whichever you mean. For a Lakekeeper role, whoever manages
-  // its members decides which roles `in` covers.
   type Grantee = {
     user?: User,
     role?: Role,
   };
 
-  // Which way a grant is moving: `"grant"` when a privilege is being handed
-  // out, `"revoke"` when it is being taken away.
+  // `"grant"` when a privilege is handed out, `"revoke"` when it is taken away.
   //
   //   when { context.direction == Lakekeeper::GrantDirection::"revoke" }
   entity GrantDirection enum ["grant", "revoke"];
 
   // The privilege a grant question is about, one type per resource type.
-  //
   // `"unknown"` stands for a name this server does not define. It arrives when
-  // revoking a grant recorded under a different authorizer, or under a
-  // privilege a later release removed, so those rows stay revocable. No
-  // principal holds it.
+  // a grant recorded under such a name is revoked. No principal holds it.
   entity ServerPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_grants", "pass_grants", "manage_grants", "unknown"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_backups",
+     "manage", "manage_backup_storage", "read_grants", "pass_grants",
+     "manage_grants", "unknown"];
   entity ProjectPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants", "unknown"];
-  entity WarehousePrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants", "unknown"];
-  entity NamespacePrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
+    ["describe", "select", "write", "create", "manage_tags", "restore_backups",
+     "manage", "manage_backup_storage", "read_policies", "manage_policies",
      "read_grants", "pass_grants", "manage_grants", "unknown"];
+  entity WarehousePrivilege enum
+    ["describe", "select", "write", "create", "manage_tags", "restore_backups",
+     "manage", "manage_backup_storage", "read_policies", "manage_policies",
+     "read_grants", "pass_grants", "manage_grants", "unknown"];
+  entity NamespacePrivilege enum
+    ["describe", "select", "write", "create", "manage_tags", "restore_backups",
+     "manage", "read_grants", "pass_grants", "manage_grants", "unknown"];
   entity TablePrivilege enum
-    ["describe", "select", "write", "manage_tags", "manage",
+    ["describe", "select", "write", "manage_tags", "restore_backups", "manage",
      "read_grants", "pass_grants", "manage_grants", "unknown"];
   entity ViewPrivilege enum
     ["describe", "select", "write", "manage_tags", "manage",
@@ -1768,11 +1741,6 @@ namespace Lakekeeper {
     ["describe", "apply", "manage",
      "read_grants", "pass_grants", "manage_grants", "unknown"];
 
-  // Grant administration stands outside the per-resource `<X>Actions` groups on
-  // purpose. Those groups mean "everything you can do to this object" — a policy
-  // written against one of them never hands out the right to give others access.
-  // Deciding who else gets access is opt-in: name `GrantActions`, one of the
-  // per-level `<X>GrantActions`, or a leaf action.
   action "GrantActions";
   action "GrantReadActions" in ["GrantActions"];
 
@@ -1782,13 +1750,8 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Server],
       context: {
-        // The privilege being granted or revoked, one at a time even when the
-        // request covers several. See the section comment above.
         privilege: ServerPrivilege,
-        // Who would gain the privilege, or lose it on a revoke. Empty when the
-        // question names no grantee.
         grantee: Grantee,
-        // Which way the privilege is moving.
         direction: GrantDirection,
       }
     };
@@ -1804,7 +1767,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Project],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: ProjectPrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1822,7 +1784,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: WarehousePrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1840,7 +1801,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: NamespacePrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1858,7 +1818,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Table],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: TablePrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1876,7 +1835,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [View],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: ViewPrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1894,7 +1852,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [GenericTable],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: GenericTablePrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1912,7 +1869,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Tag],
       context: {
-        // Same three terms as ManageServerGrants; see the section comment.
         privilege: TagPrivilege,
         grantee: Grantee,
         direction: GrantDirection,
@@ -1925,12 +1881,12 @@ namespace Lakekeeper {
     };
 
   // ---------- Subtree Grant Administration ----------
-  // Two operations act on a whole subtree at once: listing every grant held at and
-  // under a warehouse or namespace, and revoking those grants in bulk. A bulk
-  // revoke is permanent. A third lists everything one user or role holds anywhere
-  // in a project.
+  // These actions work on all grants of a subtree in one call. A bulk revoke is
+  // permanent.
   //
-  //   ReadProjectSubtreeGrants     — list one principal's grants across a project.
+  //   ReadProjectSubtreeGrants     — list the grants one user or role holds
+  //                                  anywhere in a project, on every resource
+  //                                  type, the project's own grants included.
   //   ReadWarehouseSubtreeGrants   — list every grant in a warehouse's subtree.
   //   RevokeWarehouseSubtreeGrants — revoke them.
   //   ReadNamespaceSubtreeGrants   — list every grant in a namespace's subtree.
@@ -1940,56 +1896,40 @@ namespace Lakekeeper {
   //   SubtreeGrantReadActions   — the three listing actions.
   //   SubtreeGrantRevokeActions — the two revoking actions.
   //
-  // All sit under `GrantActions`, the listing ones also under
-  // `GrantReadActions`, and all stand outside `ProjectGrantActions`,
-  // `WarehouseGrantActions` and `NamespaceGrantActions`: authority over everything
-  // beneath an object is handed out on its own. A rule aimed at one of those level
-  // groups does not reach these five actions. Aim at `GrantActions` to cover grant administration
-  // whole, or at the subtree groups to cover just these. A rule that permits either
-  // of those two wider groups therefore permits whole-subtree listing, and
-  // `GrantActions` permits bulk revoke with it.
+  // None of the five is in `ProjectGrantActions`, `WarehouseGrantActions` or
+  // `NamespaceGrantActions`. A bulk revoke also revokes the grants held on the
+  // warehouse or namespace itself, unless the call asks to keep them, so a
+  // `forbid` on `WarehouseGrantActions` or `NamespaceGrantActions` does not
+  // protect those grants.
   //
-  // A project listing always names one principal and reaches every resource type
-  // in the project, the project's own grants included.
-  //
-  // Like `ReadXGrants`, the warehouse and namespace listings also make the root
-  // itself visible, with no separate read permission needed. That is enforced by the server, not by
-  // this schema, so a `forbid` hiding a warehouse or namespace does not hide it from
-  // someone who may list its subtree grants.
-  //
-  // The root is the warehouse or namespace the call names, and the whole subtree is
-  // one decision. The server asks once, on the root, and then acts on every grant
-  // beneath it. A policy on anything inside that subtree is never consulted, so a
-  // `forbid` there leaves the operation untouched.
-  //
-  // `resource` is that root, and a rule cannot look from it down into the subtree.
-  // The objects beneath the root take no part in the decision, so a condition that
-  // asks whether one of them is in reach reads false rather than matching:
+  // `resource` is the root: the warehouse or namespace the call names. The
+  // server asks on the root only, and then acts on every grant beneath it. A
+  // bulk revoke asks the listing action and the revoke action: it needs a
+  // `permit` for both, and a `forbid` on either stops it. A `forbid` on an
+  // object beneath the root does not stop the call. Nor does a condition that
+  // names such an object: the request knows no object beneath its root.
   //
   //   // Does NOT protect that namespace from a call rooted above it.
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantActions", resource)
   //   when { Lakekeeper::Namespace::"<id>" in resource };
   //
-  // That rule is accepted, and it denies a call rooted at the namespace itself, so
-  // it looks like it works. A call rooted at the warehouse above is allowed.
-  //
-  // A rule here names roots, so it protects at warehouse and namespace granularity.
-  // A single table cannot be named: no subtree action takes a table as its resource.
-  // A rule whose condition rests on naming one can never hold, and the policies API
-  // refuses it as impossible; joined to another condition with `||`, that arm is
-  // simply dead. Either way it protects nothing, not even the namespace holding the
-  // table. To keep a table's grants out of reach, name the namespace it is in.
-  //
-  // To keep an object out of reach, forbid these actions at every root that reaches
-  // it. Naming the warehouse covers all of them at once, and leaves the operations
-  // available in every other warehouse:
+  // To protect an object, forbid these actions at every root that reaches it.
+  // A `forbid` whose condition can only hold for a namespace does not stop a
+  // call rooted at the warehouse, which reaches everything in it. No subtree
+  // action takes a table as its resource: to protect a table's grants, name the
+  // namespace it is in. Naming the warehouse covers every root in it:
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantActions", resource)
   //   when { resource in Lakekeeper::Warehouse::"<warehouse id>" };
   //
-  // To keep them available for the rest of that warehouse, name the roots one by one:
-  // the warehouse, each namespace above the protected one, and the protected one
-  // itself.
+  // That `forbid` does not cover `ReadProjectSubtreeGrants`. It is asked on the
+  // project when a caller lists the grants of another user or role, and shows
+  // the grants in that warehouse too: to stop it, forbid it on the project.
+  // Listing your own grants asks `GetProjectMetadata`.
+  //
+  // To protect one namespace and leave the other namespaces of its warehouse
+  // open, name the roots one by one: the warehouse, each namespace above the
+  // protected one, and the protected one itself.
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantActions", resource)
   //   when {
@@ -1998,79 +1938,60 @@ namespace Lakekeeper {
   //     resource in Lakekeeper::Namespace::"<the protected namespace>"
   //   };
   //
-  // Both forms name roots that exist when the rule is written, and a move changes
-  // which roots reach the object. Revisit the enumerated form whenever the protected
-  // object or any namespace above it is moved: a namespace re-parented under a new
-  // one puts a root the rule does not name above the object, and that root reaches
-  // it. Revisit the warehouse form when a namespace is moved into another warehouse,
-  // which carries the grants held inside it along. Neither move reports that a rule
-  // has stopped covering what it was written for, so the warehouse form is the one to
-  // prefer where the whole warehouse can be fenced.
+  // Check this policy when the protected namespace is moved.
   //
-  // Note also that a condition which can only hold for a namespace leaves the
-  // warehouse root open, and that root reaches everything in the warehouse. Name the
-  // warehouse explicitly in any rule meant to cover it.
-  //
-  // Or keep these operations out of a deployment altogether by forbidding them with
-  // no condition on the resource, which leaves per-object grant administration and
-  // its own fences working as before.
+  // To deny these actions everywhere, forbid them with no condition on
+  // `resource`. The grant actions of single objects are not affected.
 
-  // How far one subtree operation reaches.
+  // How far one subtree call reaches.
   //
-  // A concrete call carries every member. `context.subtree` is absent altogether
-  // when the question is whether the principal may run these operations here at
-  // all, which is what the API listing your permissions on an object asks. Read
-  // the record only behind a `has` guard:
+  // `context.subtree` is absent when the API lists the allowed actions on an
+  // object: the question is then whether you may run these actions there at
+  // all. A call that lists or revokes carries it with every member set. Test
+  // with `has` before you read it:
   //
   //   when {
   //     context has subtree &&
   //     context.subtree.root_level == Lakekeeper::SubtreeRootLevel::"excluded"
   //   }
   //
-  // A guard naming something this record omits — a misspelling, or a member from
-  // an older release — reads false for every request. In a `when` that rests on it
-  // alone, Lakekeeper rejects the policy as impossible; joined to another condition
-  // with `||`, the misspelled arm is simply dead and the policy is accepted. In an
-  // `unless`, the policy is accepted and the `forbid` applies to every request,
-  // denying the operation outright. Spell member names with care, and take the
-  // server's answer over `cedar validate`.
+  // Use the `context has subtree` test only in a policy on these five actions
+  // or on `SubtreeGrantActions`. On the grant actions of single objects it is
+  // always false, so a `forbid` on `GrantActions` with the test in its `unless`
+  // denies all of those.
   //
-  // Guard on `context has subtree` only in a rule headed at these four actions or
-  // at `SubtreeGrantActions`. Under `GrantActions`, which also covers the
-  // per-object grant actions, that guard is false for every one of them, so an
-  // `unless` carrying it denies all grant administration.
+  // Lakekeeper refuses a policy whose whole `when` is a condition that can
+  // never be true, such as a `has` test on a misspelled member or a test for
+  // a table. It accepts such a condition joined with `||` to another, where
+  // it adds nothing, and as an `unless`, where the `forbid` always denies.
   type SubtreeGrantScope = {
-    // Every resource type the call reaches. Always at least one, and always a
-    // subset of the types the root covers: a call naming none carries the full
-    // set, so this states what the operation actually touches.
+    // Every resource type the call reaches, at least one. A call that names
+    // none carries every type its root covers. See `SubtreeResourceType`.
     //
     //   context.subtree.resource_types.contains(
     //     Lakekeeper::SubtreeResourceType::"table")
     resource_types: Set<SubtreeResourceType>,
-    // Whether the root object's own grants are in reach, alongside everything
-    // below it.
     root_level: SubtreeRootLevel,
-    // Which privileges are in reach.
     privileges: SubtreeGrantPrivileges,
-    // Whose grants are in reach.
     principal: SubtreeGrantPrincipal,
-    // Whether the call only reports what it would do. A dry run reads the same
-    // grants as the live call and changes nothing, so a policy can allow a
-    // rehearsal and still refuse the revoke itself. A revoke makes two checks
-    // and both carry the same value. A listing carries false.
+    // True when a revoke only reports what it would revoke, also on its listing
+    // action. A listing carries false. This policy allows dry runs only:
     //
     //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantRevokeActions", resource)
     //   unless { context has subtree && context.subtree.dry_run };
     dry_run: Bool,
   };
 
-  // Which privileges a subtree operation covers.
+  // Which privileges a subtree call covers.
   //
-  // `every` is true when the call reaches every privilege a matching grant can
-  // carry, which is the form a call naming no privilege takes. It is the widest
-  // form, and a revoke in that form clears grant administration along with
-  // everything else — including the privilege that would let someone put the
-  // grants back. To keep an administrative escape hatch standing:
+  // `every` is true when the call names no privilege. The call then reaches
+  // every privilege, also a grant recorded under a name this server does not
+  // define, and a revoke also removes `manage_grants`. When `every` is false,
+  // `names` holds the privileges the call names. When `every` is true, `names`
+  // is absent: a condition that reads only `names` is false for that call, so
+  // test `every` in each policy about privileges.
+  //
+  // This `forbid` refuses a bulk revoke that would remove `manage_grants`:
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantRevokeActions", resource)
   //   unless {
@@ -2081,48 +2002,33 @@ namespace Lakekeeper {
   //       Lakekeeper::SubtreeGrantPrivilege::"manage_grants")
   //   };
   //
-  // Headed at the revokes, so listing stays available. Written as an `unless`,
-  // it also covers the permission listing, so these scopes stop reporting a bulk
-  // revoke as available.
-  //
-  // Test `every` in any rule about which privileges a call reaches. The widest
-  // call carries no `names`, so a condition reading only `names` is false for it,
-  // and a `forbid` written that way permits the very call it targets.
-  //
-  // When `every` is false the call names its privileges, and `names` holds them.
-  // Each is a name this server publishes for a type the root covers; the API
-  // refuses a call naming anything else. A grant recorded under a privilege this
-  // server has since stopped publishing is reached by the `every` form.
+  // The policy names only the revoke actions, so listing stays allowed. It
+  // also denies where `subtree` is absent; see `SubtreeGrantScope`.
   type SubtreeGrantPrivileges = {
     every: Bool,
     names?: Set<SubtreeGrantPrivilege>,
   };
 
-  // A privilege a subtree call can name. Every privilege grantable on a type a
-  // subtree call reaches, so a misspelling here is refused when the policy is
-  // written. `unknown` is absent on purpose: the API refuses a call naming a
-  // privilege outside this vocabulary, so it can never arrive.
+  // A privilege a subtree call can name: every privilege that can be granted on
+  // a warehouse, namespace, table, view or generic table. The API refuses a
+  // call that names any other privilege.
   entity SubtreeGrantPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_backups",
+     "manage", "manage_backup_storage", "read_policies", "manage_policies",
+     "read_grants", "pass_grants", "manage_grants"];
 
-  // Whose grants a subtree operation covers: every principal holding one, or a
-  // single named principal.
+  // Whose grants a subtree call covers.
   //
-  // `every` is always set when this record is present. It is true for the widest
-  // form of these operations, and false when the call names one principal.
+  // `every` is true when the call covers every principal that holds a grant,
+  // and false when the call names one principal. Such a call carries `user` or
+  // `role`. It carries neither when it names a role this project has no record
+  // of, and it then reaches no grant. A `user` can be an id the server has no
+  // record of: match it by its entity id.
   //
-  // A call naming one principal usually carries exactly one of `user` and `role`,
-  // but it carries neither when the named role belongs to no role this project
-  // holds — there is no entity to name it by. Such a call reaches no grant, and the
-  // server answers it `404` once the decision has been taken, so a rule reading
-  // `role` behind the `has` guard simply does not match it.
-  //
-  // That last point matters for a rule that has to hold whatever a call names. A
-  // `forbid` written as `when { ... has role && ... }` states which calls it stops,
-  // so it lets this one through. Write the rule as an `unless` stating which calls
-  // it lets through, and it stops every other one, this case included:
+  // Test with `has` before you read `user` or `role`. That test is false for a
+  // call that covers every principal and for a call that names an unknown
+  // role, so a `forbid` with `when { ... has role && ... }` lets both through.
+  // To stop them too, write an `unless` that states which calls are allowed:
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantRevokeActions", resource)
   //   unless {
@@ -2130,17 +2036,7 @@ namespace Lakekeeper {
   //     (context.subtree.principal has user || context.subtree.principal has role)
   //   };
   //
-  // Guard with `has` before reading either member, and test `every` in any rule
-  // about a named principal: the widest call names nobody, so a condition reading
-  // only `user` or `role` is false for it as well.
-  //
-  // A `user` names an identity the server need hold no record of: a user id holds
-  // grants without one. Match a user by its entity id; the roles a rule reaches
-  // through it are the ones the server can resolve, which for an unknown id is
-  // none.
-  //
-  // Both are entities, like `context.grantee` on the `ManageXGrants` actions, so
-  // a rule can follow one with `in` and cover every role nested inside a role:
+  // `in` covers every role nested inside a role; see `Role`:
   //
   //   when {
   //     context has subtree &&
@@ -2148,15 +2044,14 @@ namespace Lakekeeper {
   //     context.subtree.principal.role in Lakekeeper::Role::"prod/oidc~admins"
   //   }
   //
-  // To forbid the widest calls:
+  // To forbid the calls that cover every principal:
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantActions", resource)
   //   when { context has subtree && context.subtree.principal.every };
   //
-  // That reaches real calls only: the permission listing carries no `subtree`, so
-  // the guard reads false there and the listing keeps reporting the operation as
-  // available. To withdraw that offer as well, forbid everything except a call
-  // naming a single principal:
+  // The list of allowed actions carries no `subtree` and still shows the
+  // action. To deny it there too, forbid everything except a call that names
+  // one principal:
   //
   //   forbid (principal, action in Lakekeeper::Action::"SubtreeGrantActions", resource)
   //   unless { context has subtree && !context.subtree.principal.every };
@@ -2166,19 +2061,16 @@ namespace Lakekeeper {
     role?: Role,
   };
 
-  // Whether the root object's own grants are in reach: `"included"` when the call
-  // reaches the warehouse or namespace it names as well as everything below it,
-  // `"excluded"` when it reaches only what is below. `resource_types` can still
-  // exclude the root's own type.
+  // `"included"` when the call reaches the grants on the warehouse or namespace
+  // it names and everything below it, `"excluded"` when it reaches only what is
+  // below. `resource_types` can still leave out the type of the root.
   entity SubtreeRootLevel enum ["included", "excluded"];
 
-  // A resource type, spelled as the grants API spells it. A warehouse-rooted call
-  // that includes its root level reaches `warehouse`, `namespace`, `table`, `view`
-  // and `generic-table`; with the root level excluded, and for every
-  // namespace-rooted call, the same set without `warehouse`. A project listing
-  // reaches `project`, `warehouse`, `namespace`, `table`, `view`, `generic-table`
-  // and `tag-definition`. `server` matches nothing: server grants belong to no
-  // project.
+  // A resource type, spelled as the grants API spells it. A call on a warehouse
+  // that includes its root level reaches `warehouse`, `namespace`, `table`,
+  // `view` and `generic-table`. With the root level excluded, and for every
+  // call on a namespace, the set is the same without `warehouse`. A project
+  // listing reaches every type except `server`, which no call reaches.
   entity SubtreeResourceType enum
     ["server", "project", "warehouse", "namespace", "table", "view",
      "generic-table", "tag-definition"];
@@ -2192,7 +2084,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Project],
       context: {
-        // What this listing covers; see `SubtreeGrantScope` above.
         subtree?: SubtreeGrantScope,
       }
     };
@@ -2202,7 +2093,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // What this listing covers; see `SubtreeGrantScope` above.
         subtree?: SubtreeGrantScope,
       }
     };
@@ -2211,7 +2101,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // What this revoke covers; see `SubtreeGrantScope` above.
         subtree?: SubtreeGrantScope,
       }
     };
@@ -2221,7 +2110,6 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // What this listing covers; see `SubtreeGrantScope` above.
         subtree?: SubtreeGrantScope,
       }
     };
@@ -2230,40 +2118,41 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Namespace],
       context: {
-        // What this revoke covers; see `SubtreeGrantScope` above.
         subtree?: SubtreeGrantScope,
       }
     };
 
   // ---------- Cedar Policy Actions ----------
-  // Cedar policies decide every other action in this schema, so whoever may
-  // rewrite them can decide their own access one request later. Like grant
-  // administration above, these actions stand outside the per-resource
-  // `<X>Actions` groups: reading or writing a scope's policies takes a policy
-  // that names one of the groups below.
+  // Whoever may change Cedar policies can give themselves any access. A policy
+  // action is in no `<Level>Actions` group: to allow reading or writing
+  // policies, name one of the groups below or a single action.
   //
-  //   CedarPolicyActions     — every policy-administration action, every level.
-  //   CedarPolicyReadActions — the read-only subset, across every level.
-  //   XCedarPolicyActions    — reading and writing policies on one level.
+  //   CedarPolicyActions         — every policy-administration action, on
+  //                                projects, warehouses and the server.
+  //   CedarPolicyReadActions     — the ones that only read, on those levels.
+  //   <Level>CedarPolicyActions  — reading and writing policies on one level.
   //
-  // Server-level policies come from the server's own policy sources (files,
-  // Kubernetes ConfigMaps); the API reads them only.
-  //
-  // The `manage_policies` privilege maps to `ProjectCedarPolicyActions` and
-  // `WarehouseCedarPolicyActions`. The server level is reachable from a server
-  // policy alone: name `ServerCedarPolicyActions` or its individual actions.
+  // Server-level policies come from the server's own policy sources, and the
+  // API only reads them. On the server, only a server policy can allow policy
+  // actions: name `ServerCedarPolicyActions` or single actions.
   action "CedarPolicyActions";
   action "CedarPolicyReadActions" in ["CedarPolicyActions"];
 
-  // Reading where the server gets its policies and entities from, and what
-  // those sources currently provide.
-  //
-  //   EvaluateCedarPolicies — try a policy out against the engine without
-  //     saving it. Reserved for a future endpoint.
+  // Policy administration on the server: reading where the server gets its
+  // policies and entities from and what those sources currently provide, and
+  // `EvaluateCedarPolicies`.
   action "ServerCedarPolicyActions" in ["CedarPolicyActions"];
   action ListServerCedarPolicySources, ListServerCedarEntitySources,
-         ListCedarPoliciesFromServerSources, EvaluateCedarPolicies
+         ListCedarPoliciesFromServerSources
       in ["ServerCedarPolicyActions", "CedarPolicyReadActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Server]
+    };
+
+  // Try a policy out without saving it. No API asks this action yet. It is in
+  // `ServerCedarPolicyActions` and not in `CedarPolicyReadActions`.
+  action EvaluateCedarPolicies in ["ServerCedarPolicyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Server]
@@ -2281,12 +2170,11 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Project]
     };
-  // Switching one predefined policy on or off for this project. Asked once per
-  // policy in the request, so a policy of yours can decide each one on its own:
+  // Switch one predefined policy, one that ships with Lakekeeper, on or off
+  // for this project. The server asks once for each policy in the request:
   //
   //   when { context.enabled == false }      // may switch off, never on
   //   when { context.policy_id like "predefined-grants-table-*" }
-  //
   action ToggleProjectPredefinedPolicy in ["ProjectCedarPolicyActions"]
     appliesTo {
       principal: [User, Role],
@@ -2298,20 +2186,18 @@ namespace Lakekeeper {
         enabled: Bool,
       }
     };
-  // Dropping every predefined-policy decision this project has recorded, putting
-  // it back on the shipped defaults in one step.
+  // Put every predefined policy of this project back on its default.
   action ResetProjectPredefinedPolicies in ["ProjectCedarPolicyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Project]
     };
 
-  // This group holds the policy actions alone. Every warehouse route asks
-  // `UseWarehouse` first and answers "not found" when it is denied, so a policy
-  // permitting this group names `UseWarehouse` too where it wants those routes
-  // reachable — the shipped `manage_policies` policy does. Keeping the probe out
-  // of the group also keeps a blanket `forbid` on `CedarPolicyActions` from
-  // hiding every warehouse.
+  // Every request on the Cedar policies of a warehouse first asks
+  // `UseWarehouse` and answers "not found" when that is denied, so a policy
+  // that permits this group must permit `UseWarehouse` too. `UseWarehouse` is
+  // not in this group, so a `forbid` on `CedarPolicyActions` does not hide
+  // warehouses.
   action "WarehouseCedarPolicyActions" in ["CedarPolicyActions"];
   action ListWarehouseCedarPolicies, GetWarehouseCedarPolicy
       in ["WarehouseCedarPolicyActions", "CedarPolicyReadActions"]
@@ -2324,25 +2210,17 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse]
     };
-  // Switching one predefined policy on or off for this warehouse. Asked once per
-  // policy in the request, so a policy of yours can decide each one on its own:
-  //
-  //   when { context.enabled == false }      // may switch off, never on
-  //   when { context.policy_id like "predefined-grants-table-*" }
-  //
+  // As `ToggleProjectPredefinedPolicy`, for this warehouse.
   action ToggleWarehousePredefinedPolicy in ["WarehouseCedarPolicyActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse],
       context: {
-        // The policy being switched, e.g. "predefined-grants-table-select".
         policy_id: String,
-        // What it is being switched to: true turns the policy on.
         enabled: Bool,
       }
     };
-  // Dropping every predefined-policy decision this warehouse has recorded, putting
-  // it back on the shipped defaults in one step.
+  // Remove every switch set on this warehouse, which then follows its project.
   action ResetWarehousePredefinedPolicies in ["WarehouseCedarPolicyActions"]
     appliesTo {
       principal: [User, Role],
