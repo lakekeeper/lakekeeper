@@ -11,8 +11,8 @@ pub enum ParseErrorKind {
     /// The content is not valid, or an edit sets a value that the file does not hold or cannot
     /// hold.
     Invalid,
-    /// A part of the file, or of the file a rewrite writes, is larger than the readers accept.
-    /// The content can be valid.
+    /// A part of the file, or of the file a rewrite writes, is larger or nested deeper than the
+    /// readers accept. The content can be valid.
     TooLarge,
 }
 
@@ -39,6 +39,19 @@ impl Refusal {
             reason,
         }
     }
+
+    /// Why apache-avro does not decode a record.
+    pub(crate) fn of_record(error: &apache_avro::Error) -> Self {
+        match error.details() {
+            Details::MemoryAllocation { maximum, .. } => Self::too_large(format!(
+                "a record takes more than {maximum} bytes of memory"
+            )),
+            Details::DecodeRecursionLimit { maximum } => Self::too_large(format!(
+                "a record holds more than {maximum} levels of values inside each other"
+            )),
+            _ => error.to_string().into(),
+        }
+    }
 }
 
 impl From<String> for Refusal {
@@ -53,21 +66,6 @@ impl From<String> for Refusal {
 impl From<&str> for Refusal {
     fn from(reason: &str) -> Self {
         reason.to_string().into()
-    }
-}
-
-/// Why apache-avro does not decode a record.
-impl From<apache_avro::Error> for Refusal {
-    fn from(error: apache_avro::Error) -> Self {
-        match error.details() {
-            Details::MemoryAllocation { maximum, .. } => Self::too_large(format!(
-                "a record takes more than {maximum} bytes of memory"
-            )),
-            Details::DecodeRecursionLimit { maximum } => Self::too_large(format!(
-                "a record holds more than {maximum} levels of values inside each other"
-            )),
-            _ => error.to_string().into(),
-        }
     }
 }
 

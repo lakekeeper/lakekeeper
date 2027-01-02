@@ -214,7 +214,7 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
     mut config: ServeConfiguration<C, S, A, N>,
 ) -> anyhow::Result<()> {
     // Before an extension reads or writes Avro files through iceberg-rust.
-    lakekeeper_manifest::limit_avro_decoding();
+    lakekeeper_manifest::limit_avro_memory();
 
     // Install the system role registry for this process. Driven by the
     // binary; OSS passes an empty Vec, downstream binaries pass their

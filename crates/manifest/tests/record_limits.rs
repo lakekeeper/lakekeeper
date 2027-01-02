@@ -8,6 +8,7 @@ use lakekeeper_manifest::{
     error::{ParseErrorKind, ReadError},
     manifest_decode::visit_manifest_list,
 };
+use tokio_util::sync::CancellationToken;
 
 const PATH: &str = "memory://t/metadata/f.avro";
 const MEMORY: &str = "a record takes more than 134217728 bytes of memory";
@@ -57,7 +58,12 @@ fn file_with(value_type: &str, value: &[u8]) -> Vec<u8> {
 
 /// Checks that the file with the field is refused as too large, for `reason`.
 fn assert_too_large(value_type: &str, value: &[u8], reason: &str) {
-    match visit_manifest_list(&file_with(value_type, value), PATH, |_| Ok(())) {
+    match visit_manifest_list(
+        &file_with(value_type, value),
+        PATH,
+        &CancellationToken::new(),
+        |_| Ok(()),
+    ) {
         Err(ReadError::ParseError(e)) => assert_eq!(
             (e.kind, e.reason.as_str()),
             (ParseErrorKind::TooLarge, reason)

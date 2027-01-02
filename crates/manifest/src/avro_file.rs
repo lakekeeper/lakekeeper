@@ -37,7 +37,7 @@ const HEADER_CUT_SHORT: &str = "the header of the file is cut short";
 /// The readers and rewriters of this crate call it. apache-avro keeps the first limit it is given
 /// and sets its own when it is used without, so call this at the start of a program that also uses
 /// apache-avro in another way, such as through iceberg-rust.
-pub fn limit_avro_decoding() {
+pub fn limit_avro_memory() {
     static LIMIT: Once = Once::new();
     LIMIT.call_once(|| {
         let bytes = max_allocation_bytes(MAX_BLOCK_BYTES);
@@ -67,7 +67,7 @@ impl<'a> AvroFile<'a> {
     /// releases wrote, or has field names Avro does not allow is read with its names repaired.
     pub(crate) fn read(bytes: &'a [u8]) -> Result<Self, Refusal> {
         const MAGIC: &[u8] = b"Obj\x01";
-        limit_avro_decoding();
+        limit_avro_memory();
         let mut rest = bytes
             .strip_prefix(MAGIC)
             .ok_or("the file is not an Avro object container file")?;
@@ -222,7 +222,9 @@ impl Block<'_> {
             }
             let record = if left > 0 {
                 left -= 1;
-                reader.read_value(&mut rest).map_err(Refusal::from)
+                reader
+                    .read_value(&mut rest)
+                    .map_err(|e| Refusal::of_record(&e))
             } else if rest.is_empty() {
                 return None;
             } else {

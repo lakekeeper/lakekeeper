@@ -4,6 +4,7 @@ use futures::stream::{self, Stream, StreamExt};
 use iceberg::spec::SnapshotRef;
 use lakekeeper_io::{LakekeeperStorage, RetryableError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
@@ -111,7 +112,7 @@ pub enum ManifestReaderError {
     #[error("{0}")]
     Cancelled(#[from] CancelledError),
     #[error("{0}")]
-    ReadFailed(ReadError),
+    ReadFailed(#[source] ReadError),
 }
 
 impl From<ReadError> for ManifestReaderError {
@@ -135,19 +136,26 @@ pub struct ManifestRef {
 /// [`ManifestReader::visit_manifest_lists`].
 ///
 /// # Errors
-/// Returns a [`ReadError::ParseError`] if the bytes are not a manifest list.
+/// Returns a [`ReadError::ParseError`] if the bytes are not a manifest list, and
+/// [`ReadError::Cancelled`] once `cancellation_token` is cancelled.
 pub fn manifest_refs_of_list(
     bytes: &[u8],
     snapshot: &SnapshotRef,
+    cancellation_token: &CancellationToken,
 ) -> Result<Vec<ManifestRef>, ReadError> {
     let mut manifests = Vec::new();
-    visit_manifest_list(bytes, snapshot.manifest_list(), |entry| {
-        manifests.push(ManifestRef {
-            path: entry.manifest_path,
-            length: entry.manifest_length,
-        });
-        Ok(())
-    })?;
+    visit_manifest_list(
+        bytes,
+        snapshot.manifest_list(),
+        cancellation_token,
+        |entry| {
+            manifests.push(ManifestRef {
+                path: entry.manifest_path,
+                length: entry.manifest_length,
+            });
+            Ok(())
+        },
+    )?;
     Ok(manifests)
 }
 
@@ -165,7 +173,8 @@ pub struct Read<R> {
 /// only what its parse function returns. A file's bytes count against the visit's budget until
 /// its result is handed out. Reads are retried with jittered backoff; a failed parse is not retried. Results
 /// arrive in completion order. When the progress tracker is cancelled, the stream yields
-/// [`ManifestReaderError::Cancelled`] for every file not yet read.
+/// [`ManifestReaderError::Cancelled`] for every file not yet read. A parse function gets the
+/// tracker's cancellation token, and passes it to the decoder so that a running parse stops too.
 #[derive(Debug, Clone)]
 pub struct ManifestReader<P: LakekeeperIoProvider + Clone> {
     provider: P,
@@ -196,7 +205,11 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
     ) -> impl Stream<Item = Result<(SnapshotRef, Read<R>), ManifestReaderError>> + use<P, R, F>
     where
         R: Send + 'static,
-        F: Fn(&[u8], &SnapshotRef) -> Result<R, ReadError> + Clone + Send + Sync + 'static,
+        F: Fn(&[u8], &SnapshotRef, &CancellationToken) -> Result<R, ReadError>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
     {
         let provider = self.provider.clone();
         let parse_slots = self.parse_slots.clone();
@@ -228,10 +241,11 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
                         .inspect_err(|_| budget.settle_failed())?;
                     let actual_length = byte_count(&bytes);
                     let parsed_snapshot = Arc::clone(&snapshot);
+                    let token = progress_tracker.cancellation_token().clone();
                     // The permit comes back with the result and goes once it is handed out.
                     let (result, _permit) =
                         run_parse(&parse_slots, snapshot.manifest_list(), move || {
-                            (parse(bytes.as_ref(), &parsed_snapshot), permit)
+                            (parse(bytes.as_ref(), &parsed_snapshot, &token), permit)
                         })
                         .await
                         .map_err(ReadError::from)?;
@@ -258,7 +272,11 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
     ) -> impl Stream<Item = Result<(ManifestRef, Read<R>), ManifestReaderError>> + use<P, R, F>
     where
         R: Send + 'static,
-        F: Fn(&[u8], &ManifestRef) -> Result<R, ReadError> + Clone + Send + Sync + 'static,
+        F: Fn(&[u8], &ManifestRef, &CancellationToken) -> Result<R, ReadError>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
     {
         let provider = self.provider.clone();
         let parse_slots = self.parse_slots.clone();
@@ -287,9 +305,10 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
                     let (permit, bytes) = unless_cancelled(&progress_tracker, read).await?;
                     let actual_length = byte_count(&bytes);
                     let parsed_manifest = manifest.clone();
+                    let token = progress_tracker.cancellation_token().clone();
                     // The permit comes back with the result and goes once it is handed out.
                     let (result, _permit) = run_parse(&parse_slots, &manifest.path, move || {
-                        (parse(bytes.as_ref(), &parsed_manifest), permit)
+                        (parse(bytes.as_ref(), &parsed_manifest, &token), permit)
                     })
                     .await
                     .map_err(ReadError::from)?;
@@ -434,9 +453,17 @@ async fn read_with_retries<P: LakekeeperIoProvider>(
 
 #[cfg(test)]
 mod tests {
+    use iceberg::{
+        io::FileIO,
+        spec::{DataContentType, FormatVersion},
+    };
     use lakekeeper_io::memory::MemoryStorage;
 
     use super::*;
+    use crate::manifest_decode::{
+        tests::{Partitioning, manifest},
+        visit_manifest,
+    };
 
     /// Storage for reader tests: one in-memory store.
     #[derive(Debug, Clone)]
@@ -466,7 +493,7 @@ mod tests {
             .visit_manifests(
                 vec![manifest.clone()],
                 ProgressTracker::default(),
-                |bytes, _| Ok(bytes.len()),
+                |bytes, _, _| Ok(bytes.len()),
             )
             .collect()
             .await;
@@ -484,22 +511,31 @@ mod tests {
         );
     }
 
+    /// Cancels the tracker at the start of a parse, as a time limit does during one.
     #[tokio::test]
-    async fn a_parse_that_stops_when_cancelled_is_reported_as_cancelled() {
+    async fn a_running_parse_stops_when_the_tracker_is_cancelled() {
         let io = MemoryStorage::new_isolated();
         let path = "memory://t/metadata/m0.avro".to_string();
-        io.write(&path, vec![0; 10].into()).await.unwrap();
+        let manifest = manifest(
+            &FileIO::new_with_memory(),
+            FormatVersion::V2,
+            DataContentType::Data,
+            Partitioning::Unpartitioned,
+            3,
+        )
+        .await;
+        io.write(&path, manifest.into()).await.unwrap();
         let reader = ManifestReader::new(MemoryIo(io), ParseSlots::new(false));
         let tracker = ProgressTracker::default();
-        let parse_tracker = tracker.clone();
+        let stop = tracker.clone();
 
         let results: Vec<_> = reader
             .visit_manifests(
                 vec![ManifestRef { path, length: None }],
                 tracker,
-                move |_, _| {
-                    parse_tracker.cancel();
-                    Ok(parse_tracker.check_cancelled()?)
+                move |bytes, manifest, cancellation_token| {
+                    stop.cancel();
+                    visit_manifest(bytes, &manifest.path, cancellation_token, |_| Ok(()))
                 },
             )
             .collect()
@@ -558,7 +594,7 @@ mod tests {
         let reader = ManifestReader::new(MemoryIo(io), ParseSlots::new(false));
         let mut results =
             pin!(
-                reader.visit_manifests(manifests, ProgressTracker::default(), move |_, _| {
+                reader.visit_manifests(manifests, ProgressTracker::default(), move |_, _, _| {
                     most.fetch_max(counter.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(2));
                     Ok(Alive(Arc::clone(&counter)))

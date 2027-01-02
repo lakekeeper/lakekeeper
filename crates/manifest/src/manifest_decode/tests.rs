@@ -35,7 +35,7 @@ type Row = (bool, DataContentType, String, Option<String>);
 
 pub(crate) fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadError> {
     let mut entries = Vec::new();
-    visit_manifest_list(bytes, LIST_PATH, |entry| {
+    visit_manifest_list(bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         entries.push(entry);
         Ok(())
     })?;
@@ -44,7 +44,7 @@ pub(crate) fn list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, ReadE
 
 pub(crate) fn visited(bytes: &[u8]) -> Result<Vec<Row>, ReadError> {
     let mut rows = Vec::new();
-    visit_manifest(bytes, MANIFEST_PATH, |entry| {
+    visit_manifest(bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
         rows.push((
             entry.alive,
             entry.content,
@@ -658,6 +658,18 @@ fn a_path_of_another_type_is_reported_without_its_value() {
 }
 
 #[test]
+fn a_cancelled_token_stops_the_decoding() {
+    let token = CancellationToken::new();
+    token.cancel();
+    let list = avro_file(
+        LIST_SCHEMA,
+        &[&[("manifest_path", "s3://b/m0.avro".into())]],
+    );
+    let result = visit_manifest_list(&list, LIST_PATH, &token, |_| Ok(()));
+    assert!(matches!(result, Err(ReadError::Cancelled(_))), "{result:?}");
+}
+
+#[test]
 fn a_list_without_entries_names_no_manifest() {
     let bytes = avro_file(
         r#"{"type": "record", "name": "manifest_file", "fields": [
@@ -830,7 +842,7 @@ fn a_list_in_one_block_of_128_mib_is_read() {
         let bytes = raw_avro_file(LIST_SCHEMA, codec, &[(32_768, block)]);
 
         let mut read = 0;
-        visit_manifest_list(&bytes, LIST_PATH, |_| {
+        visit_manifest_list(&bytes, LIST_PATH, &CancellationToken::new(), |_| {
             read += 1;
             Ok(())
         })
@@ -851,7 +863,7 @@ pub(crate) fn list_of(blocks: usize, count: usize, path_len: usize) -> Vec<u8> {
 fn a_list_whose_entries_take_too_much_memory_is_too_large() {
     let visited = |bytes: &[u8]| {
         let mut entries = 0;
-        let result = visit_manifest_list(bytes, LIST_PATH, |_| {
+        let result = visit_manifest_list(bytes, LIST_PATH, &CancellationToken::new(), |_| {
             entries += 1;
             Ok(())
         });
@@ -883,7 +895,7 @@ fn a_block_that_holds_fewer_records_than_its_count_is_a_parse_error() {
     let bytes = raw_avro_file(LIST_SCHEMA, "null", &[(3, list_record(0))]);
     let mut paths = Vec::new();
 
-    let result = visit_manifest_list(&bytes, LIST_PATH, |entry| {
+    let result = visit_manifest_list(&bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         paths.push(entry.manifest_path);
         Ok(())
     });
@@ -1644,7 +1656,7 @@ async fn an_error_of_the_visit_stops_it() {
     .await;
     let mut visits = 0;
 
-    let result = visit_manifest(&bytes, MANIFEST_PATH, |_| {
+    let result = visit_manifest(&bytes, MANIFEST_PATH, &CancellationToken::new(), |_| {
         visits += 1;
         if visits == 2 {
             return Err(ParseError {
@@ -1666,7 +1678,7 @@ async fn an_error_of_the_visit_stops_it() {
 
 fn full_list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntryFull>, ReadError> {
     let mut entries = Vec::new();
-    visit_manifest_list_full(bytes, LIST_PATH, |entry| {
+    visit_manifest_list_full(bytes, LIST_PATH, &CancellationToken::new(), |entry| {
         entries.push(entry);
         Ok(())
     })?;
@@ -1688,7 +1700,7 @@ type StatsRow = (
 
 pub(crate) fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
     let mut rows = Vec::new();
-    visit_manifest_stats(bytes, MANIFEST_PATH, |entry| {
+    visit_manifest_stats(bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
         rows.push((
             entry.alive,
             (
@@ -2079,7 +2091,7 @@ async fn reads_the_sequence_numbers_of_every_format_version() {
         .await;
 
         let mut read = Vec::new();
-        visit_manifest_stats(&bytes, MANIFEST_PATH, |entry| {
+        visit_manifest_stats(&bytes, MANIFEST_PATH, &CancellationToken::new(), |entry| {
             read.push(entry.written_sequence_number);
             Ok(())
         })

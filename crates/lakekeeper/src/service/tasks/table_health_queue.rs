@@ -17,10 +17,7 @@ use iceberg::{
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
 use lakekeeper_maintenance_rules::targets::{TableHealthTargetOverrides, TableHealthTargets};
-use lakekeeper_manifest::{
-    manifest_reader::{LakekeeperIoProvider, ManifestReader},
-    progress_tracker::ProgressTracker,
-};
+use lakekeeper_manifest::manifest_reader::{LakekeeperIoProvider, ManifestReader};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 #[cfg(feature = "open-api")]
@@ -936,7 +933,7 @@ async fn evaluate_with_heartbeat<C: CatalogStore>(
     reader: &ManifestReader<WarehouseStorage>,
     targets: &TableHealthTargets,
 ) -> Result<RunEnd> {
-    let tracker = ProgressTracker::new();
+    let cancellation_token = CancellationToken::new();
     let max_run_time = task.config.as_ref().map_or_else(
         || TableHealthQueueConfig::default().max_run_time(),
         TableHealthQueueConfig::max_run_time,
@@ -948,14 +945,14 @@ async fn evaluate_with_heartbeat<C: CatalogStore>(
             metadata,
             metadata_location,
             reader,
-            &tracker,
+            &cancellation_token,
             targets,
             now_ms,
         ));
         tokio::select! {
             result = &mut evaluating => (result, false),
             () = tokio::time::sleep(max_run_time) => {
-                tracker.cancel();
+                cancellation_token.cancel();
                 (evaluating.await, true)
             }
         }
@@ -963,12 +960,12 @@ async fn evaluate_with_heartbeat<C: CatalogStore>(
     // A stop request cancels the evaluation; the task is then retried.
     let heartbeat = || {
         let catalog_state = catalog_state.clone();
-        let tracker = tracker.clone();
+        let cancellation_token = cancellation_token.clone();
         async move {
             match task.heartbeat::<C>(catalog_state, 0.0, None).await {
                 Ok(TaskCheckState::NotActive) => ControlFlow::Break(()),
                 Ok(TaskCheckState::Stop) => {
-                    tracker.cancel();
+                    cancellation_token.cancel();
                     ControlFlow::Continue(())
                 }
                 Ok(TaskCheckState::Continue) => ControlFlow::Continue(()),
