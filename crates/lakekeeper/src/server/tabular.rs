@@ -24,8 +24,8 @@ use crate::{
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
         requested_objects::{
-            NamespaceDecisionScope, WarehouseDecisionScope, resolve_namespace_by_name,
-            resolve_warehouse_by_id,
+            AwaitingAuthorization, NamespaceDecisionScope, WarehouseDecisionScope,
+            resolve_namespace_by_name, resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::{
@@ -294,6 +294,25 @@ impl TabularRenameEnds<'_> {
             )
         }))
     }
+}
+
+/// Requires `create`, the creation of a renamed tabular, on its destination namespace. The
+/// authorizer decides on what is stored on the tabular, such as its properties. The caller may
+/// not be allowed to read that, so a refusal names the action alone.
+pub(crate) async fn require_create_at_destination<A: Authorizer>(
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    destination_namespace: AwaitingAuthorization<NamespaceDecisionScope>,
+    create: CatalogNamespaceAction,
+) -> std::result::Result<NamespaceDecisionScope, AuthZError> {
+    let action = create.as_str();
+    authorizer
+        .require_namespace_action(request_metadata, destination_namespace, create)
+        .await
+        .map_err(|refusal| {
+            let refusal = refusal.with_forbidden_action_named(action);
+            refusal_on(EntityType::Namespace, refusal.into())
+        })
 }
 
 /// The move half of a rename. A rename into another namespace asks two things at the same

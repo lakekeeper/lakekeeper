@@ -14,7 +14,8 @@ use crate::{
         tabular::{
             TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
             commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            ensure_rename_stays_in_namespace, require_create_at_destination,
+            tabular_move_destination,
         },
     },
     service::{
@@ -22,13 +23,10 @@ use crate::{
         GenericTableInfo, NamespaceHierarchy, SecretStore, State, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogGenericTableAction, CatalogNamespaceAction, refusal_on,
+            AuthZError, AuthZGenericTableOps, Authorizer, CatalogGenericTableAction,
+            CatalogNamespaceAction,
         },
-        events::{
-            APIEventContext, DecidedAuthorization,
-            context::{EntityType, ResolvedGenericTable},
-        },
+        events::{APIEventContext, DecidedAuthorization, context::ResolvedGenericTable},
         requested_objects::{resolve_generic_table_by_name, resolve_namespace_by_name},
     },
 };
@@ -199,14 +197,13 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
         .await?;
     let source_info =
         super::load_decided_generic_table::<C>(state.catalog.clone(), &source).await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            create_at_destination(destination, &source_info),
-        )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+    let destination_namespace = require_create_at_destination(
+        authorizer,
+        request_metadata,
+        destination_namespace?,
+        create_at_destination(destination, &source_info),
+    )
+    .await?;
 
     let source_namespace = source.namespace().clone();
     let ends = TabularRenameEnds {

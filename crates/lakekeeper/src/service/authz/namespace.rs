@@ -275,6 +275,21 @@ pub enum RequireNamespaceActionError {
     InvalidNamespaceIdentifier(InvalidNamespaceIdentifier),
     SerializationError(SerializationError),
 }
+impl RequireNamespaceActionError {
+    /// This error; if the action is forbidden, the answer names it as `action`, without the
+    /// context the authorizer decided on.
+    #[must_use]
+    pub(crate) fn with_forbidden_action_named(self, action: &str) -> Self {
+        match self {
+            Self::AuthZNamespaceActionForbidden(forbidden) => AuthZNamespaceActionForbidden {
+                action: action.to_string(),
+                ..forbidden
+            }
+            .into(),
+            other => other,
+        }
+    }
+}
 impl From<IsAllowedActionError> for RequireNamespaceActionError {
     fn from(err: IsAllowedActionError) -> Self {
         match err {

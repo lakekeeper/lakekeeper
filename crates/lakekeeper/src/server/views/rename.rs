@@ -13,22 +13,17 @@ use crate::{
         tabular::{
             TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
             commit_rename_with_reparent, ensure_authorized_destination,
-            ensure_rename_stays_in_namespace, tabular_move_destination,
+            ensure_rename_stays_in_namespace, require_create_at_destination,
+            tabular_move_destination,
         },
     },
     service::{
         ArcResolvedWarehouse, AuthZViewInfo as _, CachePolicy, CatalogIdempotencyOps, CatalogStore,
         CatalogTabularOps, NamespaceHierarchy, Result, SecretStore, State, TabularId,
         TabularListFlags, Transaction, ViewInfo,
-        authz::{
-            AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogViewAction, refusal_on,
-        },
+        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogNamespaceAction, CatalogViewAction},
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext, DecidedAuthorization,
-            context::{EntityType, ResolvedView},
-        },
+        events::{APIEventContext, DecidedAuthorization, context::ResolvedView},
         requested_objects::{resolve_namespace_by_name, resolve_view_by_name},
     },
 };
@@ -198,18 +193,17 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
     let source = authorizer
         .require_view_action(request_metadata, source?, CatalogViewAction::Rename)
         .await?;
-    let destination_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            destination_namespace?,
-            CatalogNamespaceAction::CreateView {
-                name: Some(destination.name.clone()),
-                view_id: None,
-                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
-            },
-        )
-        .await
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+    let destination_namespace = require_create_at_destination(
+        authorizer,
+        request_metadata,
+        destination_namespace?,
+        CatalogNamespaceAction::CreateView {
+            name: Some(destination.name.clone()),
+            view_id: None,
+            properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
+        },
+    )
+    .await?;
 
     let source_namespace = source.namespace().clone();
     let ends = TabularRenameEnds {
