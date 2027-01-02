@@ -1210,6 +1210,186 @@ async fn test_missing_metadata_after_a_commit_is_not_stored(pool: PgPool) {
     cancellation_token.cancel();
 }
 
+/// Pick the task, which must be the only due one of the queue.
+async fn pick(setup: &Setup, task_id: Uuid) -> TableHealthTask {
+    sqlx::query("UPDATE task SET scheduled_for = now() WHERE task_id = $1")
+        .bind(task_id)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let task =
+        TableHealthTask::pick_new_task::<PostgresBackend>(setup.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(*task.task_id(), task_id);
+    task
+}
+
+/// Let the heartbeat of the task's running attempt time out, and record it as the next pick of the
+/// queue does. The retry waits for its backoff.
+async fn time_out(setup: &Setup, task_id: Uuid) {
+    sqlx::query(
+        "UPDATE task SET last_heartbeat_at = now() - interval '1 hour' \
+         WHERE task_id = $1 AND status = 'running'",
+    )
+    .bind(task_id)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let picked =
+        TableHealthTask::pick_new_task::<PostgresBackend>(setup.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    assert!(picked.is_none());
+}
+
+/// Run an attempt of the task whose worker dies.
+async fn lose_attempt(setup: &Setup, task_id: Uuid) {
+    pick(setup, task_id).await;
+    time_out(setup, task_id).await;
+}
+
+/// Make the task due, let workers run it to its end, and return the message of each attempt.
+async fn run_to_end(setup: &Setup, task_id: Uuid) -> Vec<String> {
+    sqlx::query("UPDATE task SET scheduled_for = now() WHERE task_id = $1")
+        .bind(task_id)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &setup.ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    for _ in 0..300 {
+        let active = health_tasks(&setup.pool).await;
+        if active.iter().all(|task| task.task_id != task_id) {
+            cancellation_token.cancel();
+            return sqlx::query_scalar::<_, String>(
+                "SELECT message FROM task_log WHERE task_id = $1 ORDER BY attempt",
+            )
+            .bind(task_id)
+            .fetch_all(&setup.pool)
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("task {task_id} did not end");
+}
+
+const TIMED_OUT: &str = "Attempt timed out.";
+const STORED_WORKER_LOST: &str = r#"Stored `evaluation-failed`: {"reason":"worker-lost"}"#;
+
+/// After two attempts whose worker died, the evaluation ends with the reason `worker-lost`. The
+/// next commit's evaluation waits a day, then reads the table.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_two_lost_attempts_end_the_evaluation(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    let task_id = schedule_evaluation_now(&setup, table_id, "t").await;
+    lose_attempt(&setup, task_id).await;
+    lose_attempt(&setup, task_id).await;
+    let before = Utc::now().trunc_subsecs(6);
+
+    assert_eq!(
+        run_to_end(&setup, task_id).await,
+        [TIMED_OUT, TIMED_OUT, STORED_WORKER_LOST]
+    );
+    let row = health_row(&pool, table_id).await.unwrap();
+    assert_eq!(
+        (row.evaluation_version, row.status.as_str(), row.sizes),
+        (EVALUATION_VERSION, "evaluation-failed", None)
+    );
+    assert_eq!(
+        row.result["failure-reason"],
+        serde_json::json!({ "reason": "worker-lost" })
+    );
+    assert!(row.next_not_before >= before + chrono::TimeDelta::hours(24));
+    assert_eq!(health_tasks(&pool).await, vec![]);
+
+    commit(&setup, &["t"]).await;
+    let [next] = health_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(next.scheduled_for, row.next_not_before);
+    assert_eq!(
+        run_to_end(&setup, next.task_id).await,
+        ["Stored `evaluated`."]
+    );
+    assert_eq!(
+        health_row(&pool, table_id).await.unwrap().status,
+        "evaluated"
+    );
+}
+
+/// Failures the worker reports don't count as lost attempts, nor do they reset their count.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_reported_failures_are_no_lost_attempts(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let fail = async |task_id| {
+        pick(&setup, task_id)
+            .await
+            .record_failure::<PostgresBackend>(setup.ctx.v1_state.catalog.clone(), "storage error")
+            .await;
+    };
+    let lost_once = create_table(&setup, "lost_once").await;
+    let lost_once_task = schedule_evaluation_now(&setup, lost_once, "lost_once").await;
+    fail(lost_once_task).await;
+    lose_attempt(&setup, lost_once_task).await;
+    fail(lost_once_task).await;
+    let lost_twice = create_table(&setup, "lost_twice").await;
+    let lost_twice_task = schedule_evaluation_now(&setup, lost_twice, "lost_twice").await;
+    lose_attempt(&setup, lost_twice_task).await;
+    fail(lost_twice_task).await;
+    lose_attempt(&setup, lost_twice_task).await;
+
+    assert_eq!(
+        run_to_end(&setup, lost_once_task).await,
+        [
+            "storage error",
+            TIMED_OUT,
+            "storage error",
+            "Stored `evaluated`.",
+        ]
+    );
+    assert_eq!(
+        run_to_end(&setup, lost_twice_task).await,
+        [TIMED_OUT, "storage error", TIMED_OUT, STORED_WORKER_LOST]
+    );
+}
+
+/// Attempts lost before a register with overwrite replaced the table count too: the new table takes
+/// over the running task.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_lost_attempts_count_across_a_register_with_overwrite(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    let task_id = schedule_evaluation_now(&setup, table_id, "t").await;
+    lose_attempt(&setup, task_id).await;
+    pick(&setup, task_id).await;
+    CatalogServer::register_table(
+        setup.ns_params.clone(),
+        RegisterTableRequest::builder()
+            .name("t".to_string())
+            .metadata_location(metadata_location(&pool, table_id).await)
+            .overwrite(true)
+            .build(),
+        DataAccess::not_specified(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    time_out(&setup, task_id).await;
+
+    assert_eq!(
+        run_to_end(&setup, task_id).await,
+        [TIMED_OUT, TIMED_OUT, STORED_WORKER_LOST]
+    );
+}
+
 /// The active `schedule-evaluations` tasks: id, due time and payload.
 async fn schedule_evaluations_tasks(
     pool: &PgPool,

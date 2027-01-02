@@ -145,6 +145,10 @@ pub enum FailureReason {
     Encrypted,
     /// The evaluation ran over the run time limit of the queue.
     TimeLimit,
+    /// Two attempts ended without an outcome because their worker stopped sending heartbeats. The
+    /// process ran out of memory, crashed, was restarted or lost the database, so the cause can lie
+    /// outside the table.
+    WorkerLost,
     /// An alive manifest entry or a statistics file has no valid file size. `path` is
     /// metadata.json if it has none, the statistics file if its size is negative, else the
     /// manifest of the entry.

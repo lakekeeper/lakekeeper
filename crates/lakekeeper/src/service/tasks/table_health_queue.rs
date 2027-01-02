@@ -28,9 +28,9 @@ use utoipa::{PartialSchema, ToSchema};
 
 use super::{
     CancelTasksFilter, OnWarehouseDelete, QueueRegistration, QueueScope, RegisteredTaskQueues,
-    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
-    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
-    WarehouseTaskEntityId, heartbeat::with_heartbeat,
+    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskDetailsScope,
+    TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
+    UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat,
 };
 use crate::{
     CONFIG, CancellationToken, WarehouseId,
@@ -41,9 +41,9 @@ use crate::{
     },
     server::{maybe_get_secret, tables::CommitContext},
     service::{
-        ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogTaskOps,
-        CatalogWarehouseOps, NamedEntity, SecretStore, TableId, TableInfo, Transaction,
-        WarehouseStatus,
+        ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogTabularOps,
+        CatalogTaskOps, CatalogWarehouseOps, NamedEntity, SecretStore, TableId, TableInfo,
+        TabularId, TabularListFlags, Transaction, ViewOrTableInfo, WarehouseStatus,
         table_health::{
             EVALUATION_VERSION, EarlierEvaluation, EvaluationAborted, EvaluationOutcome,
             FailureReason, HealthSwitch, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
@@ -73,7 +73,8 @@ pub(crate) static API_CONFIG: LazyLock<super::QueueApiConfig> =
 
 /// Shortest time between two runs of a table. All commits within it lead to one evaluation.
 const MIN_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::hours(1);
-/// Longest time between two runs of a table, and the time after a run that hit its time limit.
+/// Longest time between two runs of a table, and the time after a run that hit its time limit or
+/// whose workers were lost.
 const MAX_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// The time between two runs is this many times the run time, within [`MIN_INTERVAL`] and
 /// [`MAX_INTERVAL`], so a table costs at most about 0.3% of a worker.
@@ -85,6 +86,9 @@ const DEFAULT_MAX_RUN_SECONDS: u64 = 900;
 /// How often a running evaluation renews its heartbeat, well within
 /// [`TableHealthQueueConfig::max_time_since_last_heartbeat`].
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// An evaluation ends with [`FailureReason::WorkerLost`] after this many attempts whose heartbeat
+/// timed out.
+const MAX_LOST_ATTEMPTS: u16 = 2;
 
 pub type TableHealthTask =
     SpecializedTask<TableHealthQueueConfig, HealthQueuePayload, HealthExecutionDetails>;
@@ -772,9 +776,13 @@ async fn follow_up_of_commit<C: CatalogStore>(
 }
 
 /// Time from the end of a run to the earliest next run: [`INTERVAL_PER_RUN_TIME`] times the run
-/// time, within [`MIN_INTERVAL`] and [`MAX_INTERVAL`]; [`MAX_INTERVAL`] after the time limit.
+/// time, within [`MIN_INTERVAL`] and [`MAX_INTERVAL`]; [`MAX_INTERVAL`] after the time limit or
+/// lost workers.
 fn next_run_delay(outcome: &EvaluationOutcome, run_duration: Duration) -> chrono::TimeDelta {
-    if matches!(outcome, EvaluationOutcome::Failed(FailureReason::TimeLimit)) {
+    if matches!(
+        outcome,
+        EvaluationOutcome::Failed(FailureReason::TimeLimit | FailureReason::WorkerLost)
+    ) {
         return MAX_INTERVAL;
     }
     chrono::TimeDelta::from_std(run_duration.saturating_mul(INTERVAL_PER_RUN_TIME))
@@ -824,6 +832,51 @@ enum RunEnd {
     NotActive,
 }
 
+/// The end of an evaluation that already lost [`MAX_LOST_ATTEMPTS`] attempts, `None` for any other.
+async fn lost_evaluation<C: CatalogStore>(
+    catalog_state: C::State,
+    task: &TableHealthTask,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+) -> Result<Option<EvaluationEnd>> {
+    let num_attempts = u16::try_from(task.attempt()).unwrap_or(u16::MAX);
+    if num_attempts <= MAX_LOST_ATTEMPTS {
+        return Ok(None);
+    }
+    let scope = TaskDetailsScope::Warehouse {
+        project_id: task.task_metadata.project_id.clone(),
+        warehouse_id,
+    };
+    let details =
+        C::get_task_details(task.task_id(), scope, num_attempts, catalog_state.clone()).await?;
+    let lost = details
+        .iter()
+        .flat_map(|details| &details.attempts)
+        .filter(|attempt| attempt.timed_out())
+        .count();
+    if lost < usize::from(MAX_LOST_ATTEMPTS) {
+        return Ok(None);
+    }
+    let tables = C::get_tabular_infos_by_id(
+        warehouse_id,
+        &[TabularId::Table(table_id)],
+        TabularListFlags::all(),
+        catalog_state,
+    )
+    .await?;
+    let table = tables
+        .into_iter()
+        .find_map(ViewOrTableInfo::into_table_info);
+    Ok(table
+        .and_then(|table| table.metadata_location)
+        .map(|metadata_location| EvaluationEnd {
+            outcome: EvaluationOutcome::Failed(FailureReason::WorkerLost),
+            run_duration: Duration::ZERO,
+            metadata_location,
+            evaluated_snapshots: HashSet::new(),
+        }))
+}
+
 async fn evaluate_task<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: &S,
@@ -835,6 +888,13 @@ async fn evaluate_task<C: CatalogStore, S: SecretStore>(
     else {
         return Err(unexpected_task_scope(task.data));
     };
+
+    // First, as loading the table can be what ends the worker.
+    if let Some(ended) =
+        lost_evaluation::<C>(catalog_state.clone(), task, warehouse_id, table_id).await?
+    {
+        return Ok(RunEnd::Ended(ended));
+    }
 
     let Some(warehouse) = C::get_warehouse_by_id(
         warehouse_id,
@@ -1124,7 +1184,7 @@ mod tests {
     }
 
     /// The next run waits 360 times the run time, from an hour to a day, and a day after the
-    /// time limit.
+    /// time limit or lost workers.
     #[test]
     fn the_interval_grows_with_the_run_time() {
         let evaluated = EvaluationOutcome::Evaluated(crate::service::table_health::Evaluation {
@@ -1144,6 +1204,13 @@ mod tests {
             next_run_delay(
                 &EvaluationOutcome::Failed(FailureReason::TimeLimit),
                 Duration::from_secs(1)
+            ),
+            hours(24)
+        );
+        assert_eq!(
+            next_run_delay(
+                &EvaluationOutcome::Failed(FailureReason::WorkerLost),
+                Duration::ZERO
             ),
             hours(24)
         );

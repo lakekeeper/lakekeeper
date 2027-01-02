@@ -17713,8 +17713,11 @@ components:
         reason:
           type: string
           description: |-
-            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
-            `metadata-too-large` or `metadata-missing`
+            `encrypted`, `time-limit`, `worker-lost`, `missing-file-size`, `metadata-unreadable`,
+            `metadata-too-large` or `metadata-missing`. `worker-lost`: the process that
+            evaluated the table stopped twice before there was a result, for example because it ran out
+            of memory or was restarted. The cause can lie outside the table. A later commit or a
+            manually scheduled evaluation tries again.
       additionalProperties:
         description: |-
           The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
