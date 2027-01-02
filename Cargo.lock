@@ -3330,7 +3330,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=3fd6257394d759af0ca91d9fef8cce00507d4a4f#3fd6257394d759af0ca91d9fef8cce00507d4a4f"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=4aaf35f2a08f717019a53cf5d7e78fff739fc747#4aaf35f2a08f717019a53cf5d7e78fff739fc747"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3417,7 +3417,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=3fd6257394d759af0ca91d9fef8cce00507d4a4f#3fd6257394d759af0ca91d9fef8cce00507d4a4f"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=4aaf35f2a08f717019a53cf5d7e78fff739fc747#4aaf35f2a08f717019a53cf5d7e78fff739fc747"
 dependencies = [
  "proc-macro2",
  "quote",

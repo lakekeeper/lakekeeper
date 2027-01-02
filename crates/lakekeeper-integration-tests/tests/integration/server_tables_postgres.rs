@@ -7,10 +7,10 @@ use http::StatusCode;
 use iceberg::{
     NamespaceIdent, TableIdent, TableUpdate,
     spec::{
-        EncryptedKey, FormatVersion, GeographyType, GeometryType, MAIN_BRANCH, NestedField,
-        Operation, PrimitiveType, Schema, Snapshot, SnapshotReference, SnapshotRetention, Summary,
-        TableMetadata, TableProperties, Transform, Type, UnboundPartitionField,
-        UnboundPartitionSpec, geospatial::EdgeInterpolationAlgorithm,
+        EncryptedKey, FormatVersion, GeographyType, GeometryType, MAIN_BRANCH, MetadataLog,
+        NestedField, Operation, PrimitiveType, Schema, Snapshot, SnapshotReference,
+        SnapshotRetention, Summary, TableMetadata, TableProperties, Transform, Type,
+        UnboundPartitionField, UnboundPartitionSpec, geospatial::EdgeInterpolationAlgorithm,
     },
 };
 use iceberg_ext::catalog::rest::{
@@ -61,10 +61,11 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    REFUSED_NEW_TABULAR_NAMES, assert_advertises_client_planning, create_ns,
-    create_table as create_table_helper, create_table_request as create_request, create_view,
-    drop_table as drop_table_helper, impl_pagination_tests, memory_files_under, memory_io_profile,
-    put_memory_file, setup_simple, tabular_test_multi_warehouse_setup, wait_for_a_lock_wait,
+    CommitRecorder, REFUSED_NEW_TABULAR_NAMES, RecordedTransaction,
+    assert_advertises_client_planning, create_ns, create_table as create_table_helper,
+    create_table_request as create_request, create_view, drop_table as drop_table_helper,
+    eventually, impl_pagination_tests, memory_files_under, memory_io_profile, put_memory_file,
+    setup_simple, tabular_test_multi_warehouse_setup, wait_for_a_lock_wait,
 };
 use lakekeeper_io::{LakekeeperStorage as _, Location};
 use lakekeeper_storage_postgres::{
@@ -1989,23 +1990,26 @@ async fn load_as_client(
         .expect("clients must be able to load the table")
 }
 
-/// Every table of a commit gets the server clock as `last-updated-ms`; snapshot times and
-/// snapshot-log entries keep the client's time.
+/// Every table of a commit gets the server clock as `last-updated-ms`. A snapshot keeps a client
+/// time that follows the table's history and is not ahead of the server clock.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_commit_stamps_last_updated_ms_with_the_server_clock(pool: PgPool) {
     let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
-    CatalogServer::create_table(
-        ns_params.clone(),
-        create_request(Some("tab-2".to_string()), Some(false)),
-        DataAccess::not_specified(),
-        ctx.clone(),
-        RequestMetadata::new_unauthenticated(),
-    )
-    .await
-    .unwrap();
+    let prefix = ns_params.prefix.clone().unwrap();
+    let tab_2 = create_table_helper(ctx.clone(), prefix.as_str(), "ns1", "tab-2", false)
+        .await
+        .unwrap();
 
+    // After the table's history, which ends at `last-updated-ms`, and before the server clock.
+    let client_ms = table.metadata.last_updated_ms() + 2;
+    // Past the history of both tables, so both get the server clock.
+    let history_end = client_ms.max(tab_2.metadata.last_updated_ms());
+    eventually(
+        "the server clock passes the client time and the history of both tables",
+        || async { now_ms() > history_end },
+    )
+    .await;
     let before = now_ms();
-    let client_ms = before - 5;
     try_commit_named(
         &ctx,
         &ns_params,
@@ -2038,10 +2042,11 @@ async fn test_commit_stamps_last_updated_ms_with_the_server_clock(pool: PgPool) 
     assert_eq!(tab_1.history().last().unwrap().timestamp_ms, client_ms);
 }
 
-/// A client clock two hours ahead on a branch or a staged (WAP) snapshot leaves every stored
-/// metadata file loadable, and a client with a correct clock commits next.
+/// A snapshot from a client whose clock is half an hour ahead, on a branch or staged (WAP), gets
+/// the server time. Every stored metadata file loads, and a client with a correct clock commits
+/// next.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_fast_client_on_a_branch_or_staged_snapshot_keeps_the_table_loadable(pool: PgPool) {
+async fn test_fast_client_on_a_branch_or_staged_snapshot_gets_the_server_time(pool: PgPool) {
     let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
     try_commit_tab_1(
         &ctx,
@@ -2056,7 +2061,7 @@ async fn test_fast_client_on_a_branch_or_staged_snapshot_keeps_the_table_loadabl
     .await
     .unwrap();
 
-    let fast = now_ms() + 2 * HOUR_MS;
+    let fast = now_ms() + HOUR_MS / 2;
     let before = now_ms();
     try_commit_tab_1(
         &ctx,
@@ -2072,9 +2077,14 @@ async fn test_fast_client_on_a_branch_or_staged_snapshot_keeps_the_table_loadabl
     .unwrap();
     let after = now_ms();
     let metadata = load_as_client(&ctx, &ns_params, "tab-1").await;
-    assert_eq!(metadata.snapshot_by_id(2).unwrap().timestamp_ms(), fast);
-    assert!((before..=after).contains(&metadata.last_updated_ms()));
+    let stored = metadata.snapshot_by_id(2).unwrap().timestamp_ms();
+    assert!(
+        (before..=after).contains(&stored),
+        "{before} <= {stored} <= {after}"
+    );
+    assert_eq!(metadata.last_updated_ms(), stored);
 
+    let stage = 2;
     let commits = [
         vec![set_property("after-branch")],
         vec![
@@ -2097,15 +2107,22 @@ async fn test_fast_client_on_a_branch_or_staged_snapshot_keeps_the_table_loadabl
             set_ref(MAIN_BRANCH, 4),
         ],
     ];
+    let mut staged = None;
     for (i, updates) in commits.into_iter().enumerate() {
         try_commit_tab_1(&ctx, &ns_params, updates)
             .await
             .unwrap_or_else(|e| panic!("commit {i}: {e:?}"));
-        load_as_client(&ctx, &ns_params, "tab-1").await;
+        let metadata = load_as_client(&ctx, &ns_params, "tab-1").await;
+        if i == stage {
+            staged = Some(metadata.last_updated_ms());
+        }
     }
     let metadata = load_as_client(&ctx, &ns_params, "tab-1").await;
     assert_eq!(metadata.current_snapshot_id(), Some(4));
-    assert_eq!(metadata.snapshot_by_id(3).unwrap().timestamp_ms(), fast);
+    assert_eq!(
+        Some(metadata.snapshot_by_id(3).unwrap().timestamp_ms()),
+        staged
+    );
 }
 
 /// A writer whose clock is two minutes behind the server commits back to back on `main` and
@@ -2145,49 +2162,67 @@ async fn test_slow_writer_commits(pool: PgPool) {
     assert_eq!(metadata.snapshot_for_ref("b").unwrap().snapshot_id(), 3);
 }
 
-/// A new `main` snapshot more than a minute ahead of the server clock is refused with 400, as
-/// Iceberg Java refuses it, and the table does not change.
+/// The updates that add snapshot `snapshot_id` dated `timestamp_ms` to `table` and set `main` to
+/// it.
+fn add_main_snapshot(
+    table: &LoadTableResult,
+    snapshot_id: i64,
+    timestamp_ms: i64,
+) -> Vec<TableUpdate> {
+    vec![
+        TableUpdate::AddSnapshot {
+            snapshot: snapshot_at(
+                table.metadata.location(),
+                snapshot_id,
+                None,
+                1,
+                timestamp_ms,
+            ),
+        },
+        set_ref(MAIN_BRANCH, snapshot_id),
+    ]
+}
+
+/// The commit event of a transaction carries, for each table, the snapshot time Lakekeeper
+/// stored, in the request and in the table's commit. The client names the first table in other
+/// letter case, which names the same table.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_fast_client_on_main_is_refused(pool: PgPool) {
-    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
-    try_commit_tab_1(
+async fn test_commit_event_carries_the_stored_snapshot_times(pool: PgPool) {
+    let (ctx, _ns, ns_params, tab_1) = commit_test_setup(pool).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    let tab_2 = create_table_helper(ctx.clone(), prefix.as_str(), "ns1", "tab-2", false)
+        .await
+        .unwrap();
+    let recorder = Arc::new(CommitRecorder::default());
+    ctx.v1_state.events.append(recorder.clone()).await;
+    let ahead = now_ms() + HOUR_MS / 2;
+    try_commit_named(
         &ctx,
         &ns_params,
         vec![
-            TableUpdate::AddSnapshot {
-                snapshot: snapshot_at(table.metadata.location(), 1, None, 1, now_ms()),
-            },
-            set_ref(MAIN_BRANCH, 1),
+            ("TAB-1", add_main_snapshot(&tab_1, 1, ahead)),
+            ("tab-2", add_main_snapshot(&tab_2, 2, ahead)),
         ],
     )
     .await
     .unwrap();
-    let before = load_table(&ctx, &ns_params, "tab-1").await;
 
-    let result = try_commit_tab_1(
-        &ctx,
-        &ns_params,
-        vec![
-            TableUpdate::AddSnapshot {
-                snapshot: snapshot_at(
-                    table.metadata.location(),
-                    2,
-                    Some(1),
-                    2,
-                    now_ms() + 2 * HOUR_MS,
-                ),
-            },
-            set_ref(MAIN_BRANCH, 2),
-        ],
-    )
-    .await;
+    let mut applied = Vec::new();
+    for (name, table, snapshot_id) in [("tab-1", &tab_1, 1), ("tab-2", &tab_2, 2)] {
+        let loaded = load_table(&ctx, &ns_params, name).await.metadata;
+        let stored = loaded.snapshot_by_id(snapshot_id).unwrap().timestamp_ms();
+        assert_eq!(stored, loaded.last_updated_ms(), "{name}");
+        applied.push(add_main_snapshot(table, snapshot_id, stored));
+    }
+    // The dispatch runs inside the request, so the event is recorded by now.
     assert_eq!(
-        result,
-        Err((400, "TimestampAheadOfServerClock".to_string()))
+        recorder.recorded(),
+        vec![RecordedTransaction {
+            tables: vec!["TAB-1".to_string(), "tab-2".to_string()],
+            request_updates: applied.clone(),
+            commit_updates: applied,
+        }]
     );
-    let after = load_table(&ctx, &ns_params, "tab-1").await;
-    assert_eq!(after.metadata_location, before.metadata_location);
-    assert_eq!(after.metadata, before.metadata);
 }
 
 /// Setting `main` to a tag is refused with 400, as Iceberg Java refuses it, and the table does
@@ -2245,12 +2280,14 @@ async fn test_main_as_tag_is_refused(pool: PgPool) {
     assert!(!metadata.refs()["t"].is_branch());
 }
 
-/// Registered metadata whose `last-updated-ms` is two hours ahead of the server clock: a
-/// commit is refused with 400, and the stored metadata stays loadable.
-#[lakekeeper_storage_postgres::db_test]
-async fn test_commit_to_registered_metadata_ahead_of_the_server_clock_is_refused(pool: PgPool) {
-    let (ctx, _ns, ns_params, _) = commit_test_setup(pool).await;
-    let created = load_table(&ctx, &ns_params, "tab-1").await;
+/// Drop `tab-1` and register it again from a copy of its metadata with `last-updated-ms` set to
+/// `last_updated_ms`. Returns the registered metadata location.
+async fn reregister_tab_1_updated_at(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    last_updated_ms: i64,
+) -> String {
+    let created = load_table(ctx, ns_params, "tab-1").await;
     CatalogServer::drop_table(
         TableParameters {
             prefix: ns_params.prefix.clone(),
@@ -2268,9 +2305,8 @@ async fn test_commit_to_registered_metadata_ahead_of_the_server_clock_is_refused
     )
     .await
     .unwrap();
-    let ahead = now_ms() + 2 * HOUR_MS;
     let mut metadata = serde_json::to_value(&*created.metadata).unwrap();
-    metadata["last-updated-ms"] = serde_json::json!(ahead);
+    metadata["last-updated-ms"] = serde_json::json!(last_updated_ms);
     let metadata_location = format!(
         "{}/metadata/00001-registered.metadata.json",
         created.metadata.location()
@@ -2294,20 +2330,60 @@ async fn test_commit_to_registered_metadata_ahead_of_the_server_clock_is_refused
     )
     .await
     .unwrap();
+    metadata_location
+}
 
-    let result = try_commit_tab_1(&ctx, &ns_params, vec![set_property("v")]).await;
+/// A table whose history is ahead of the server clock, here registered two hours ahead,
+/// accepts commits: its `last-updated-ms` continues right after the table's history.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_table_with_times_ahead_of_the_server_clock_accepts_commits(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = commit_test_setup(pool).await;
+    let ahead = now_ms() + 2 * HOUR_MS;
+    let registered = reregister_tab_1_updated_at(&ctx, &ns_params, ahead).await;
+
+    try_commit_tab_1(&ctx, &ns_params, vec![set_property("v")])
+        .await
+        .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params, "tab-1").await;
+    assert_eq!(metadata.last_updated_ms(), ahead + 1);
     assert_eq!(
-        result,
-        Err((400, "TimestampAheadOfServerClock".to_string()))
+        metadata.metadata_log().last(),
+        Some(&MetadataLog {
+            metadata_file: registered,
+            timestamp_ms: ahead,
+        })
     );
-    let loaded = load_table(&ctx, &ns_params, "tab-1").await;
-    assert_eq!(loaded.metadata_location, Some(metadata_location));
+}
+
+/// Two clients write the first snapshot of a table, with the parent -1 and no requirements. The
+/// first is stored without a parent, the second is a conflict.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_first_snapshot_with_parent_minus_one(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let commit = |snapshot_id: i64| {
+        let location = table.metadata.location();
+        let updates = vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(location, snapshot_id, Some(-1), 1, now_ms()),
+            },
+            set_ref(MAIN_BRANCH, snapshot_id),
+        ];
+        try_commit_tab_1(&ctx, &ns_params, updates)
+    };
+
+    commit(1).await.unwrap();
     assert_eq!(
-        load_as_client(&ctx, &ns_params, "tab-1")
-            .await
-            .last_updated_ms(),
-        ahead
+        commit(2).await.unwrap_err(),
+        (
+            StatusCode::CONFLICT.as_u16(),
+            "CommitFailedException".to_string()
+        )
     );
+
+    let loaded = load_table(&ctx, &ns_params, "tab-1").await.metadata;
+    let current = loaded.current_snapshot().unwrap();
+    assert_eq!(current.snapshot_id(), 1);
+    assert_eq!(current.parent_snapshot_id(), None);
 }
 
 /// A snapshot for `main` computed before another branch's commit carries an outdated

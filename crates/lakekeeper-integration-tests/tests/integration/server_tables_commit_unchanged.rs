@@ -42,13 +42,13 @@ use lakekeeper::{
         contract_verification::{
             ContractVerification, ContractVerificationOutcome, ContractVerifiers,
         },
-        events::{CommitTransactionEvent, EventListener, LoadTableEvent},
+        events::{EventListener, LoadTableEvent},
         idempotency::IdempotencyKey,
     },
 };
 use lakekeeper_integration_tests::{
-    CapturingAuthzListener, create_ns, create_table_request, eventually, memory_io_profile,
-    setup_simple, stored_warehouse,
+    CapturingAuthzListener, CommitRecorder, create_ns, create_table_request, eventually,
+    memory_io_profile, setup_simple, stored_warehouse,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -848,29 +848,6 @@ async fn test_retry_of_a_commit_records_get_metadata(pool: PgPool) {
     );
 }
 
-/// Records the tables of every committed transaction.
-#[derive(Debug, Default)]
-struct CommitRecorder(Mutex<Vec<Vec<String>>>);
-
-impl std::fmt::Display for CommitRecorder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CommitRecorder")
-    }
-}
-
-#[async_trait::async_trait]
-impl EventListener for CommitRecorder {
-    async fn transaction_committed(&self, event: CommitTransactionEvent) -> anyhow::Result<()> {
-        let tables = event
-            .commits
-            .iter()
-            .map(|commit| commit.table_info.requested_ident.name.clone())
-            .collect();
-        self.0.lock().unwrap().push(tables);
-        Ok(())
-    }
-}
-
 /// Lakekeeper does not call `transaction_committed` for a table commit that changes nothing.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_unchanged_commit_does_not_call_transaction_committed(pool: PgPool) {
@@ -905,8 +882,13 @@ async fn test_unchanged_commit_does_not_call_transaction_committed(pool: PgPool)
     .unwrap();
 
     // The dispatch runs inside the request, so every event is recorded by now.
+    let tables: Vec<Vec<String>> = recorder
+        .recorded()
+        .into_iter()
+        .map(|transaction| transaction.tables)
+        .collect();
     assert_eq!(
-        *recorder.0.lock().unwrap(),
+        tables,
         vec![
             vec!["t".to_string()],
             vec!["t".to_string(), "u".to_string()]

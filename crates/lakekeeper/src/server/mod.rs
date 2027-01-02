@@ -1,4 +1,5 @@
 pub(crate) mod commit_tables;
+pub(crate) mod commit_times;
 pub(crate) mod compression_codec;
 mod config;
 pub mod generic_tables;

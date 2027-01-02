@@ -338,6 +338,13 @@ fn assert_protected_version_error(err: &iceberg_ext::catalog::rest::IcebergError
     assert_eq!(err.error.r#type, "ProtectedViewVersionChange");
 }
 
+/// The updates of [`new_version`] with the view version dated `timestamp_ms`.
+fn new_version_dated(sql: &str, timestamp_ms: i64) -> serde_json::Value {
+    let mut updates = new_version(sql, &[]);
+    updates[1]["view-version"]["timestamp-ms"] = json!(timestamp_ms);
+    updates
+}
+
 fn set_location(location: &str) -> serde_json::Value {
     json!([{"action": "set-location", "location": location}])
 }
@@ -724,6 +731,66 @@ fn kept_versions(view: &LoadViewResult) -> Vec<(i32, String)> {
     versions
 }
 
+/// Adding a version the view already has reuses it: `-1` makes the older version current.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_commit_view_readding_an_older_version_makes_it_current(pool: PgPool) {
+    let (ctx, namespace, whi, _) = views_test_setup(pool, None).await;
+    let prefix = whi.to_string();
+    create_view_keeping_two_versions(&ctx, &namespace, &prefix, "myview", None).await;
+    let params = || view_params(&prefix, &namespace, "myview");
+    let commit = |updates| {
+        commit_view_as(
+            &ctx,
+            params(),
+            updates,
+            RequestMetadata::new_unauthenticated(),
+        )
+    };
+
+    let created = load(&ctx, params()).await;
+    let mut version_1 = serde_json::to_value(created.metadata.current_version()).unwrap();
+    commit(new_version("select 2", &[])).await.unwrap();
+
+    version_1["version-id"] = json!(3);
+    commit(json!([
+        {"action": "add-view-version", "view-version": version_1},
+        {"action": "set-current-view-version", "view-version-id": -1},
+    ]))
+    .await
+    .unwrap();
+
+    let loaded = load(&ctx, params()).await;
+    assert_eq!(loaded.metadata.current_version_id(), 1);
+    assert_eq!(
+        kept_versions(&loaded),
+        vec![(1, CREATED_SQL.to_string()), (2, "select 2".to_string())]
+    );
+}
+
+/// A schema the view already has is not added again, so a version cannot refer to it as `-1`.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_commit_view_refuses_last_added_schema_if_the_view_has_it(pool: PgPool) {
+    let (ctx, namespace, whi, _) = views_test_setup(pool, None).await;
+    let prefix = whi.to_string();
+    create_myview(&ctx, &namespace, &prefix).await;
+    let commit = |sql| {
+        commit_view_as(
+            &ctx,
+            view_params(&prefix, &namespace, "myview"),
+            new_version(sql, &[]),
+            RequestMetadata::new_unauthenticated(),
+        )
+    };
+
+    commit("select 2").await.unwrap();
+    let err = commit("select 3").await.unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST);
+    assert_eq!(err.error.r#type, "AppendViewVersionError");
+
+    let loaded = load(&ctx, view_params(&prefix, &namespace, "myview")).await;
+    assert_eq!(current_sql(&loaded), "select 2");
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn test_commit_view_owner_removal_keeps_every_added_version(pool: PgPool) {
     let (ctx, namespace, whi, _) = views_test_setup(pool, None).await;
@@ -882,6 +949,9 @@ impl EventListener for ViewCommitRecorder {
     }
 }
 
+/// A version half an hour ahead of the server clock gets the server time, also when Lakekeeper
+/// builds the metadata again to remove the owner property. The contract verifiers and the commit
+/// event see the updates it commits.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_commit_view_owner_removal_reaches_contract_verifiers_and_events(pool: PgPool) {
     let (mut ctx, namespace, whi, _) = views_test_setup(pool, None).await;
@@ -893,7 +963,11 @@ async fn test_commit_view_owner_removal_reaches_contract_verifiers_and_events(po
     create_definer_view(&ctx, &namespace, &prefix, "v", "alice").await;
 
     // Trino's `CREATE OR REPLACE VIEW ... SECURITY INVOKER`.
-    let sent = new_version("select id from spark_demo.other_table", &[]);
+    let before = Utc::now().timestamp_millis();
+    let sent = new_version_dated(
+        "select id from spark_demo.other_table",
+        before + 30 * 60 * 1000,
+    );
     commit_view_as(
         &ctx,
         view_params(&prefix, &namespace, "v"),
@@ -902,8 +976,18 @@ async fn test_commit_view_owner_removal_reaches_contract_verifiers_and_events(po
     )
     .await
     .unwrap();
+    let after = Utc::now().timestamp_millis();
 
-    let mut expected: Vec<ViewUpdate> = serde_json::from_value(sent).unwrap();
+    let loaded = load(&ctx, view_params(&prefix, &namespace, "v")).await;
+    assert_eq!(loaded.metadata.properties().get(OWNER_PROPERTY), None);
+    let stored = loaded.metadata.current_version().timestamp_ms();
+    assert!(
+        (before..=after).contains(&stored),
+        "{before} <= {stored} <= {after}"
+    );
+    let mut expected = sent;
+    expected[1]["view-version"]["timestamp-ms"] = json!(stored);
+    let mut expected: Vec<ViewUpdate> = serde_json::from_value(expected).unwrap();
     expected.push(ViewUpdate::RemoveProperties {
         removals: vec![OWNER_PROPERTY.to_string()],
     });
