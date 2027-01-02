@@ -72,7 +72,7 @@ After you turn table health on, Lakekeeper evaluates all tables of the warehouse
 
 To turn table health on or off for one table, set the table property `lakekeeper.health.enabled` to `true` or `false`. It overrides the setting of the warehouse. With `false`, Lakekeeper also deletes the stored result of the table.
 
-If you turn table health off for a warehouse, Lakekeeper keeps the stored results but does not update them. There is no switch for the whole server. To turn table health off everywhere, turn it off in each warehouse, also in new ones.
+If you turn table health off for a warehouse, Lakekeeper keeps the stored results but does not update them. There is no switch for the whole server. To turn table health off everywhere, turn it off in each warehouse, also in new ones, and remove `lakekeeper.health.enabled` from tables that turn it on.
 
 ## When Lakekeeper Evaluates a Table
 
