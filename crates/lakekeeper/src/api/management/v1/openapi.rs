@@ -13,6 +13,7 @@ use crate::{
         management::v1::task_queue::{
             GetTaskQueueConfigResponse, ScheduleTaskRequest, SetTaskQueueConfigRequest,
         },
+        openapi::add_iceberg_error_responses,
     },
     service::{
         authz::Authorizer,
@@ -282,6 +283,7 @@ pub fn api_doc<A: Authorizer>(
     hoist_and_discriminate_one_of_variants(&mut doc);
     remove_table_health_finding_union(&mut doc);
 
+    add_iceberg_error_responses(&mut doc);
     doc
 }
 
